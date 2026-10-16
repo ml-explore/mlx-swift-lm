@@ -94,6 +94,13 @@ extension ModelComponentsProviding {
         }
         return evicted
     }
+
+    /// Preload media off the Swift concurrency pool before a custom forward pass.
+    package nonisolated(nonsending) func loadMediaComponents(_ needed: Set<ModelComponent>)
+        async throws
+    {
+        try await loadOnDemandComponents(pendingOnDemandComponents(of: self, among: needed))
+    }
 }
 
 extension [CheckpointComponent] {
