@@ -164,7 +164,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             ["<|tool_call_end|>"]
         case .minimaxM2:
             ["</invoke>"]
-        case .gemma, .gemma4, .atem, .llama3:
+        case .gemma, .gemma4, .atem, .inkling, .llama3:
             []
         }
     }
