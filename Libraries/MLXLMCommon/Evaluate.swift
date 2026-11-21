@@ -1177,7 +1177,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
     let logProbabilitySource: LogProbabilitySource
-    private var deferredLogProbabilities: DeferredTokenLogProbabilities?
+    var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
