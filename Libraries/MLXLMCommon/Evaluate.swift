@@ -14,12 +14,13 @@ public protocol LogitSampler {
     func sample(logits: MLXArray) -> MLXArray
 }
 
-/// A ``LogitSampler`` that can report the distribution it samples from.
+/// A ``LogitSampler`` that reports the distribution it draws from.
 ///
-/// Speculative sampling needs the target and draft distributions, not only their samples, to
-/// accept a draft with probability `min(1, p / q)`.
+/// Speculative decoding needs the distribution, not only the draw, to keep draft tokens with the
+/// probability-ratio rule and to keep the target's output distribution unchanged.
 public protocol LogitDistributionSampler: LogitSampler {
-    /// The float32 log probabilities that ``LogitSampler/sample(logits:)`` draws from.
+    /// The float32 log probabilities `[..., V]` of the tokens ``sample(logits:)`` draws for
+    /// `logits`, and `-inf` for the tokens it never draws.
     func logProbabilities(logits: MLXArray) -> MLXArray
 }
 
@@ -557,25 +558,19 @@ public struct TopPSampler: LogitDistributionSampler {
 
     fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
         withRandomState(randomState) {
-            var logprobs = logProbabilities
-
-            // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
-            if let topP {
-                logprobs = applyTopP(logprobs, topP: topP)
-            }
-            if let minP {
-                logprobs = applyMinP(logprobs, minP: minP)
-            }
-            if let topK {
-                logprobs = applyTopK(logprobs, topK: topK)
-            }
-
-            return categorical(logprobs * (1 / temp))
+            categorical(filtered(logProbabilities) * (1 / temp))
         }
     }
 
     public func logProbabilities(logits: MLXArray) -> MLXArray {
-        var logprobs = logSoftmax(logits.asType(.float32))
+        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * (1 / temp))
+    }
+
+    /// The log probabilities with the filtered tokens at `-inf`.
+    private func filtered(_ logProbabilities: MLXArray) -> MLXArray {
+        var logprobs = logProbabilities
+
+        // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
         if let topP {
             logprobs = applyTopP(logprobs, topP: topP)
         }
@@ -585,7 +580,7 @@ public struct TopPSampler: LogitDistributionSampler {
         if let topK {
             logprobs = applyTopK(logprobs, topK: topK)
         }
-        return logSoftmax(logprobs * (1 / temp))
+        return logprobs
     }
 
     /// Keep tokens whose cumulative probability exceeds `1 - topP` (nucleus sampling).
