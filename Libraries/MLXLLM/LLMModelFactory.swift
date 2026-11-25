@@ -110,6 +110,7 @@ public enum LLMTypeRegistry {
             "qwen4_moe_text": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
             "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
             "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
+            "raon1_mini": create(Raon1MiniConfiguration.self, Raon1MiniModel.init),
             "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
             "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
             "cohere": create(CohereConfiguration.self, CohereModel.init),
