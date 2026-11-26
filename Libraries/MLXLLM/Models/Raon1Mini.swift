@@ -1541,7 +1541,7 @@ public class Raon1MiniModelInner: Module {
 }
 
 public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
-    SpeculativeCacheRewindModel, ParameterCountProviding
+    SpeculativeCacheRewindModel, ParameterCountProviding, MTPChunkedPromptPrefillModel
 {
     public let vocabularySize: Int
 
@@ -1624,6 +1624,11 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
         let total = tokens.dim(1)
         let context = min(total, state?[mtpTargetContextLengthKey] ?? total)
         let effort = state?[reasoningEffortKey]
+
+        var prefill = prefill
+        if total <= prefill.resolvedStepSize() {
+            prefill.chunking = .unchunked
+        }
 
         var features = [MLXArray]()
         let processed = try prefill.forEachChunk(total: total) { range in
