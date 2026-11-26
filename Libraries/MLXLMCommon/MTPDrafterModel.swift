@@ -56,6 +56,9 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// its first proposal. Qwen's private decoder cache requires this.
     var requiresPromptPrefill: Bool { get }
 
+    /// Whether the compatible target can collect prompt features in chunks.
+    var supportsChunkedPromptPrefill: Bool { get }
+
     /// Whether this drafter is supported only for greedy decoding.
     ///
     /// A drafter that draws every proposal through the `sampler` it receives,
@@ -133,6 +136,7 @@ extension MTPDrafterModel {
     public var maximumBlockSize: Int? { nil }
     public var requiresSharedTargetKV: Bool { true }
     public var requiresPromptPrefill: Bool { false }
+    public var supportsChunkedPromptPrefill: Bool { false }
     public var requiresGreedySampling: Bool { false }
     public var targetLayerIds: [Int]? { nil }
     public var targetContextLength: Int? { nil }
