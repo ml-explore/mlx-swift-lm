@@ -378,6 +378,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var prefillState = persistentState ?? LMOutput.State()
         prefillState[mtpEmitFlagKey] = true
         prefillState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+        prefillState[mtpTargetContextLengthKey] = drafter.targetContextLength
         // Stateful drafters and warm continuations need one hidden row per
         // prompt token, so their `prepare` call receives the emit flag. Other
         // drafters are primed by the explicit one-token follow-up below.
@@ -496,6 +497,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         let promptLength = input.text.tokens.dim(-1)
+        // The prompt positions whose hidden states the drafter reads: the last ones it attends.
+        let promptContextLength = Swift.min(
+            promptLength, drafter.targetContextLength ?? promptLength)
         if let targetHidden = mainState?[mtpLastHiddenStatesKey], targetHidden.dim(1) > 0 {
             targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
         }
@@ -506,7 +510,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 let resumableDrafter = drafter as? any ResumableMTPDrafterModel,
                 var currentDrafterState = drafterState,
                 let suffixTargetHidden = mainState?[mtpLastHiddenStatesKey],
-                suffixTargetHidden.dim(1) >= promptLength
+                suffixTargetHidden.dim(1) >= promptContextLength
             else {
                 switchToPassthrough(
                     reason:
@@ -519,7 +523,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let resumed = resumableDrafter.resumeDrafterState(
                 target: mainModel,
                 suffixTokens: input.text.tokens,
-                suffixTargetHidden: suffixTargetHidden[0..., ..<promptLength, 0...],
+                suffixTargetHidden: suffixTargetHidden[
+                    0..., ..<Swift.min(promptLength, suffixTargetHidden.dim(1)), 0...],
                 targetBoundaryHidden: continuation.targetBoundaryHidden,
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
@@ -538,7 +543,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
                 var currentDrafterState = drafterState,
                 let targetHidden = mainState?[mtpLastHiddenStatesKey],
-                targetHidden.dim(1) >= promptLength
+                targetHidden.dim(1) >= promptContextLength
             else {
                 switchToPassthrough(
                     reason:
@@ -579,18 +584,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let roundStart = ContinuousClock.now
         let drafts = (blockSizer?.blockSize ?? blockSize) - 1
 
-        // A speculative round can emit up to `numDraft + 1` tokens: the
+        // A speculative round can emit up to `draftLimit + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
-        let numDraft: Int
+        let draftLimit: Int
         if let maxTokens {
             let remaining = maxTokens - tokenCount
             guard remaining > 0 else { return }
-            numDraft = Swift.min(remaining - 1, drafts)
+            draftLimit = Swift.min(remaining - 1, drafts)
         } else {
-            numDraft = drafts
+            draftLimit = drafts
         }
-        guard numDraft > 0 else {
+        guard draftLimit > 0 else {
             if let step = passthroughStep(maintainingDrafterState: true) {
                 pendingTokens.append(step.token)
                 if let logProbabilities = step.logProbabilities {
@@ -623,12 +628,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             .maximumNativeTargetCacheRewind ?? 0
         // The full verify write must remain rewindable, including the committed bonus.
         let nativeHybridRewind =
-            nativeRewindDepth >= numDraft
+            nativeRewindDepth >= draftLimit
             && mainCache.contains { $0 is MambaCache }
-            && mainCache.allSatisfy { $0 is MambaCache || $0.isTrimmable(after: numDraft + 1) }
+            && mainCache.allSatisfy { $0 is MambaCache || $0.isTrimmable(after: draftLimit + 1) }
         let round =
             nativeHybridRewind
-            ? nil : mainCacheStorage.beginRound(maximumPositions: numDraft + 1)
+            ? nil : mainCacheStorage.beginRound(maximumPositions: draftLimit + 1)
         guard nativeHybridRewind || round != nil else {
             switchToPassthrough(
                 reason: "main KV cache cannot stage a speculative round; continuing without "
@@ -682,7 +687,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sharedKV: sharedKV,
                 positionDeltas: state[mtpPositionDeltasKey],
                 queryOffset: queryOffset,
-                blockSize: numDraft + 1,  // total round size: bonus + numDraft
+                blockSize: draftLimit + 1,  // total round size: bonus + draftLimit
                 state: &currentDrafterState,
                 sampler: draftSampler
             )
@@ -695,12 +700,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sharedKV: sharedKV,
                 positionDeltas: state[mtpPositionDeltasKey],
                 queryOffset: queryOffset,
-                blockSize: numDraft + 1,  // total round size: bonus + numDraft
+                blockSize: draftLimit + 1,  // total round size: bonus + draftLimit
                 sampler: draftSampler
             )
         }
-        // draftTokens shape [B, numDraft] -> flatten to [numDraft].
+        // draftTokens shape [B, numDraft] -> flatten to [numDraft]. A drafter may propose fewer
+        // tokens than the limit; the round verifies what it proposed.
         let flatDraftTokens = draftTokens.flattened()
+        let numDraft = flatDraftTokens.dim(0)
+        precondition(
+            (1 ... draftLimit).contains(numDraft),
+            "MTP drafter proposed \(numDraft) tokens for a limit of \(draftLimit)")
 
         // A drafter draws every draft through the sampler, or none: then it drafts without
         // drawing, and each proposal is the draft itself.
@@ -1246,6 +1256,7 @@ extension MTPDrafterState {
 private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
     guard var state else { return nil }
     state[mtpEmitFlagKey] = nil
+    state[mtpTargetContextLengthKey] = nil
     state[mtpCacheCheckpointIndexKey] = nil
     state[mtpLastHiddenStatesKey] = nil
     state[mtpSharedKVStatesKey] = nil
