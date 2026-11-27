@@ -529,6 +529,7 @@ public struct TopPSampler: LogitDistributionSampler {
     let minP: MLXArray?
     let negInf: MLXArray
     let randomState: MLXRandom.RandomState
+    static let maxPartitionTopK = 2048
 
     public init(
         temperature: Float, topP: Float = 1.0, topK: Int = 0, minP: Float = 0.0,
@@ -568,7 +569,32 @@ public struct TopPSampler: LogitDistributionSampler {
     }
 
     /// The log probabilities with the filtered tokens at `-inf`.
-    private func filtered(_ logProbabilities: MLXArray) -> MLXArray {
+    func filtered(_ logProbabilities: MLXArray) -> MLXArray {
+        // Partition the top-K candidates first to skip a full-vocabulary sort in applyTopP.
+        if let topP, let topK, topK <= Self.maxPartitionTopK,
+            topK < logProbabilities.dim(-1)
+        {
+            let topIndices = argPartition(-logProbabilities, kth: topK - 1, axis: -1)[
+                .ellipsis, ..<topK
+            ]
+            let topLogprobs = takeAlong(logProbabilities, topIndices, axis: -1)
+            let order = argSort(topLogprobs, axis: -1)
+            var sortedLogprobs = takeAlong(topLogprobs, order, axis: -1)
+            let sortedIndices = takeAlong(topIndices, order, axis: -1)
+
+            let higherProbs = cumsum(
+                exp(sortedLogprobs), axis: -1, reverse: true, inclusive: false)
+            sortedLogprobs = MLX.where(
+                higherProbs .< topP, sortedLogprobs, negInf.asType(logProbabilities.dtype))
+            if let minP {
+                sortedLogprobs = applyMinP(sortedLogprobs, minP: minP)
+            }
+
+            let masked = MLXArray.full(
+                logProbabilities.shape, values: negInf, dtype: sortedLogprobs.dtype)
+            return putAlong(masked, sortedIndices, values: sortedLogprobs, axis: -1)
+        }
+
         var logprobs = logProbabilities
 
         // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
@@ -613,7 +639,7 @@ public struct TopPSampler: LogitDistributionSampler {
         guard topK < vocabularySize else { return logprobs }
         // O(V) partition on negated logprobs so top-k land at [0, topK).
         // Indices at [topK, V) are the tokens to mask out.
-        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
+        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[.ellipsis, topK...]
         return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
     }
 }
