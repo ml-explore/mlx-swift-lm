@@ -327,29 +327,33 @@ public final class ChatSession {
         /// Prefills the tokens of a tool-result prompt that the next result cannot change.
         ///
         /// It renders the transcript with `results`, and again with a placeholder for
-        /// `next`, and prefills the tokens both renders share. It decides as a response
-        /// does, so the response that follows only appends. Media and model state skip it.
+        /// the result of the next call, and prefills the tokens both renders share. It
+        /// decides as a response does, so the response that follows only appends. Media
+        /// skips it, and so do results that answer every call.
         ///
         /// - Parameter render: renders messages that follow the leading messages.
         /// - Returns: the number of tokens prefilled.
         @discardableResult
         mutating func prefill(
-            _ results: [Chat.Message], before next: ToolCall,
+            _ results: [Chat.Message],
             into cache: KVCacheStorage, state: inout LMOutput.State?,
             model: any LanguageModel, parameters: PrefillParameters,
             policy: PromptCacheReusePolicy, format: ToolCallFormat?,
             render: ([Chat.Message]) async throws -> LMInput
         ) async throws -> Int {
             let messages = self.messages + results
-            guard state == nil, self.messages.last?.tool?.calls?.isEmpty == false,
+            guard let calls = self.messages.last?.tool?.calls,
+                results.count < calls.count,
                 !messages.contains(where: {
                     !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty
                 })
             else { return 0 }
 
+            let next = calls[results.count]
             let withResults = try await render(messages)
+            // Not empty: a template can skip an empty message.
             let withNext = try await render(
-                messages + [.tool("", id: next.id, name: next.function.name)])
+                messages + [.tool("pending", id: next.id, name: next.function.name)])
             guard withResults.text.mask == nil, withNext.text.mask == nil else { return 0 }
             let stable = zip(
                 withResults.text.tokens.asArray(Int.self), withNext.text.tokens.asArray(Int.self)
@@ -359,6 +363,7 @@ public final class ChatSession {
             let decision = policy.decide(
                 turn: PromptCacheTurn(
                     promptTokens: stable,
+                    carriesModelState: state != nil,
                     isToolResultContinuation: transcriptBuiltCache,
                     previousGenerationUncommittedTokens: uncommittedTokens,
                     structuredToolCallCount: format?.promptCacheStructuredToolCallCount(
@@ -402,9 +407,13 @@ public final class ChatSession {
             checkpoints.keep(prefixing: cachedTokens)
 
             // If the next result changes these tokens after all, the response must be
-            // able to trim them.
+            // able to return to `start`: to a checkpoint, or by a trim, which does not
+            // return carried model state.
             let suffix = Array(stable[start...])
-            guard !suffix.isEmpty, cache.cache.allSatisfy({ $0.isTrimmable(after: suffix.count) })
+            guard !suffix.isEmpty,
+                checkpoints.longest(prefixing: stable) != nil
+                    || (state == nil
+                        && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
             else { return 0 }
 
             var parameters = parameters
@@ -2302,13 +2311,13 @@ public final class ChatSession {
                                 dispatchedResults.append(result)
                                 if generateParameters.toolCallPolicy.dispatch.contains(
                                     .prefillResult),
-                                    dispatchedResults.count < calls.count,
                                     speculativeDecoding == nil, draftKVCache == nil
                                 {
                                     needsExecutionFence = true
-                                    try await conversation?.prefill(
-                                        dispatchedResults, before: calls[dispatchedResults.count],
-                                        into: kvCache, state: &lmState, model: model,
+                                    // Only a saving: if it fails, the next step prefills the results.
+                                    _ = try? await conversation?.prefill(
+                                        dispatchedResults, into: kvCache, state: &lmState,
+                                        model: model,
                                         parameters: generateParameters.prefill,
                                         policy: promptCachePolicy,
                                         format: modelConfiguration.toolCallFormat
@@ -2441,20 +2450,21 @@ public final class ChatSession {
     /// Prefill tool results while the calls after them still run.
     ///
     /// Use this when the application runs tools itself. After a response ends with
-    /// tool calls, pass the results that have returned, in call order, and the next
-    /// call still running. The session prefills the tokens a later result cannot
-    /// change, so the response that delivers every result prefills only the rest.
-    /// Send that response the same result messages.
+    /// tool calls, pass the results that have returned, in call order, while the
+    /// calls after them still run. The session prefills the tokens a later result
+    /// cannot change, so the response that delivers every result prefills only the
+    /// rest. Send that response the same result messages.
     ///
     /// It prefills nothing when that is not safe: the conversation carries media, the
     /// session uses speculative decoding, the response format keeps tokens the chat
-    /// template does not render, or the cache could not rewind the tokens. A response
-    /// in progress finishes first. See <doc:tool-dispatch>.
+    /// template does not render, or the cache can neither trim the tokens nor return to
+    /// a checkpoint before them. It also prefills nothing when `results` answer every
+    /// call. A response in progress finishes first. See <doc:tool-dispatch>.
     ///
     /// - Returns: the number of tokens prefilled.
     @discardableResult
     public nonisolated(nonsending) func prefill(
-        toolResults results: [Chat.Message], before next: ToolCall
+        toolResults results: [Chat.Message]
     ) async throws -> Int {
         guard speculativeDecoding == nil else { return 0 }
         let results = SendableBox(results)
@@ -2472,7 +2482,7 @@ public final class ChatSession {
             let leadingMessages: [Chat.Message] = instructions.map { [.system($0)] } ?? []
             defer { cache = .kvcache(stored) }
             return try await stored.conversation?.prefill(
-                results.consume(), before: next, into: stored.main, state: &stored.state,
+                results.consume(), into: stored.main, state: &stored.state,
                 model: languageModel, parameters: generateParameters.prefill,
                 policy: PromptCacheReusePolicy(
                     protocolRules: configuration.toolCallFormat?

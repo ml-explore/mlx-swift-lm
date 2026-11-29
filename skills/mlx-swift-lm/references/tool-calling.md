@@ -336,14 +336,15 @@ With no `dispatch` options, calls run one at a time after the model step ends.
   sum. Use it only when no call depends on another's side effects.
 - `.prefillResult` prefills each result as soon as it returns, while later
   calls still run, so the next step prefills only the last result. It is skipped
-  for media, speculative decoding, Harmony/Onyx, and caches that cannot rewind.
+  for media, speculative decoding, Harmony/Onyx, and caches that can neither
+  trim nor return to a checkpoint. Rotating and hybrid caches use a checkpoint.
 - Results always enter the transcript in call order, after the model step that
   wrote the calls. The KV cache only grows at its end, also with
   `.prefillResult`.
 
 An app that runs tools itself (no `toolDispatch`) calls
-`try await session.prefill(toolResults: resultsSoFar, before: nextRunningCall)`
-after each result but the last, then sends all results with
+`try await session.prefill(toolResults: resultsSoFar)` after each result but the
+last, then sends all results with
 `streamDetails(to: results)` as usual. Send the same messages in the same order.
 
 ## Parser Protocol

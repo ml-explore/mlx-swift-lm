@@ -57,11 +57,19 @@ prefill, and the results prefill after the step as before, when:
 
 - the response format keeps tokens in the cache that the template does not
   render, as Harmony and Onyx do;
-- the conversation carries images, videos, or audio, or the model carries
-  per-call state;
+- the conversation carries images, videos, or audio;
 - the session uses speculative decoding;
-- the KV cache could not rewind the prefilled tokens, for example a rotating
-  cache that has already wrapped.
+- the KV cache can neither trim the prefilled tokens nor return to a
+  checkpoint before them.
+
+If a later result changes the prefilled tokens after all, the next step
+rewinds them. A cache that cannot trim them, such as a rotating cache that has
+wrapped or the recurrent state of a hybrid model, returns to the checkpoint the
+session keeps before the step. So does a model that carries state with its
+cache, such as the M-RoPE positions of Qwen vision models.
+
+An early prefill only saves time. If it fails, the step prefills the results
+after all.
 
 The early prefill uses the GPU while tools run, so tools that run their own MLX
 work compete with it.
@@ -69,14 +77,14 @@ work compete with it.
 ### Running tools yourself
 
 An application that runs tools itself, without `toolDispatch`, gets the same
-early prefill from ``ChatSession/prefill(toolResults:before:)``. Call it after
-each result except the last, with the results so far and the next call still
-running, then send all the results as usual:
+early prefill from ``ChatSession/prefill(toolResults:)``. Call it after each
+result except the last, with the results so far, while the later calls still
+run, then send all the results as usual:
 
 ```swift
 // The response ended with calls; the application runs them.
 let rome = Chat.Message.tool(romeOutput, id: calls[0].id, name: calls[0].function.name)
-try await session.prefill(toolResults: [rome], before: calls[1])
+try await session.prefill(toolResults: [rome])
 
 // Later, when every call has returned:
 for try await event in session.streamDetails(to: [rome, paris]) { … }

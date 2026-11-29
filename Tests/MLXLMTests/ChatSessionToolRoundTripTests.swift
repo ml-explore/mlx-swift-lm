@@ -172,15 +172,72 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
         var isSet: Bool { lock.withLock { value } }
     }
 
-    private static func makeContext(
-        tokenizer: any Tokenizer, messageGenerator: MessageGenerator
-    ) -> ModelContext {
+    /// Serves `base`'s attention caches and sums every token it sees: in a recurrent
+    /// cache layer, as model state, or both.
+    private final class SummingModel: Module, LanguageModel {
+        static let carriedSum = LMOutput.Key<Int>("toolRoundTrip.carriedSum")
+        let base: any LanguageModel
+        let recurrent: Bool
+        let carriesState: Bool
+        private var sums: [(offset: Int, cached: Int?, carried: Int?)] = []
+
+        init(_ base: any LanguageModel, recurrent: Bool = true, carriesState: Bool = false) {
+            self.base = base
+            self.recurrent = recurrent
+            self.carriesState = carriesState
+            super.init()
+        }
+
+        /// The cached and carried sums after the cache last reached `offset`.
+        func sums(at offset: Int) -> (cached: Int?, carried: Int?)? {
+            sums.last { $0.offset == offset }.map { ($0.cached, $0.carried) }
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .tokens(input.text)
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            let tokens = input.tokens.asArray(Int.self).reduce(0, +)
+            var cached: Int?
+            if recurrent, let layer = cache?.last as? MambaCache {
+                cached = (layer[0]?.item(Int.self) ?? 0) + tokens
+                layer[0] = MLXArray(cached ?? 0)
+                layer.offset += input.tokens.dim(-1)
+            }
+            var carried: LMOutput.State?
+            if carriesState {
+                carried = LMOutput.State()
+                carried?[Self.carriedSum] = (state?[Self.carriedSum] ?? 0) + tokens
+            }
+            let attention = cache.map { recurrent ? Array($0.dropLast()) : $0 }
+            let logits = base(input, cache: attention, state: nil).logits
+            sums.append((attention?.first?.offset ?? 0, cached, carried?[Self.carriedSum]))
+            return LMOutput(logits: logits, state: carried)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters) + (recurrent ? [MambaCache()] : [])
+        }
+    }
+
+    private static func makeModel() -> Gemma3TextModel {
         let config = Gemma3TextConfiguration.smallConfiguration(
             vocabularySize: 100)
         let model = Gemma3TextModel(config)
         quantize(model: model, groupSize: 64, bits: 4)
         eval(model)
+        return model
+    }
 
+    private static func makeContext(
+        tokenizer: any Tokenizer, messageGenerator: MessageGenerator,
+        model: any LanguageModel = makeModel()
+    ) -> ModelContext {
         let processor = TestInputProcessor(
             tokenizer: tokenizer,
             configuration: ModelConfiguration(id: "test", toolCallFormat: .json),
@@ -357,7 +414,10 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
     /// Renders each message to fixed tokens, so a longer transcript extends a
     /// shorter one exactly. Steps without a tool result write two calls.
     private final class FixedTemplateTokenizer: MLXLMCommon.Tokenizer, @unchecked Sendable {
+        typealias Messages = [[String: any Sendable]]
+
         private let lock = NSLock()
+        private let rewrite: @Sendable (Messages) throws -> Messages
         private var answersTools = false
         private var rendered: [[Int]] = []
         private let calls =
@@ -370,11 +430,17 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
         var eosToken: String? = nil
         var unknownToken: String? = nil
 
+        /// - Parameter rewrite: plays a template's own logic before the render.
+        init(rewrite: @escaping @Sendable (Messages) throws -> Messages = { $0 }) {
+            self.rewrite = rewrite
+        }
+
         func applyChatTemplate(
             messages: [[String: any Sendable]],
             tools: [[String: any Sendable]]?,
             additionalContext: [String: any Sendable]?
         ) throws -> [Int] {
+            let messages = try rewrite(messages)
             let roles = ["system": 1, "user": 2, "assistant": 3, "tool": 4]
             var tokens: [Int] = []
             for message in messages {
@@ -462,38 +528,147 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
         XCTAssertLessThan(baseline.info.cachedPromptTokenCount, throughRome.count)
     }
 
-    func testApplicationPrefillsResultsWhileItsLaterToolsRun() async throws {
-        let tokenizer = FixedTemplateTokenizer()
-        let session = ChatSession(
-            Self.makeContext(tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator()),
-            generateParameters: GenerateParameters(maxTokens: 48),
-            tools: [Self.weatherTool])
+    func testFailedEarlyPrefillLeavesTheResultsToTheNextStep() async throws {
+        // A strict template refuses a call without its result.
+        let tokenizer = FixedTemplateTokenizer { messages in
+            guard let step = messages.lastIndex(where: { $0["tool_calls"] != nil }) else {
+                return messages
+            }
+            let calls = (messages[step]["tool_calls"] as? [Any])?.count ?? 0
+            let results = messages[step...].filter { $0["role"] as? String == "tool" }.count
+            guard results == calls else { throw MissingToolResult() }
+            return messages
+        }
+        let (info, results) = try await respondWithTwoCalls(
+            [.concurrent, .prefillResult], tokenizer: tokenizer)
+        XCTAssertEqual(results, ["Rome is sunny", "Paris is sunny"])
+        XCTAssertEqual(
+            info.cachedPromptTokenCount + info.promptTokenCount, tokenizer.renders.last?.count)
+    }
 
+    private struct MissingToolResult: Error {}
+
+    /// Ends a response with two calls, prefills Rome's result while Paris runs, then
+    /// answers with `rome` as Rome's result.
+    private func prefillRomeThenAnswer(
+        _ context: ModelContext, parameters: GenerateParameters = GenerateParameters(maxTokens: 48),
+        rome: String = "Rome is sunny"
+    ) async throws -> (prefilled: Int, info: GenerateCompletionInfo) {
+        let session = ChatSession(
+            context, generateParameters: parameters, tools: [Self.weatherTool])
         var calls: [ToolCall] = []
         for try await generation in session.streamDetails(
             to: "Weather in Rome and Paris?", images: [], videos: [])
         {
             if case .toolCall(let call) = generation { calls.append(call) }
         }
-        guard calls.count == 2 else { return XCTFail("expected 2 calls, got \(calls.count)") }
-        let rome = Chat.Message.tool("Rome is sunny", id: calls[0].id, name: "get_weather")
-        let paris = Chat.Message.tool("Paris is sunny", id: calls[1].id, name: "get_weather")
+        XCTAssertEqual(calls.count, 2)
+        let (romeCall, parisCall) = (try XCTUnwrap(calls.first), try XCTUnwrap(calls.last))
 
         // The application runs Paris itself; Rome has returned.
-        let prefilled = try await session.prefill(toolResults: [rome], before: calls[1])
+        let prefilled = try await session.prefill(toolResults: [
+            .tool("Rome is sunny", id: romeCall.id, name: "get_weather")
+        ])
 
         var info: GenerateCompletionInfo?
-        for try await generation in session.streamDetails(to: [rome, paris]) {
+        for try await generation in session.streamDetails(to: [
+            .tool(rome, id: romeCall.id, name: "get_weather"),
+            .tool("Paris is sunny", id: parisCall.id, name: "get_weather"),
+        ]) {
             if case .info(let completion) = generation { info = completion }
         }
-        let renders = tokenizer.renders
+        return (prefilled, try XCTUnwrap(info))
+    }
+
+    /// Asserts that the answering step prefilled only Paris's result.
+    private func assertPrefillsOnlyParis(
+        _ info: GenerateCompletionInfo, renders: [[Int]],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         guard renders.count == 4 else {
-            return XCTFail("expected 4 renders, got \(renders.count)")
+            return XCTFail("expected 4 renders, got \(renders.count)", file: file, line: line)
         }
         let throughRome = renders[1].count - 1
+        XCTAssertEqual(info.cachedPromptTokenCount, throughRome, file: file, line: line)
+        XCTAssertEqual(
+            info.promptTokenCount, renders[3].count - throughRome, file: file, line: line)
+    }
+
+    func testApplicationPrefillsResultsWhileItsLaterToolsRun() async throws {
+        let tokenizer = FixedTemplateTokenizer()
+        let (prefilled, info) = try await prefillRomeThenAnswer(
+            Self.makeContext(tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator()))
         XCTAssertGreaterThan(prefilled, 0)
-        XCTAssertEqual(info?.cachedPromptTokenCount, throughRome)
-        XCTAssertEqual(info?.promptTokenCount, renders[3].count - throughRome)
+        assertPrefillsOnlyParis(info, renders: tokenizer.renders)
+    }
+
+    func testRotatingCacheThatWrappedPrefillsResultsEarly() async throws {
+        let tokenizer = FixedTemplateTokenizer()
+        let (prefilled, info) = try await prefillRomeThenAnswer(
+            Self.makeContext(tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator()),
+            parameters: GenerateParameters(
+                maxTokens: 48, kvCache: KVCacheConfiguration(capacity: try .init(maxTokens: 24))))
+        XCTAssertGreaterThan(tokenizer.renders.first?.count ?? 0, 24, "the cache must wrap")
+        XCTAssertGreaterThan(prefilled, 0)
+        assertPrefillsOnlyParis(info, renders: tokenizer.renders)
+    }
+
+    func testHybridModelPrefillsResultsEarlyAndKeepsItsStateExact() async throws {
+        let tokenizer = FixedTemplateTokenizer()
+        let model = SummingModel(Self.makeModel())
+        let (prefilled, info) = try await prefillRomeThenAnswer(
+            Self.makeContext(
+                tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator(), model: model))
+        XCTAssertGreaterThan(prefilled, 0)
+        assertPrefillsOnlyParis(info, renders: tokenizer.renders)
+        let prompt = try XCTUnwrap(tokenizer.renders.last)
+        XCTAssertEqual(model.sums(at: prompt.count)?.cached, prompt.reduce(0, +))
+    }
+
+    func testModelStatePrefillsResultsEarlyAndStaysExact() async throws {
+        // Every attention cache can trim, but a trim would not rewind the carried state.
+        let tokenizer = FixedTemplateTokenizer()
+        let model = SummingModel(Self.makeModel(), recurrent: false, carriesState: true)
+        let (prefilled, info) = try await prefillRomeThenAnswer(
+            Self.makeContext(
+                tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator(), model: model))
+        XCTAssertGreaterThan(prefilled, 0)
+        assertPrefillsOnlyParis(info, renders: tokenizer.renders)
+        let prompt = try XCTUnwrap(tokenizer.renders.last)
+        XCTAssertEqual(model.sums(at: prompt.count)?.carried, prompt.reduce(0, +))
+    }
+
+    func testChangedResultReturnsToTheCheckpoint() async throws {
+        let tokenizer = FixedTemplateTokenizer()
+        let model = SummingModel(Self.makeModel())
+        let (prefilled, info) = try await prefillRomeThenAnswer(
+            Self.makeContext(
+                tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator(), model: model),
+            rome: "Rome is rainy")
+        XCTAssertGreaterThan(prefilled, 0)
+        let renders = tokenizer.renders
+        let throughRome = try XCTUnwrap(renders.dropFirst().first).count - 1
+        // The recurrent state cannot trim, so the step resumes before the reply.
+        XCTAssertGreaterThan(info.cachedPromptTokenCount, 0)
+        XCTAssertLessThan(info.cachedPromptTokenCount, throughRome)
+        let prompt = try XCTUnwrap(renders.last)
+        XCTAssertEqual(model.sums(at: prompt.count)?.cached, prompt.reduce(0, +))
+    }
+
+    func testTemplateThatSkipsEmptyResultsPrefillsTheSameTokens() async throws {
+        let plain = try await prefillRomeThenAnswer(
+            Self.makeContext(
+                tokenizer: FixedTemplateTokenizer(), messageGenerator: DefaultMessageGenerator()))
+        let skipping = try await prefillRomeThenAnswer(
+            Self.makeContext(
+                tokenizer: FixedTemplateTokenizer { messages in
+                    messages.filter {
+                        $0["role"] as? String != "tool"
+                            || ($0["content"] as? String)?.isEmpty == false
+                    }
+                }, messageGenerator: DefaultMessageGenerator()))
+        XCTAssertEqual(skipping.prefilled, plain.prefilled)
+        XCTAssertEqual(skipping.info.cachedPromptTokenCount, plain.info.cachedPromptTokenCount)
     }
 
     func testImmediateSteeringAfterToolWaitsForAssistant() async throws {
