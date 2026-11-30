@@ -838,6 +838,16 @@ private func expectListRoundsMatchAcceptedOnlyReplay(
     #expect(copy.trim(3) == 3 && state(copy) == [3, 4, 5], "a copy keeps the windows")
 }
 
+@Test func testRaggedConvolutionStatesDoNotPromiseARewind() {
+    let cache = ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 4)
+    #expect(cache.isTrimmable(after: 2))
+    cache.prepare(lengths: [2, 1])
+    #expect(!cache.isTrimmable(after: 2), "a ragged write keeps no windows")
+    let padded = ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 4)
+    padded.leftPadding = MLXArray([1, 0])
+    #expect(!padded.isTrimmable(after: 2), "a padded write keeps no windows")
+}
+
 /// The timeline half of the oracle, without the replay: a round leaves the storage's
 /// processed-token count and its leaves in step. (The `roundIsOpen` refusals this checks
 /// against are inert until the transaction is hosted on the storage itself.)

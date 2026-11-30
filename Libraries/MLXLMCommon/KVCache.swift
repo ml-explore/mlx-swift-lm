@@ -2163,7 +2163,7 @@ public final class ConvolutionStatesCache: ArraysCache {
     public override var isTrimmable: Bool { true }
 
     public override func isTrimmable(after positions: Int) -> Bool {
-        positions >= 0 && positions <= maximumRewind
+        positions >= 0 && keepsWindows(count: positions)
     }
 
     public override var maxTrimCount: Int { rewindable }
