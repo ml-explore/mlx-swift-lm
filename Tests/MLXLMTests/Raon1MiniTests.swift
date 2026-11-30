@@ -479,6 +479,46 @@ struct Raon1MiniTests {
         #expect(Self.relativeDrift(kernels, operations) < 1e-2)
     }
 
+    @Test("Sorted prompt rows padded to four per expert keep the routed expert outputs")
+    func paddedPromptRowsKeepExpertOutputs() throws {
+        let config = try Self.configuration(hidden: 512, experts: 32, quantized: true)
+        let situ = Raon1Arithmetic(config).situ
+        let experts = Raon1SwitchGLU(config, activation: situ)
+        withRandomState(MLXRandom.RandomState(seed: 30)) {
+            var parameters = [String: MLXArray]()
+            for name in ["up_proj", "gate_proj", "down_proj"] {
+                let shape = name == "down_proj" ? [32, 512, 64] : [32, 64, 512]
+                let (weight, scales, _) = MLX.quantized(
+                    MLXRandom.normal(shape), groupSize: 16, bits: 4, mode: .nvfp4)
+                parameters["\(name).weight"] = weight
+                parameters["\(name).scales"] = scales
+                parameters["\(name).global_scale"] = MLXRandom.uniform(low: 1000, high: 3000, [32])
+            }
+            experts.update(parameters: ModuleParameters.unflattened(parameters))
+        }
+        let (x, indices) = withRandomState(MLXRandom.RandomState(seed: 31)) {
+            (
+                MLXRandom.normal([1, 40, 512]).asType(.bfloat16),
+                MLXRandom.randInt(0 ..< 32, [1, 40, 2]).asType(.uint32)
+            )
+        }
+
+        let rows = x.expandedDimensions(axes: [-2, -3])
+        let unsorted = experts.downProj(
+            situ(
+                experts.upProj(rows, indices, sorted: false),
+                experts.gateProj(rows, indices, sorted: false)),
+            indices, sorted: false
+        ).squeezed(axis: -2)
+
+        let (sortedRows, routes, _) = gatherSort(x: rows, indices: indices)
+        let (paddedRows, paddedRoutes) = Raon1SwitchGLU.padded(sortedRows, routes, experts: 32)
+        #expect(paddedRows.shape == [128, 1, 512] && paddedRoutes.shape == [128])
+        #expect(all(paddedRoutes[1...] .>= paddedRoutes[..<127]).item(Bool.self))
+        #expect(Raon1SwitchGLU.padded(sortedRows, routes[..<31], experts: 32).1.size == 31)
+        #expect(Self.relativeDrift(experts(x, indices), unsorted) < 1e-2)
+    }
+
     @Test("The shortlist head keeps the full head's arg max and its exact top logits")
     func shortlistHeadKeepsTheTopLogits() throws {
         let model = Raon1MiniModel(try Self.configuration(vocabulary: 65_536))
