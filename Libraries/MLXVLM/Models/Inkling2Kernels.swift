@@ -230,7 +230,7 @@ private let relativeAttentionSource = """
 
         const int first_diag = S - L + q0;
         const int last_diag = S - L + min(q0 + BQ, L) - 1;
-        int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
+        int first_key = WINDOW > 0 && keep == 0 ? max(0, first_diag - WINDOW + 1) : 0;
         first_key = max(first_key, start);
         const device T* k_head = k + batch * k_strides[0] + kv_head * k_strides[1];
         const device T* v_head = v + batch * v_strides[0] + kv_head * v_strides[1];
@@ -277,7 +277,7 @@ private let relativeAttentionSource = """
                     const int key = k0 + kb * 8 + fn + e;
                     const int d = diag - key + (key < keep ? evicted : 0);
                     const bool visible = row_ok && d >= 0 && key >= start
-                        && (WINDOW == 0 || d < WINDOW);
+                        && (WINDOW == 0 || key < keep || d < WINDOW);
                     float s = -INFINITY;
                     if (visible) {
                         s = scores[kb].thread_elements()[e] * qscale;
@@ -335,7 +335,8 @@ private let relativeAttentionSource = """
 ///   - v: bfloat16 `[B, Hkv, S, D]`.
 ///   - rel: `[B, L, Hq, R]`, the bias at distances below `R`.
 ///   - sinks: `[B, L, Hq]`.
-///   - window: the sliding window, or 0 for full attention.
+///   - window: the distance below which a query sees the keys after the pinned ones, or 0 for
+///     all keys.
 ///   - keyStart: int32 `[B]`, the first visible key of each row.
 ///   - keep: the pinned keys at the front, `evicted` positions older than their slots.
 /// - Returns: `[B, L, Hq, D]`.

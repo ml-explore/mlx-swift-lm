@@ -923,6 +923,7 @@ private final class Inkling2Attention: Module {
                     queries: queries, positionBias: positionBias, sinks: sinks,
                     distance: masks.distance(
                         keys: s, queries: l, ringIndex: nil, keep: 0, evicted: 0),
+                    window: window, keep: 0,
                     scores: { q in
                         quantizedMM(
                             q, grouped(quantizedKeys.0)!, scales: grouped(quantizedKeys.1)!,
@@ -1024,6 +1025,7 @@ private final class Inkling2Attention: Module {
         let s = keys.dim(2)
         let rotating = cache as? RotatingKVCache
         let keep = rotating?.preservedPrefixTokens ?? 0
+        let window = visibleWindow(rotating, queries: l)
         if Self.usesFusedAttention(queries: queries, keyType: keys.dtype) {
             return inkling2RelativeAttention(
                 q: queries, k: keys, v: values, rel: positionBias, sinks: sinks, scale: scale,
@@ -1035,6 +1037,7 @@ private final class Inkling2Attention: Module {
             keys: s, queries: l, ringIndex: rotating?.ringWriteIndex, keep: keep, evicted: end - s)
         return referenceAttention(
             queries: queries, positionBias: positionBias, sinks: sinks, distance: distance,
+            window: window, keep: keep,
             scores: { q in
                 matmul(
                     q.asType(.float32),
@@ -1043,21 +1046,38 @@ private final class Inkling2Attention: Module {
             values: { weights in matmul(weights, values.expandedDimensions(axis: 2)) })
     }
 
+    /// The distance below which a query sees the keys after the pinned ones, or 0 for all keys.
+    ///
+    /// A rotating cache holds the pinned keys and the newest `maxSize - keep`, and gives a write of
+    /// one token exactly these keys. A write of several tokens gets older keys too, so its queries
+    /// see only the keys their one-token steps see.
+    private func visibleWindow(_ rotating: RotatingKVCache?, queries: Int) -> Int {
+        guard queries > 1, let rotating, let maxSize = rotating.maxSize else { return window }
+        let ring = maxSize - rotating.preservedPrefixTokens
+        return window > 0 ? min(window, ring) : ring
+    }
+
     /// The materialized attention, for prefill off the GPU, batched decode and quantized caches.
     ///
     /// - Parameters:
+    ///   - window: the distance below which a query sees the keys after the `keep` pinned ones,
+    ///     or 0 for all keys.
     ///   - scores: float32 logits `[B, Hkv, G, L, S]` of the grouped queries `[B, Hkv, G, L, D]`.
     ///   - values: the attention weights `[B, Hkv, G, L, S]` applied to the values.
     private func referenceAttention(
         queries: MLXArray, positionBias: MLXArray, sinks: MLXArray, distance: MLXArray,
-        scores: (MLXArray) -> MLXArray, values: (MLXArray) -> MLXArray
+        window: Int, keep: Int, scores: (MLXArray) -> MLXArray, values: (MLXArray) -> MLXArray
     ) -> MLXArray {
         let (b, l, d) = (queries.dim(0), queries.dim(2), queries.dim(3))
         let s = distance.dim(-1)
         let extent = positionBias.dim(-1)
         var visible = distance .>= 0
         if window > 0 {
-            visible = logicalAnd(visible, distance .< window)
+            var recent = distance .< window
+            if keep > 0 {
+                recent = logicalOr(recent, MLXArray.arange(s) .< keep)
+            }
+            visible = logicalAnd(visible, recent)
         }
         // [B, H, L, S] gather of the bias at each distance.
         let index = broadcast(

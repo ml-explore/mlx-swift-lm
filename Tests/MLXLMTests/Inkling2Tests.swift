@@ -118,7 +118,7 @@ struct Inkling2ConfigurationTests {
 /// - Parameter distance: `[L, S]`, each query's distance to each key.
 private func referenceRelativeAttention(
     q: MLXArray, k: MLXArray, v: MLXArray, rel: MLXArray, sinks: MLXArray, scale: Float,
-    window: Int, distance: MLXArray
+    window: Int, keep: Int = 0, distance: MLXArray
 ) -> MLXArray {
     let (b, hq, l, d) = (q.dim(0), q.dim(1), q.dim(2), q.dim(3))
     let (hkv, s) = (k.dim(1), k.dim(2))
@@ -132,7 +132,8 @@ private func referenceRelativeAttention(
     bias = which(distance .< extent, bias, MLXArray(Float(0)))
     var visible = distance .>= 0
     if window > 0 {
-        visible = logicalAnd(visible, distance .< window)
+        visible = logicalAnd(
+            visible, logicalOr(distance .< window, MLXArray.arange(s) .< keep))
     }
     logits = which(visible, logits + bias, MLXArray(-Float.infinity))
     let sinkLogits = sinks.asType(.float32).transposed(0, 2, 1)[.ellipsis, .newAxis]
@@ -176,6 +177,7 @@ struct Inkling2KernelTests {
             (window: 16, cached: 0, keep: 0, evicted: 0),
             (window: 16, cached: 23, keep: 0, evicted: 0),
             (window: 0, cached: 23, keep: 4, evicted: 3),
+            (window: 20, cached: 60, keep: 4, evicted: 3),
         ])
     func prefillAttention(window: Int, cached: Int, keep: Int, evicted: Int) {
         MLXRandom.seed(2)
@@ -196,7 +198,7 @@ struct Inkling2KernelTests {
         let positions = which(slots .< Int32(keep), slots, slots + Int32(evicted))
         let distance = queries[0..., .newAxis] - positions[.newAxis]
         let expected = referenceRelativeAttention(
-            q: q, k: k, v: v, rel: rel, sinks: sinks, scale: 0.125, window: window,
+            q: q, k: k, v: v, rel: rel, sinks: sinks, scale: 0.125, window: window, keep: keep,
             distance: distance)
         #expect(maxDifference(out, expected) < 2e-2)
     }
@@ -682,6 +684,45 @@ struct Inkling2ModelTests {
         let tolerance: Float = bfloat16 ? 0.1 : 1e-2
         for (position, (a, b)) in zip(5..., zip(ring, view)) {
             #expect(maxDifference(a, b) < tolerance, "position \(position)")
+        }
+    }
+
+    /// Positions 18 ..< 24 through caches of 12 positions that pin `keep`: written at once by
+    /// `write` after one-token steps up to 18, and decoded one token at a time.
+    private static func cappedWrite(
+        keep: Int, bfloat16: Bool, write: (Inkling2, MLXArray, [KVCache]) -> MLXArray
+    ) throws -> (written: MLXArray, steps: [MLXArray]) {
+        let model = try makeModel(bfloat16: bfloat16)
+        let tokens = MLXArray((0 ..< 24).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
+        let capacity = try KVCacheConfiguration.Capacity(
+            maxTokens: 12, preservedPrefixTokens: keep)
+        let parameters = GenerateParameters(kvCache: KVCacheConfiguration(capacity: capacity))
+        func decode(_ cache: [KVCache], to end: Int) -> [MLXArray] {
+            _ = model(tokens[0..., ..<5], cache: cache)
+            return (5 ..< end).map { position in
+                let step = model(tokens[0..., position ..< (position + 1)], cache: cache)
+                eval(step)
+                return step
+            }
+        }
+        let steps = decode(try model.newCache(parameters: parameters), to: 24)
+        let cache = try model.newCache(parameters: parameters)
+        _ = decode(cache, to: 18)
+        return (write(model, tokens[0..., 18...], cache), Array(steps[13...]))
+    }
+
+    @Test(
+        "A write of several tokens past the capacity gives the logits of one-token steps",
+        arguments: [(0, false), (4, false), (0, true), (4, true)])
+    func cappedWrite(keep: Int, bfloat16: Bool) throws {
+        let (written, steps) = try Self.cappedWrite(keep: keep, bfloat16: bfloat16) {
+            model, tokens, cache in model(tokens, cache: cache)
+        }
+        let tolerance: Float = bfloat16 ? 0.1 : 1e-2
+        for (index, step) in steps.enumerated() {
+            #expect(
+                maxDifference(written[0..., index ..< (index + 1)], step) < tolerance,
+                "position \(18 + index)")
         }
     }
 
