@@ -1007,7 +1007,7 @@ private final class Inkling2Attention: Module {
             relativeDim: relativeLogits.proj.dim(0), qkThreshold: qkThreshold,
             relativeThreshold: relativeThreshold)
         let (keys, values) = cache.update(keys: out[2], values: out[3])
-        let rotating = cache as? RotatingKVCache
+        let rotating = cache as? any RotatingKVCacheLayout
         let attention = inkling2DecodeAttention(
             q: out[0], k: keys, v: values, relative: out[1], table: relativeLogits.proj,
             sinks: p.sinks, gate: p.gate, scale: scale, ringIndex: rotating?.ringWriteIndex,
@@ -1023,7 +1023,7 @@ private final class Inkling2Attention: Module {
     ) -> MLXArray {
         let (b, l) = (queries.dim(0), queries.dim(2))
         let s = keys.dim(2)
-        let rotating = cache as? RotatingKVCache
+        let rotating = cache as? any RotatingKVCacheLayout
         let keep = rotating?.preservedPrefixTokens ?? 0
         let window = visibleWindow(rotating, queries: l)
         if Self.usesFusedAttention(queries: queries, keyType: keys.dtype) {
@@ -1051,7 +1051,7 @@ private final class Inkling2Attention: Module {
     /// A rotating cache holds the pinned keys and the newest `maxSize - keep`, and gives a write of
     /// one token exactly these keys. A write of several tokens gets older keys too, so its queries
     /// see only the keys their one-token steps see.
-    private func visibleWindow(_ rotating: RotatingKVCache?, queries: Int) -> Int {
+    private func visibleWindow(_ rotating: (any RotatingKVCacheLayout)?, queries: Int) -> Int {
         guard queries > 1, let rotating, let maxSize = rotating.maxSize else { return window }
         let ring = maxSize - rotating.preservedPrefixTokens
         return window > 0 ? min(window, ring) : ring

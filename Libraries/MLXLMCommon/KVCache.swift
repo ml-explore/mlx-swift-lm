@@ -665,6 +665,20 @@ public final class DirectAttentionKVCache: KVCacheSimple {
     }
 }
 
+/// The layout of the keys that a rotating cache gives from `update(keys:values:)`.
+///
+/// Models with relative position biases use it to find the distance of each key.
+package protocol RotatingKVCacheLayout: KVCache {
+    /// The pinned keys at the front, which the cache never evicts.
+    var preservedPrefixTokens: Int { get }
+
+    /// The slot after the newest key when the last update gave the ring out of temporal order,
+    /// or `nil` when it gave the keys oldest first. The ring holds the slots after the pinned keys.
+    var ringWriteIndex: Int? { get }
+}
+
+extension RotatingKVCache: RotatingKVCacheLayout {}
+
 /// Rotating KV cache for sliding window attention
 public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     public override class var serializedClassName: String? { "RotatingKVCache" }

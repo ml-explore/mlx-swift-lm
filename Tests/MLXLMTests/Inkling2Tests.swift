@@ -690,7 +690,7 @@ struct Inkling2ModelTests {
     /// Positions 18 ..< 24 through caches of 12 positions that pin `keep`: written at once by
     /// `write` after one-token steps up to 18, and decoded one token at a time.
     private static func cappedWrite(
-        keep: Int, bfloat16: Bool, write: (Inkling2, MLXArray, [KVCache]) -> MLXArray
+        keep: Int, bfloat16: Bool, write: (Inkling2, MLXArray, [KVCache]) throws -> MLXArray
     ) throws -> (written: MLXArray, steps: [MLXArray]) {
         let model = try makeModel(bfloat16: bfloat16)
         let tokens = MLXArray((0 ..< 24).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
@@ -708,7 +708,7 @@ struct Inkling2ModelTests {
         let steps = decode(try model.newCache(parameters: parameters), to: 24)
         let cache = try model.newCache(parameters: parameters)
         _ = decode(cache, to: 18)
-        return (write(model, tokens[0..., 18...], cache), Array(steps[13...]))
+        return (try write(model, tokens[0..., 18...], cache), Array(steps[13...]))
     }
 
     @Test(
@@ -717,6 +717,28 @@ struct Inkling2ModelTests {
     func cappedWrite(keep: Int, bfloat16: Bool) throws {
         let (written, steps) = try Self.cappedWrite(keep: keep, bfloat16: bfloat16) {
             model, tokens, cache in model(tokens, cache: cache)
+        }
+        let tolerance: Float = bfloat16 ? 0.1 : 1e-2
+        for (index, step) in steps.enumerated() {
+            #expect(
+                maxDifference(written[0..., index ..< (index + 1)], step) < tolerance,
+                "position \(18 + index)")
+        }
+    }
+
+    @Test(
+        "A verify round past the capacity gives the logits of one-token steps",
+        arguments: [(0, false), (4, false), (0, true), (4, true)])
+    func cappedRound(keep: Int, bfloat16: Bool) throws {
+        let (written, steps) = try Self.cappedWrite(keep: keep, bfloat16: bfloat16) {
+            model, tokens, cache in
+            let storage = KVCacheStorage(cache, plan: .disabled)
+            let round = try #require(storage.beginRound(maximumPositions: tokens.dim(1)))
+            defer { storage.rollback(round) }
+            #expect(round.caches.contains { ($0 as? CacheList)?[0] is RotatingStagedKVCache })
+            let logits = model(tokens, cache: round.caches)
+            eval(logits)
+            return logits
         }
         let tolerance: Float = bfloat16 ? 0.1 : 1e-2
         for (index, step) in steps.enumerated() {
