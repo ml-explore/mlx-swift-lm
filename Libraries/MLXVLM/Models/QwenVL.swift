@@ -52,6 +52,44 @@ public struct QwenVL {
         return resumeState
     }
 
+    /// The first decode position of each row: its cache offset plus its rope delta.
+    private static func decodeStart(cache: KVCache?, ropeDeltas: MLXArray) -> MLXArray {
+        let offsets: MLXArray
+        switch cache?.ropeOffset {
+        case .batch(let rows): offsets = rows.asType(.int32).reshaped(-1)
+        case .scalar(let offset): offsets = MLXArray(offset).asType(.int32)
+        case nil: offsets = MLXArray(Int32(0))
+        }
+        return offsets + ropeDeltas.asType(.int32).reshaped(-1)
+    }
+
+    /// Decode positions `[3, batch, length]`, using each row's cache offset and rope delta.
+    static func decodePositionIds(
+        cache: KVCache?, ropeDeltas: MLXArray, batch: Int, length: Int
+    ) -> MLXArray {
+        let start = decodeStart(cache: cache, ropeDeltas: ropeDeltas)[0..., .newAxis]
+        let positions = broadcast(
+            MLXArray(0 ..< length).asType(.int32)[.newAxis, 0...] + start,
+            to: [batch, length])
+        return broadcast(positions[.newAxis, 0..., 0...], to: [3, batch, length])
+    }
+
+    /// The same decode positions as a RoPE offset, for a fused `RoPE` layer.
+    ///
+    /// The three M-RoPE axes of a decode position are equal, so non-traditional M-RoPE
+    /// there is ordinary RoPE at this offset. The offset stays an array (a scalar, or one
+    /// entry per row), so no value is read back to the CPU. Returns `nil` when the offsets
+    /// do not cover `batch` rows; callers then fall back to
+    /// ``decodePositionIds(cache:ropeDeltas:batch:length:)``.
+    static func decodeRopeOffset(cache: KVCache?, ropeDeltas: MLXArray, batch: Int)
+        -> RoPEOffset?
+    {
+        let start = decodeStart(cache: cache, ropeDeltas: ropeDeltas)
+        if start.size == batch { return .batch(start) }
+        if start.size == 1 { return .batch(start.squeezed()) }
+        return nil
+    }
+
     /// Rotates half the hidden dims of the input
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
         let index = x.dim(-1) / 2
@@ -159,11 +197,21 @@ public struct QwenVL {
     }
 
     // image_processing_qwen2_vl.smart_resize
-    static func targetSize(height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int)
-        throws
-        -> (Int, Int)
-    {
+    // `scaleUpSmallSides` follows image_processing_glm46v.smart_resize, which
+    // scales a side under `factor` up instead of throwing.
+    static func targetSize(
+        height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int,
+        scaleUpSmallSides: Bool = false
+    ) throws -> (Int, Int) {
         debug("Original dimensions: \(width) × \(height)")
+        var height = height
+        var width = width
+        if scaleUpSmallSides, height > 0, width > 0, height < factor || width < factor {
+            let scale = max(Double(factor) / Double(height), Double(factor) / Double(width))
+            height = Int(Double(height) * scale)
+            width = Int(Double(width) * scale)
+            debug("After scaling up small sides: \(width) × \(height)")
+        }
         debug("Factor: \(factor), minPixels: \(minPixels), maxPixels: \(maxPixels)")
 
         if height < factor {
@@ -174,25 +222,30 @@ public struct QwenVL {
             throw VLMError.imageProcessingFailure(
                 "Width: \(width) must be larger than factor: \(factor)")
         }
-        if max(height, width) / min(height, width) > 200 {
+        if Double(max(height, width)) / Double(min(height, width)) > 200 {
             throw VLMError.imageProcessingFailure(
                 "Absolute aspect ratio must be smaller than 200: \(width) × \(height)")
         }
 
-        var hBar = max(factor, Int(round(Float(height) / Float(factor))) * factor)
-        var wBar = max(factor, Int(round(Float(width) / Float(factor))) * factor)
+        // Python's `round` rounds halves to even, so a side that is an odd
+        // multiple of `factor / 2` rounds down as often as up.
+        func roundToFactor(_ x: Int) -> Int {
+            Int((Double(x) / Double(factor)).rounded(.toNearestOrEven)) * factor
+        }
+        var hBar = max(factor, roundToFactor(height))
+        var wBar = max(factor, roundToFactor(width))
         debug("After rounding to factor multiples: \(wBar) × \(hBar)")
 
         // Scale based on total pixel count
         if hBar * wBar > maxPixels {
-            let beta = sqrt(Float(height * width) / Float(maxPixels))
-            hBar = Int(floor(Float(height) / beta / Float(factor))) * factor
-            wBar = Int(floor(Float(width) / beta / Float(factor))) * factor
+            let beta = (Double(height * width) / Double(maxPixels)).squareRoot()
+            hBar = max(factor, Int(floor(Double(height) / beta / Double(factor))) * factor)
+            wBar = max(factor, Int(floor(Double(width) / beta / Double(factor))) * factor)
             debug("After scaling down for maxPixels: \(wBar) × \(hBar)")
         } else if hBar * wBar < minPixels {
-            let beta = sqrt(Float(minPixels) / Float(height * width))
-            hBar = Int(ceil(Float(height) * beta / Float(factor))) * factor
-            wBar = Int(ceil(Float(width) * beta / Float(factor))) * factor
+            let beta = (Double(minPixels) / Double(height * width)).squareRoot()
+            hBar = Int(ceil(Double(height) * beta / Double(factor))) * factor
+            wBar = Int(ceil(Double(width) * beta / Double(factor))) * factor
             debug("After scaling up for minPixels: \(wBar) × \(hBar)")
         }
 

@@ -150,6 +150,18 @@ public final class ModelContainer: ModelMemoryReporting {
         }
     }
 
+    /// Estimate what generation with these parameters will need, before it runs.
+    ///
+    /// Use it, for example, to choose a context length that fits a memory budget.
+    /// For what a cache holds now, use ``KVCacheStatus/memoryBytes``.
+    public func estimator(parameters: GenerateParameters? = nil) async throws
+        -> GenerationEstimator
+    {
+        try await perform { context in
+            try context.model.estimator(parameters: parameters)
+        }
+    }
+
     /// The resolved local model directory for the loaded container.
     public var modelDirectory: URL {
         get async throws {
@@ -173,7 +185,7 @@ public final class ModelContainer: ModelMemoryReporting {
     /// - Returns: Prepared language model input (transferred via `sending`)
     /// - Note: The `sending` keyword indicates the return value is transferred (not shared),
     ///   allowing non-Sendable types like `LMInput` to safely cross isolation boundaries.
-    public func prepare(input: consuming sending UserInput) async throws -> sending LMInput {
+    public func prepare(input: UserInput) async throws -> sending LMInput {
         let processor = await self.processor
         return try await processor.prepare(input: input)
     }

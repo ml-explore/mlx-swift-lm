@@ -6,6 +6,10 @@ import MLXNN
 
 /// Abstract form of a model that processes language.
 public protocol BaseLanguageModel: Module {
+    /// Check whether the loaded tokenizer meets this model's requirements.
+    /// The default implementation accepts any tokenizer.
+    func validate(tokenizer: any Tokenizer) throws
+
     /// Serialized namespaces whose tensors this model never loads, such as the target model in
     /// a checkpoint that a drafter shares with it. The loader does not read them.
     ///
@@ -59,6 +63,8 @@ public protocol ModelConversionMetadataProvider {
 }
 
 extension BaseLanguageModel {
+    public func validate(tokenizer: any Tokenizer) throws {}
+
     public var excludedCheckpointNamespaces: [String] { [] }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -129,6 +135,7 @@ public struct LMInput {
     public let image: ProcessedImage?
     public let video: ProcessedVideo?
     public let audio: ProcessedAudio?
+    public let multimodalTokenTypes: MLXArray?
 
     /// Representation of tokenized input text.
     public struct Text {
@@ -234,11 +241,54 @@ public struct LMInput {
         video: LMInput.ProcessedVideo? = nil,
         audio: LMInput.ProcessedAudio? = nil
     ) {
+        self.init(
+            text: text,
+            image: image,
+            video: video,
+            audio: audio,
+            multimodalTokenTypes: nil)
+    }
+
+    public init(
+        text: LMInput.Text,
+        image: LMInput.ProcessedImage? = nil,
+        video: LMInput.ProcessedVideo? = nil,
+        audio: LMInput.ProcessedAudio? = nil,
+        multimodalTokenTypes: MLXArray?
+    ) {
         self.text = text
         self.image = image
         self.video = video
         self.audio = audio
+        self.multimodalTokenTypes = multimodalTokenTypes
     }
+}
+
+/// Validate the shape shared by block-diffusion streaming and return the logical
+/// prompt positions selected by an optional attention mask. A `nil` result means
+/// every prompt position is valid and no gather is needed.
+package func blockDiffusionPromptIndices(
+    mask: MLXArray?, sequenceLength: Int, batchSize: Int, modelName: String
+) throws -> MLXArray? {
+    guard batchSize == 1 else {
+        throw GenerateError.unsupportedBatchSize(modelName: modelName, batchSize: batchSize)
+    }
+    guard let mask else { return nil }
+
+    let values = mask.asType(.bool).flattened().asArray(Bool.self)
+    guard values.count == sequenceLength else {
+        throw GenerateError.invalidAttentionMask(
+            "expected \(sequenceLength) values for a batch-one prompt, got \(values.count).")
+    }
+    guard values.contains(true) else {
+        throw GenerateError.invalidAttentionMask("the prompt cannot be entirely masked.")
+    }
+    guard values.contains(false) else { return nil }
+
+    return MLXArray(
+        values.enumerated().compactMap { index, isValid in
+            isValid ? Int32(index) : nil
+        })
 }
 
 /// ``LanguageModel`` step output. This is consumed internally
@@ -261,6 +311,8 @@ public struct LMOutput {
     }
 
     /// Dictionary of typed ``Key`` to carry state between steps.
+    /// Values must remain unchanged after a step returns. Later steps must produce new values
+    /// so sessions and checkpoints can safely retain earlier state.
     public struct State {
         private var contents: [String: Any]
 
@@ -325,6 +377,17 @@ public enum PrepareResult {
     case logits(LMOutput)
 }
 
+/// Feature flags that describe generation behavior supported by a language model.
+public struct LMModelCapabilities: OptionSet, Sendable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    public static let blockDiffusion = Self(rawValue: 1 << 0)
+}
+
 /// Interface for all Language Models (e.g. LLM, VLM).
 ///
 /// The language model is typically called by the ``TokenIterator`` and it:
@@ -342,6 +405,9 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// module views. The library invokes this lifecycle hook while it has
     /// exclusive access to the model; inference calls must remain read-only.
     func prepare() throws
+
+    /// Feature flags that describe generation behavior supported by the model.
+    var capabilities: LMModelCapabilities { get }
 
     /// Prepare the cache state and consume the ``LMInput``.
     ///
@@ -407,6 +473,75 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// Models may override with a zero-allocation declarative path, but must stay
     /// consistent with ``newCache(parameters:)``.
     func cacheStatus(parameters: GenerateParameters?) throws -> KVCacheStatus
+
+    /// Estimate what generation with these parameters will need, before it runs.
+    ///
+    /// The default implementation traces one forward pass without evaluating it and
+    /// reads the shapes of the caches from ``newCache(parameters:)``. Compressed
+    /// layers are measured on small synthetic keys and values. Models with custom
+    /// caches may override it.
+    func estimator(parameters: GenerateParameters?) throws -> GenerationEstimator
+}
+
+/// Optional interface for text diffusion models that generate a block of tokens
+/// at a time instead of predicting one next-token logit.
+public protocol BlockDiffusionLanguageModel: LanguageModel {
+    var diffusionCanvasLength: Int { get }
+    var diffusionMinimumCanvasLength: Int { get }
+    var diffusionMaxDenoisingSteps: Int { get }
+    var diffusionEntropyBound: Float { get }
+    var diffusionTemperatureMin: Float { get }
+    var diffusionTemperatureMax: Float { get }
+    var diffusionStabilityThreshold: Int { get }
+    var diffusionConfidenceThreshold: Float { get }
+    var diffusionVocabularySize: Int { get }
+    var diffusionDefaultMaxTokens: Int? { get }
+    var diffusionPrefersLogitsSelfConditioning: Bool { get }
+
+    func prepareDiffusion(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws
+    func acceptDiffusionTokens(_ tokens: MLXArray, cache: [KVCache], windowSize: Int?)
+    func diffusionLogits(
+        canvasTokens: MLXArray,
+        cache: [KVCache],
+        selfConditioningLogits: MLXArray?
+    ) -> MLXArray
+    func diffusionLogits(
+        canvasTokens: MLXArray,
+        cache: [KVCache],
+        selfConditioningEmbeddings: MLXArray?
+    ) -> MLXArray
+    func diffusionSelfConditioningWeight() -> MLXArray?
+    func diffusionSelfConditioningEmbeddings(logits: MLXArray, weight: MLXArray?) -> MLXArray
+}
+
+extension BlockDiffusionLanguageModel {
+    public var diffusionMinimumCanvasLength: Int { 64 }
+    public var diffusionTemperatureMin: Float { 0.4 }
+    public var diffusionTemperatureMax: Float { 0.8 }
+    public var diffusionStabilityThreshold: Int { 1 }
+    public var diffusionConfidenceThreshold: Float { 0.005 }
+    public var diffusionDefaultMaxTokens: Int? { nil }
+    public var diffusionPrefersLogitsSelfConditioning: Bool { false }
+
+    public func diffusionLogits(
+        canvasTokens: MLXArray,
+        cache: [KVCache],
+        selfConditioningEmbeddings: MLXArray?
+    ) -> MLXArray {
+        diffusionLogits(
+            canvasTokens: canvasTokens,
+            cache: cache,
+            selfConditioningLogits: selfConditioningEmbeddings)
+    }
+
+    public func diffusionSelfConditioningWeight() -> MLXArray? {
+        nil
+    }
+
+    public func diffusionSelfConditioningEmbeddings(logits: MLXArray, weight: MLXArray?) -> MLXArray
+    {
+        logits
+    }
 }
 
 extension LanguageModel {
@@ -418,6 +553,14 @@ extension LanguageModel {
 
     /// Most language models have no derived inference state to prepare.
     public func prepare() throws {}
+
+    public var capabilities: LMModelCapabilities {
+        var capabilities: LMModelCapabilities = []
+        if self is any BlockDiffusionLanguageModel {
+            capabilities.insert(.blockDiffusion)
+        }
+        return capabilities
+    }
 
     @available(
         *, deprecated, renamed: "prepare(_:cache:state:prefill:)",
@@ -452,6 +595,21 @@ extension LanguageModel {
             cache: try newCache(parameters: parameters),
             plan: plan,
             phase: .planned)
+    }
+
+    public func estimator(parameters: GenerateParameters?) throws -> GenerationEstimator {
+        let configuration = try parameters?.resolvedKVCacheConfiguration()
+        let cache = try newCache(parameters: parameters)
+        // Two tokens take the prefill path, so compiled decode traces stay untouched.
+        let probe = MLXArray([Int32](repeating: 0, count: 2)).reshaped(1, 2)
+        _ = callAsFunction(LMInput.Text(tokens: probe), cache: cache, state: nil)
+        if let configuration {
+            try validateKVCacheCompatibility(cache, configuration: configuration)
+        }
+        let estimate = try GenerationEstimator.Cache(probed: cache, configuration: configuration) {
+            try newCache(parameters: parameters)
+        }
+        return GenerationEstimator(cache: estimate)
     }
 }
 

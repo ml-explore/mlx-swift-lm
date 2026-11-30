@@ -457,9 +457,9 @@ private class MuseGlimmerTextAttention: Module {
         values = values.transposed(0, 2, 1, 3)
 
         if useRope {
-            let offset = cache?.offset ?? 0
-            queries = rope(queries, offset: offset)
-            keys = rope(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
         var output = attentionWithCacheUpdate(
@@ -1130,11 +1130,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var toolCallFormat: ToolCallFormat? { .atem }
-    public var reasoningConfig: ReasoningConfig? {
-        ReasoningConfig(
-            startDelimiter: "to=self<|message|>", endDelimiter: "<|eom|>",
-            promptStrategy: .none, isSpecialToken: true)
-    }
+    public var reasoningConfig: ReasoningConfig? { OnyxReasoningProtocol.glimmer }
 
     public init(_ config: MuseGlimmerConfiguration) {
         self.config = config

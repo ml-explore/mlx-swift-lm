@@ -2,6 +2,10 @@
 
 /// A classified leaf in a potentially nested cache topology.
 struct KVCacheLeaf {
+    enum CheckpointStrategy: Equatable {
+        case trim, copy, deferredCopy, varianceNormalized, unsupported
+    }
+
     enum Kind {
         case recurrent
         case rotating(RotatingKVCache)
@@ -32,6 +36,21 @@ struct KVCacheLeaf {
         return true
     }
 
+    var checkpointStrategy: CheckpointStrategy {
+        switch kind {
+        case .recurrent: .copy
+        // A requested capacity can hold the whole context, so it is copied only when it evicts.
+        case .rotating(let cache):
+            cache.capacityOrigin == .requested && cache.evictedTokenCount == 0
+                ? .deferredCopy : .copy
+        case .varianceNormalized: .varianceNormalized
+        case .simple where cache is ChunkedKVCache: .unsupported
+        case .simple, .affine, .turboQuant: .trim
+        case .unsupported:
+            cache is any AuxiliaryKVCache && cache.isTrimmable ? .trim : .unsupported
+        }
+    }
+
     var isCompressed: Bool {
         switch kind {
         case .affine, .turboQuant, .varianceNormalized: true
@@ -48,7 +67,8 @@ struct KVCacheLeaf {
     /// mixed cache topologies.
     var participatesInTurboQuantBoundaryProtection: Bool {
         switch kind {
-        case .simple, .affine, .turboQuant: true
+        case .simple(let simple): !(simple is DirectAttentionKVCache)
+        case .affine, .turboQuant: true
         case .recurrent, .rotating, .varianceNormalized, .unsupported: false
         }
     }
@@ -76,6 +96,9 @@ struct KVCacheLeaf {
                     requested: affine.groupSize,
                     keyHeadDim: state[0].dim(3),
                     valueHeadDim: state[1].dim(3)) != nil
+            case .turboQuant where simple is DirectAttentionKVCache,
+                .varianceNormalized where simple is DirectAttentionKVCache:
+                return false
             case .turboQuant(let turbo):
                 guard protectedPaths.contains(path) || turbo.keyPrecision == .affineEightBit
                 else { return true }
@@ -104,22 +127,25 @@ struct KVCacheLeaf {
 
 /// The sole traversal and mutation boundary for nested cache topologies.
 enum KVCacheTree {
-    static func leaves(in cache: [KVCache]) -> [KVCacheLeaf] {
+    static func leaves(in cache: [KVCache], includingAuxiliary: Bool = false) -> [KVCacheLeaf] {
         var leaves = [KVCacheLeaf]()
         for (index, entry) in cache.enumerated() {
-            appendLeaves(from: entry, path: [index], to: &leaves)
+            appendLeaves(
+                from: entry, path: [index], includingAuxiliary: includingAuxiliary, to: &leaves)
         }
         return leaves
     }
 
     static func rewrite(
         _ cache: inout [KVCache],
+        includingAuxiliary: Bool = false,
         using transform: (KVCacheLeaf) -> KVCache
     ) {
         for index in cache.indices {
             if let list = cache[index] as? CacheList {
-                list.rewriteLeaves(path: [index], using: transform)
-            } else if !(cache[index] is any AuxiliaryKVCache) {
+                list.rewriteLeaves(
+                    path: [index], includingAuxiliary: includingAuxiliary, using: transform)
+            } else if includingAuxiliary || !(cache[index] is any AuxiliaryKVCache) {
                 let leaf = KVCacheLeaf(path: [index], cache: cache[index])
                 cache[index] = transform(leaf)
             }
@@ -147,13 +173,16 @@ enum KVCacheTree {
     private static func appendLeaves(
         from cache: KVCache,
         path: [Int],
+        includingAuxiliary: Bool,
         to leaves: inout [KVCacheLeaf]
     ) {
         if let list = cache as? CacheList {
             for (index, child) in list.children.enumerated() {
-                appendLeaves(from: child, path: path + [index], to: &leaves)
+                appendLeaves(
+                    from: child, path: path + [index], includingAuxiliary: includingAuxiliary,
+                    to: &leaves)
             }
-        } else if !(cache is any AuxiliaryKVCache) {
+        } else if includingAuxiliary || !(cache is any AuxiliaryKVCache) {
             leaves.append(KVCacheLeaf(path: path, cache: cache))
         }
     }

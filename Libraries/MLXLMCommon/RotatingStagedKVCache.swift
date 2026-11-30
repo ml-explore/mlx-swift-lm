@@ -9,7 +9,7 @@ import MLXNN
 /// `update(keys:values:)` stages its arguments instead of writing them and returns the trailing
 /// window of the live ring followed by everything staged so far -- the same arrays, in the same
 /// chronological order, that the live cache would have returned had it written them.
-final class RotatingStagedKVCache: KVCache {
+final class RotatingStagedKVCache: KVCache, RotatingKVCacheLayout {
     let live: RotatingKVCache
 
     private var stagedKeys: MLXArray?
@@ -36,6 +36,11 @@ final class RotatingStagedKVCache: KVCache {
     var offset: Int { live.offset + stagedCount }
 
     var maxSize: Int? { live.maxSize }
+
+    var preservedPrefixTokens: Int { live.preservedPrefixTokens }
+
+    /// `nil`: ``update(keys:values:)`` gives the keys oldest first.
+    var ringWriteIndex: Int? { nil }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let stagedKeys = stagedKeys.map { concatenated([$0, keys], axis: 2) } ?? keys
