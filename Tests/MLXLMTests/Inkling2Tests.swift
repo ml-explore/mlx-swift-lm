@@ -62,6 +62,22 @@ struct Inkling2ConfigurationTests {
         #expect(text.isSliding(0) && !text.isSliding(5) && !text.isSliding(23))
     }
 
+    @Test("Missing softcaps and route scale take the reference defaults")
+    func referenceDefaults() throws {
+        var json = Self.miniJSON
+        for key in [
+            "\"mlp_gate_softcap\": 4.0,", "\"mlp_up_softcap\": 25.0,", "\"route_scale\": 8.0,",
+            "\"final_logit_softcapping\": 30.0,",
+        ] {
+            #expect(json.contains(key))
+            json = json.replacingOccurrences(of: key, with: "")
+        }
+        let text = try JSONDecoder().decode(Inkling2Configuration.self, from: Data(json.utf8))
+            .textConfiguration
+        #expect(text.gateSoftcap == 4 && text.upSoftcap == 25)
+        #expect(text.routeScale == 8 && text.finalLogitSoftcap == 30)
+    }
+
     @Test("The processor configuration reads the vision settings of config.json")
     func processorConfiguration() throws {
         let config = try JSONDecoder().decode(

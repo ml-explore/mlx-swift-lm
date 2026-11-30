@@ -115,10 +115,11 @@ public struct Inkling2TextConfiguration: Codable, Sendable {
         experts = try c.decode(Int.self, forKey: .experts)
         expertsPerToken = try c.decode(Int.self, forKey: .expertsPerToken)
         intermediateSize = try c.decode(Int.self, forKey: .intermediateSize)
-        gateSoftcap = try c.decodeIfPresent(Float.self, forKey: .gateSoftcap) ?? 0
-        upSoftcap = try c.decodeIfPresent(Float.self, forKey: .upSoftcap) ?? 0
-        routeScale = try c.decodeIfPresent(Float.self, forKey: .routeScale) ?? 1
-        finalLogitSoftcap = try c.decodeIfPresent(Float.self, forKey: .finalLogitSoftcap) ?? 0
+        // Defaults follow the reference configuration, which always applies the softcaps.
+        gateSoftcap = try c.decodeIfPresent(Float.self, forKey: .gateSoftcap) ?? 4
+        upSoftcap = try c.decodeIfPresent(Float.self, forKey: .upSoftcap) ?? 25
+        routeScale = try c.decodeIfPresent(Float.self, forKey: .routeScale) ?? 8
+        finalLogitSoftcap = try c.decodeIfPresent(Float.self, forKey: .finalLogitSoftcap) ?? 30
         loop = try c.decodeIfPresent(Inkling2LoopConfiguration.self, forKey: .loop)
     }
 
