@@ -85,6 +85,53 @@ change, a session with a structured transcript rebuilds automatically on the
 next response. A restored raw cache has no transcript to replay and rejects an
 incompatible request; clear it or create a new session.
 
+## Planning cache memory
+
+``ModelContainer/estimator(parameters:)`` estimates what generation will need
+before it starts. Its ``GenerationEstimator/cache`` follows the model's layer
+types, sliding windows, recurrent state, the requested capacity and rewind
+reserve, and the compression strategy:
+
+```swift
+let estimator = try await container.estimator(parameters: parameters)
+let bytes = estimator.cache.bytes(tokens: 32_768)
+let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+```
+
+A compressed cache stays in full precision until it holds more than its
+compression start, and generation compresses it only after a prefill or a decode
+step. A prompt that crosses the start is written in full precision first, and
+while the cache converts it holds both copies. ``GenerationEstimator/Cache/bytes(tokens:)``
+is what the cache holds once it has compressed, and
+``GenerationEstimator/Cache/peakBytes(tokens:promptTokens:)`` includes the
+conversion, but not the working memory of the conversion itself: variance
+normalization computes in float32 and needs more while it converts.
+`maxTokens(fittingIn:)` uses the peak. Pass `promptTokens` when
+prompts are shorter than the whole context, for example in a chat:
+
+```swift
+let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
+```
+
+The estimate covers the cache, not the activations of a prefill step, which grow
+with ``PrefillParameters/stepSize``.
+
+``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
+holds now. Each ``GenerationEstimator/Cache/Layer`` has its bytes per token,
+fixed bytes, and capacity. Combine layers from several models, such as a target
+and its drafter, with ``GenerationEstimator/Cache/init(layers:)``.
+
+Its ``GenerationEstimator/decode`` reports what one decoded token reads: the
+model's weights and the cache it attends to. The weights belong to the model, so
+pass the bytes they contribute to a token:
+
+```swift
+let perToken = estimator.decode.bytes(tokens: 32_768, weightBytes: weightBytes)
+```
+
+The memory bandwidth of the machine divided by that number projects a decode
+speed.
+
 ## Reusing divergent prefixes
 
 Rotating caches normally discard history beyond their attention window. To reuse
