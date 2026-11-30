@@ -903,26 +903,43 @@ private final class Inkling2Attention: Module {
         let output: MLXArray
         if let quantized = cache as? QuantizedKVCacheProtocol {
             let (quantizedKeys, quantizedValues) = quantized.updateQuantized(keys: k, values: v)
-            let s = quantizedKeys.0.dim(-2)
-            func grouped(_ x: MLXArray?) -> MLXArray? { x?.expandedDimensions(axis: 2) }
-            output = referenceAttention(
-                queries: queries, positionBias: positionBias, sinks: sinks,
-                distance: masks.distance(keys: s, queries: l, ringIndex: nil, keep: 0, evicted: 0),
-                scores: { q in
-                    quantizedMM(
-                        q, grouped(quantizedKeys.0)!, scales: grouped(quantizedKeys.1)!,
-                        biases: grouped(quantizedKeys.2), transpose: true,
-                        groupSize: quantized.groupSize, bits: quantized.bits,
-                        mode: quantized.mode
-                    ).asType(.float32)
-                },
-                values: { weights in
-                    quantizedMM(
-                        weights, grouped(quantizedValues.0)!, scales: grouped(quantizedValues.1)!,
-                        biases: grouped(quantizedValues.2), transpose: false,
-                        groupSize: quantized.groupSize, bits: quantized.bits,
-                        mode: quantized.mode)
-                })
+            if l >= dequantizedPrefillAttentionMinimumLength
+                && Self.usesFusedAttention(queries: queries, keyType: queries.dtype)
+            {
+                // Dequantize once rather than materialize float32 [B, H, L, S] scores.
+                func dense(_ x: (MLXArray, MLXArray, MLXArray?)) -> MLXArray {
+                    dequantized(
+                        x.0, scales: x.1, biases: x.2, groupSize: quantized.groupSize,
+                        bits: quantized.bits, mode: quantized.mode, dtype: queries.dtype)
+                }
+                output = attend(
+                    queries: queries, keys: dense(quantizedKeys), values: dense(quantizedValues),
+                    positionBias: positionBias, sinks: sinks, cache: cache, end: offset + l,
+                    masks: masks)
+            } else {
+                let s = quantizedKeys.0.dim(-2)
+                func grouped(_ x: MLXArray?) -> MLXArray? { x?.expandedDimensions(axis: 2) }
+                output = referenceAttention(
+                    queries: queries, positionBias: positionBias, sinks: sinks,
+                    distance: masks.distance(
+                        keys: s, queries: l, ringIndex: nil, keep: 0, evicted: 0),
+                    scores: { q in
+                        quantizedMM(
+                            q, grouped(quantizedKeys.0)!, scales: grouped(quantizedKeys.1)!,
+                            biases: grouped(quantizedKeys.2), transpose: true,
+                            groupSize: quantized.groupSize, bits: quantized.bits,
+                            mode: quantized.mode
+                        ).asType(.float32)
+                    },
+                    values: { weights in
+                        quantizedMM(
+                            weights, grouped(quantizedValues.0)!,
+                            scales: grouped(quantizedValues.1)!,
+                            biases: grouped(quantizedValues.2), transpose: false,
+                            groupSize: quantized.groupSize, bits: quantized.bits,
+                            mode: quantized.mode)
+                    })
+            }
         } else {
             precondition(
                 !Self.attendsItself(cache),
@@ -946,6 +963,12 @@ private final class Inkling2Attention: Module {
     /// A rotating cache attends itself only as a shortcut; Inkling 2 reads its ring through `update`.
     private static func attendsItself(_ cache: KVCache?) -> Bool {
         cache is KVCacheAttentionProtocol && !(cache is RotatingKVCache)
+    }
+
+    /// Whether ``attend`` runs the fused relative-attention kernel for these queries and keys.
+    private static func usesFusedAttention(queries: MLXArray, keyType: DType) -> Bool {
+        queries.dim(2) > 1 && Device.defaultDevice().deviceType == .gpu
+            && queries.dtype == .bfloat16 && keyType == .bfloat16
     }
 
     /// One token per row through the decode kernels.
@@ -1001,9 +1024,7 @@ private final class Inkling2Attention: Module {
         let s = keys.dim(2)
         let rotating = cache as? RotatingKVCache
         let keep = rotating?.preservedPrefixTokens ?? 0
-        let onGPU = Device.defaultDevice().deviceType == .gpu
-        let bf16 = queries.dtype == .bfloat16 && keys.dtype == .bfloat16
-        if l > 1 && onGPU && bf16 {
+        if Self.usesFusedAttention(queries: queries, keyType: keys.dtype) {
             return inkling2RelativeAttention(
                 q: queries, k: keys, v: values, rel: positionBias, sinks: sinks, scale: scale,
                 window: window, keyStart: MLXArray.full([b], values: MLXArray(Int32(s - end))),

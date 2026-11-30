@@ -753,6 +753,30 @@ struct Inkling2ModelTests {
         #expect(a.logits.shape == [1, 1, 48])
         #expect(maxDifference(a.logits, b.logits) < 1e-2)
     }
+
+    @Test("A long prefill over a quantized cache matches short chunks through quantized matmuls")
+    func quantizedCachePrefill() throws {
+        let model = try Self.makeModel(bfloat16: true)
+        let tokens = MLXArray((0 ..< 80).map { Int32(($0 * 5 + 1) % 48) }).reshaped(1, -1)
+        func quantizedCache() throws -> [KVCache] {
+            var cache = try model.newCache(parameters: nil)
+            _ = model(tokens[0..., ..<8], cache: cache)
+            maybeQuantizeKVCache(cache: &cache, kvBits: 8, kvGroupSize: 32)
+            return cache
+        }
+        let long = try quantizedCache()
+        #expect(long.contains { ($0 as! CacheList)[0] is QuantizedKVCacheProtocol })
+        let whole = model(tokens[0..., 8...], cache: long)
+        let short = try quantizedCache()
+        let chunked = concatenated(
+            [
+                model(tokens[0..., 8 ..< 44], cache: short),
+                model(tokens[0..., 44...], cache: short),
+            ],
+            axis: 1)
+        #expect(whole.shape == [1, 72, 48])
+        #expect(maxDifference(whole, chunked) < 0.1)
+    }
 }
 
 // MARK: - Speculative decoding
