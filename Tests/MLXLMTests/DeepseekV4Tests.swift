@@ -458,14 +458,15 @@ final class DeepseekV4Tests: XCTestCase {
             XCTAssertEqual(joined.gate.asArray(Float.self), [0, 1, 2, 3])
             XCTAssertEqual(short.remainder, 2)
 
-            // Ratio-128 pools do not overlap and keep no previous window.
+            // Ratio-128 pools do not overlap; they keep the last window only for a trim.
             let wide = DeepseekV4PoolCache(ratio: 128)
             XCTAssertFalse(wide.overlap)
             let wideRows = MLXArray(0 ..< 300).asType(.float32).reshaped(1, 300, 1)
             let wideReady = wide.accumulateWindows(kv: wideRows, gate: wideRows)
             XCTAssertEqual(wideReady.kv.dim(1), 256)
             XCTAssertNil(wideReady.previousKV)
-            XCTAssertNil(wide.previousKV)
+            XCTAssertEqual(wide.previousKV?.asArray(Float.self), (128 ..< 256).map(Float.init))
+            XCTAssertNil(wide.earlierKV)
             XCTAssertNil(wide.accumulateWindows(kv: wideRows, gate: wideRows).previousKV)
 
             // Two pooled entries: visible to query t iff index < (t + 1) / 4.
@@ -484,7 +485,8 @@ final class DeepseekV4Tests: XCTestCase {
 
             // The state carries the previous window: the restored cache hands it to its next
             // window, as the original does.
-            XCTAssertEqual(cache.state.count, 5)
+            XCTAssertEqual(cache.state.count, 7)
+            XCTAssertEqual(cache.earlierKV?.asArray(Float.self), [4, 5, 6, 7])
             let restored = DeepseekV4PoolCache(ratio: 4)
             restored.state = cache.state
             restored.metaState = cache.metaState
@@ -498,6 +500,138 @@ final class DeepseekV4Tests: XCTestCase {
                 XCTAssertEqual(window.previousKV?.asArray(Float.self), [8, 9, 10, 11])
                 XCTAssertEqual(window.previousGate?.asArray(Float.self), [8, 9, 10, 11])
             }
+        }
+    }
+
+    /// A trim inside the open window, or back into the last pooled one, replays exactly; a
+    /// deeper trim is refused and changes nothing.
+    func testPoolCacheTrimReopensTheLastWindow() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let rows = MLXArray(0 ..< 300).asType(.float32).reshaped(1, 300, 1)
+            // As the compressor: one pooled entry per completed window.
+            func feed(_ cache: DeepseekV4PoolCache, _ range: Range<Int>)
+                -> (kv: [Float], base: Int, previous: [Float]?)
+            {
+                let ready = cache.accumulateWindows(
+                    kv: rows[0..., range], gate: rows[0..., range])
+                _ = cache.appendPooled(MLXArray.zeros([1, ready.kv.dim(1) / cache.ratio, 1]))
+                return (
+                    ready.kv.asArray(Float.self), ready.base, ready.previousKV?.asArray(Float.self)
+                )
+            }
+
+            let cache = DeepseekV4PoolCache(ratio: 4)
+            _ = feed(cache, 0 ..< 10)
+            XCTAssertEqual(cache.maxTrimCount, 6)
+            XCTAssertTrue(cache.isTrimmable(after: 2))
+            XCTAssertFalse(cache.isTrimmable(after: 6), "two windows completed")
+            XCTAssertEqual(cache.trim(7), 0)
+            XCTAssertEqual(cache.offset, 10)
+            XCTAssertEqual(cache.pooledCount, 2)
+
+            // Back into window 1: its rows reopen and window 0 is the previous one again.
+            XCTAssertEqual(cache.trim(5), 5)
+            XCTAssertEqual(cache.offset, 5)
+            XCTAssertEqual(cache.remainder, 1)
+            XCTAssertEqual(cache.pooledCount, 1)
+            XCTAssertEqual(cache.previousKV?.asArray(Float.self), [0, 1, 2, 3])
+            XCTAssertNil(cache.earlierKV)
+            XCTAssertEqual(cache.maxTrimCount, 5)
+            let replay = feed(cache, 5 ..< 16)
+            XCTAssertEqual(replay.kv, (4 ..< 16).map(Float.init))
+            XCTAssertEqual(replay.base, 4)
+            XCTAssertEqual(replay.previous, [0, 1, 2, 3])
+            XCTAssertEqual(cache.pooledCount, 4)
+            XCTAssertEqual(cache.previousKV?.asArray(Float.self), [12, 13, 14, 15])
+            XCTAssertEqual(cache.earlierKV?.asArray(Float.self), [8, 9, 10, 11])
+
+            // After one reopen the window before is unknown, so a second one is refused.
+            XCTAssertEqual(cache.trim(1), 1)
+            XCTAssertNil(cache.earlierKV)
+            XCTAssertEqual(cache.maxTrimCount, 3)
+            XCTAssertEqual(cache.trim(4), 0)
+            XCTAssertEqual(cache.offset, 15)
+
+            // Ratio-128 pools reopen their last window without an earlier one.
+            let wide = DeepseekV4PoolCache(ratio: 128)
+            _ = feed(wide, 0 ..< 300)
+            XCTAssertEqual(wide.maxTrimCount, 44 + 128)
+            XCTAssertEqual(wide.trim(173), 0)
+            XCTAssertEqual(wide.trim(50), 50)
+            XCTAssertEqual(wide.pooledCount, 1)
+            XCTAssertEqual(wide.maxTrimCount, 122)
+            let wideReplay = feed(wide, 250 ..< 300)
+            XCTAssertEqual(wideReplay.kv, (128 ..< 256).map(Float.init))
+            XCTAssertEqual(wideReplay.base, 128)
+            XCTAssertEqual(wide.offset, 300)
+        }
+    }
+
+    /// Trimming back into the last pooled window and decoding again gives the untrimmed run's
+    /// tokens and logits, as does a cache saved to a prompt cache file and loaded back.
+    func testTrimAndPromptCacheFileReplayUntrimmedRun() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try loadTiny(float32: true)
+            let tokens = (0 ..< 12).map { Int32(2 + $0 * 7 % 120) }
+            func prefill() throws -> [KVCache] {
+                let cache = try model.newCache(parameters: nil)
+                eval(model(MLXArray(Array(tokens[..<3])).reshaped(1, 3), cache: cache))
+                return cache
+            }
+            func decode(_ cache: [KVCache], _ range: Range<Int>) -> [MLXArray] {
+                range.map { t in
+                    let logits = model(MLXArray([tokens[t]]).reshaped(1, 1), cache: cache)[0, -1]
+                    eval(logits)
+                    return logits
+                }
+            }
+            func offsets(_ cache: [KVCache]) -> Set<Int> {
+                Set(KVCacheTree.leaves(in: cache).map(\.cache.offset))
+            }
+            func assertReplays(_ cache: [KVCache], _ expected: [MLXArray], _ label: String) {
+                // `expected[i]` follows token `3 + i`; the replay starts at token 5.
+                for (t, logits) in zip(5 ..< 12, decode(cache, 5 ..< 12)) {
+                    let reference = expected[t - 3]
+                    XCTAssertEqual(
+                        logits.argMax(axis: -1).item(Int.self),
+                        reference.argMax(axis: -1).item(Int.self), "\(label) token \(t)")
+                    XCTAssertLessThanOrEqual(
+                        abs(logits - reference).max().item(Float.self), 1e-6,
+                        "\(label) token \(t)")
+                }
+            }
+
+            let expected = decode(try prefill(), 3 ..< 12)
+
+            // At offset 8 the ratio-4 pools hold two entries and can reopen only the last.
+            let trimmed = try prefill()
+            _ = decode(trimmed, 3 ..< 8)
+            XCTAssertTrue(canTrimPromptCache(trimmed, numTokens: 4))
+            XCTAssertEqual(trimPromptCache(trimmed, numTokens: 5), 0)
+            XCTAssertEqual(offsets(trimmed), [8])
+            XCTAssertEqual(trimPromptCache(trimmed, numTokens: 3), 3)
+            XCTAssertEqual(offsets(trimmed), [5])
+            assertReplays(trimmed, expected, "trimmed")
+
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "deepseek-v4-\(UUID().uuidString).safetensors")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let saved = try prefill()
+            _ = decode(saved, 3 ..< 8)
+            try savePromptCache(url: url, cache: saved)
+            let (loaded, _) = try loadPromptCache(url: url)
+            XCTAssertEqual(
+                loaded.map { String(describing: type(of: $0)) },
+                saved.map { String(describing: type(of: $0)) })
+            XCTAssertEqual(offsets(loaded), [8])
+            for (a, b) in zip(KVCacheTree.leaves(in: loaded), KVCacheTree.leaves(in: saved))
+            where b.cache is DeepseekV4PoolCache {
+                XCTAssertTrue(a.cache is DeepseekV4PoolCache)
+                XCTAssertEqual(a.cache.state.count, b.cache.state.count)
+                XCTAssertEqual(a.cache.metaState, b.cache.metaState)
+            }
+            XCTAssertEqual(trimPromptCache(loaded, numTokens: 3), 3)
+            assertReplays(loaded, expected, "loaded")
         }
     }
 

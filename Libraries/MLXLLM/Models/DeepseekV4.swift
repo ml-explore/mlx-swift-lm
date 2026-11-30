@@ -672,9 +672,19 @@ final class DeepseekV4MoE: Module {
 
 // MARK: - Compressed pool cache
 
-/// One compressed branch (after mlx-vlm's `PoolingCache`): rows of the open window, on ratio-4
-/// pools the last completed window, and one pooled entry per `ratio` tokens seen (`offset`).
+/// One compressed branch (after mlx-vlm's `PoolingCache`): rows of the open window, the last
+/// completed window, and one pooled entry per `ratio` tokens seen (`offset`).
+///
+/// A trim may reach back into the last pooled window, whose raw rows the cache keeps; deeper
+/// trims are refused (`maxTrimCount`).
 final class DeepseekV4PoolCache: BaseKVCache {
+    override class var serializedClassName: String? { "MLXLLM.DeepseekV4PoolCache" }
+
+    /// Registers the type for prompt cache files once, on first use.
+    private static let registration: Void = {
+        try! registerKVCacheType(DeepseekV4PoolCache.self)
+    }()
+
     let ratio: Int
     /// As the reference's `Compressor.overlap`: each ratio-4 entry also pools the window before
     /// it, however the tokens were split into calls.
@@ -685,10 +695,15 @@ final class DeepseekV4PoolCache: BaseKVCache {
     var bufferGate: MLXArray?
     private(set) var remainder = 0
 
-    /// `[B, ratio, D]` raw rows of the last completed window (the reference's
-    /// `kv_state[:, :ratio]`), kept on overlapping pools; `nil` before the first window.
+    /// `[B, ratio, D]` raw rows of the last completed window (on overlapping pools the
+    /// reference's `kv_state[:, :ratio]`); `nil` before the first window.
     private(set) var previousKV: MLXArray?
     private(set) var previousGate: MLXArray?
+
+    /// On overlapping pools, the raw rows of the window before `previousKV`, which a trim into
+    /// the last window makes the previous one again; `nil` when not known.
+    private(set) var earlierKV: MLXArray?
+    private(set) var earlierGate: MLXArray?
 
     /// `[B, capacity, D]` pooled entries in token order, grown `step` at a time; the first
     /// `pooledCount` are live. `nil` before the first window.
@@ -698,6 +713,7 @@ final class DeepseekV4PoolCache: BaseKVCache {
 
     init(ratio: Int) {
         precondition(ratio > 0)
+        _ = Self.registration
         self.ratio = ratio
         self.overlap = ratio == 4
         super.init()
@@ -711,7 +727,8 @@ final class DeepseekV4PoolCache: BaseKVCache {
     }
 
     override func innerState() -> [MLXArray] {
-        [bufferKV, bufferGate, previousKV, previousGate, pooledStorage].compactMap { $0 }
+        [bufferKV, bufferGate, previousKV, previousGate, earlierKV, earlierGate, pooledStorage]
+            .compactMap { $0 }
     }
 
     /// Rows of the windows this call completes `[B, W * ratio, D]`, the first one's position and,
@@ -721,11 +738,17 @@ final class DeepseekV4PoolCache: BaseKVCache {
     {
         let ready = completeWindows(kv: kv, gate: gate)
         let n = ready.kv.dim(1)
-        guard overlap, n > 0 else { return (ready.kv, ready.gate, ready.base, nil, nil) }
+        guard n > 0 else { return (ready.kv, ready.gate, ready.base, nil, nil) }
         let previous = (previousKV, previousGate)
+        if overlap {
+            earlierKV = n > ratio ? ready.kv[0..., (n - 2 * ratio) ..< (n - ratio)] : previousKV
+            earlierGate =
+                n > ratio ? ready.gate[0..., (n - 2 * ratio) ..< (n - ratio)] : previousGate
+        }
         // The last window completed here precedes the next call's first one.
         previousKV = ready.kv[0..., (n - ratio)...]
         previousGate = ready.gate[0..., (n - ratio)...]
+        guard overlap else { return (ready.kv, ready.gate, ready.base, nil, nil) }
         return (ready.kv, ready.gate, ready.base, previous.0, previous.1)
     }
 
@@ -804,20 +827,29 @@ final class DeepseekV4PoolCache: BaseKVCache {
         return poolIndex .< expandedDimensions(queryIndex.floorDivide(Int32(ratio)), axis: 1)
     }
 
-    /// The live arrays only: `[bufferKV, bufferGate]`, then `[previousKV, previousGate]` when
-    /// kept, then the pool trimmed to `pooledCount` when not empty (0, 2, 3, 4 or 5 arrays).
+    /// The live arrays only: `[bufferKV, bufferGate]`, then `[previousKV, previousGate]` and
+    /// `[earlierKV, earlierGate]` when kept, then the pool trimmed to `pooledCount` when not
+    /// empty (0 or 2 to 7 arrays; an odd count ends with the pool).
     override var state: [MLXArray] {
-        get { [bufferKV, bufferGate, previousKV, previousGate, pooled].compactMap { $0 } }
+        get {
+            [
+                bufferKV, bufferGate, previousKV, previousGate, earlierKV, earlierGate,
+                pooledCount > 0 ? pooled : nil,
+            ].compactMap { $0 }
+        }
         set {
-            guard [0, 2, 3, 4, 5].contains(newValue.count) else {
-                fatalError("DeepseekV4PoolCache state must have 0, 2, 3, 4 or 5 arrays")
+            guard newValue.isEmpty || (2 ... 7).contains(newValue.count) else {
+                fatalError("DeepseekV4PoolCache state must have 0 or 2 to 7 arrays")
             }
-            bufferKV = newValue.count >= 2 ? newValue[0] : nil
-            bufferGate = newValue.count >= 2 ? newValue[1] : nil
-            let hasPrevious = newValue.count >= 4
-            previousKV = hasPrevious ? newValue[2] : nil
-            previousGate = hasPrevious ? newValue[3] : nil
-            pooledStorage = newValue.count % 2 == 1 ? newValue[newValue.count - 1] : nil
+            let hasPool = newValue.count % 2 == 1
+            let windows = newValue.isEmpty ? 0 : (newValue.count - (hasPool ? 3 : 2)) / 2
+            bufferKV = newValue.isEmpty ? nil : newValue[0]
+            bufferGate = newValue.isEmpty ? nil : newValue[1]
+            previousKV = windows >= 1 ? newValue[2] : nil
+            previousGate = windows >= 1 ? newValue[3] : nil
+            earlierKV = windows >= 2 ? newValue[4] : nil
+            earlierGate = windows >= 2 ? newValue[5] : nil
+            pooledStorage = hasPool ? newValue[newValue.count - 1] : nil
             pooledCount = pooledStorage?.dim(1) ?? 0
         }
     }
@@ -833,12 +865,72 @@ final class DeepseekV4PoolCache: BaseKVCache {
         }
     }
 
+    override class func restore(state: [MLXArray], metaState: [String]) throws -> any KVCache {
+        guard metaState.count == 3, let ratio = Int(metaState[0]), ratio > 0,
+            let remainder = Int(metaState[1]), let offset = Int(metaState[2]), offset >= 0,
+            remainder == offset % ratio, state.isEmpty || (2 ... 7).contains(state.count)
+        else { throw restoreError("invalid state or metadata \(metaState)") }
+        let cache = DeepseekV4PoolCache(ratio: ratio)
+        cache.state = state
+        cache.metaState = metaState
+        guard cache.pooledCount == offset / ratio else {
+            throw restoreError("\(cache.pooledCount) pooled entries for offset \(offset)")
+        }
+        return cache
+    }
+
+    private static func restoreError(_ message: String) -> Error {
+        NSError(
+            domain: "DeepseekV4PoolCache", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Corrupt prompt cache: \(message)"])
+    }
+
+    override var isTrimmable: Bool { true }
+
+    /// The open window's rows, plus the last pooled window when its raw rows (and, on overlapping
+    /// pools, those of the window before it) are kept.
+    override var maxTrimCount: Int {
+        let canReopen =
+            pooledCount > 0 && previousKV != nil
+            && (!overlap || pooledCount == 1 || earlierKV != nil)
+        return canReopen ? remainder + ratio : remainder
+    }
+
+    /// Whether appending `positions` and trimming them back is exact: the append may complete
+    /// at most one window.
+    override func isTrimmable(after positions: Int) -> Bool {
+        guard positions >= 0 else { return false }
+        let completed = (offset + positions) / ratio - offset / ratio
+        return completed == 0
+            || (completed == 1 && (!overlap || pooledCount == 0 || previousKV != nil))
+    }
+
+    /// Trim `n <= maxTrimCount` tokens; returns 0 and changes nothing for a deeper trim.
+    @discardableResult
+    override func trim(_ n: Int) -> Int {
+        guard n > 0, n <= maxTrimCount else { return 0 }
+        if n > remainder {
+            // Reopen the last pooled window from its raw rows.
+            bufferKV = previousKV![.ellipsis]
+            bufferGate = previousGate![.ellipsis]
+            (previousKV, previousGate) = (earlierKV, earlierGate)
+            (earlierKV, earlierGate) = (nil, nil)
+            pooledCount -= 1
+            remainder += ratio
+        }
+        remainder -= n
+        offset -= n
+        return n
+    }
+
     override func copy() -> any KVCache {
         let new = DeepseekV4PoolCache(ratio: ratio)
         new.bufferKV = bufferKV?[.ellipsis]
         new.bufferGate = bufferGate?[.ellipsis]
         new.previousKV = previousKV?[.ellipsis]
         new.previousGate = previousGate?[.ellipsis]
+        new.earlierKV = earlierKV?[.ellipsis]
+        new.earlierGate = earlierGate?[.ellipsis]
         new.pooledStorage = pooled?[.ellipsis]
         new.pooledCount = pooledCount
         new.step = step
