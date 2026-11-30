@@ -39,6 +39,7 @@ final class KVCacheTypeRegistry: @unchecked Sendable {
         try! register(ArraysCache.self)
         try! register(MambaCache.self)
         try! register(RewindableConvolutionCache.self)
+        try! register(ConvolutionStatesCache.self)
         try! register(TurboQuantKVCache.self)
         try! register(CacheList.self)
     }

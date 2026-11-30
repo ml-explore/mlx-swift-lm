@@ -930,6 +930,27 @@ struct Inkling2SpeculativeDecodingTests {
         storage.rollback(round)
     }
 
+    @Test("A saved prompt cache loads back with convolution states that a round can rewind")
+    func savedCacheRound() throws {
+        let model = try Inkling2ModelTests.makeModel()
+        let tokens = MLXArray((0 ..< 6).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
+        let cache = try model.newCache(parameters: nil)
+        eval(model(tokens[0..., ..<5], cache: cache))
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try savePromptCache(url: url, cache: cache, metadata: [:])
+        let (loaded, _) = try loadPromptCache(url: url)
+
+        let convolution = try #require((loaded[0] as? CacheList)?[1] as? ConvolutionStatesCache)
+        #expect(convolution.offset == 5 && convolution.maximumRewind == 64)
+        let storage = KVCacheStorage(loaded, plan: .disabled)
+        let round = try #require(storage.beginRound(maximumPositions: 8))
+        storage.rollback(round)
+        let next = model(tokens[0..., 5...], cache: loaded)
+        #expect(maxDifference(next, model(tokens[0..., 5...], cache: cache)) < 1e-2)
+    }
+
     @Test("The DSpark draft runs on the target's features and keeps greedy decoding")
     func draftKeepsGreedy() throws {
         let model = try Inkling2ModelTests.makeModel()

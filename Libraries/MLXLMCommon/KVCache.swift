@@ -2126,9 +2126,42 @@ public final class RewindableConvolutionCache: MambaCache {
 /// ``maximumRewind`` positions passes the windows it convolved, so a rejected speculative suffix
 /// rewinds exactly. Decode and prefill writes pass only the next states and keep nothing else.
 ///
-/// The windows are transient: a copy keeps them, a saved prompt cache restores as an
-/// ``ArraysCache``.
+/// The windows are transient: a copy keeps them, a saved prompt cache restores without them, so
+/// the first write after a load is the first that can rewind.
 public final class ConvolutionStatesCache: ArraysCache {
+    public override class var serializedClassName: String? { "ConvolutionStatesCache" }
+
+    public override class func restore(
+        state: [MLXArray], metaState: [String]
+    ) throws -> any KVCache {
+        guard metaState.count == 5,
+            let offset = Int(metaState[0]),
+            let stateLength = Int(metaState[1]),
+            let maximumRewind = Int(metaState[2]),
+            let slotCount = Int(metaState[3]),
+            offset >= 0, stateLength > 0, maximumRewind > 0, slotCount > 0,
+            state.allSatisfy({ $0.ndim == 3 && $0.dim(1) == stateLength })
+        else {
+            throw KVCacheError(
+                message: "Corrupt prompt cache: invalid ConvolutionStatesCache state or metadata.")
+        }
+        let presentSlots =
+            metaState[4].isEmpty ? [] : metaState[4].split(separator: ",").compactMap { Int($0) }
+        guard presentSlots.count == state.count,
+            presentSlots.allSatisfy({ (0 ..< slotCount).contains($0) })
+        else {
+            throw KVCacheError(
+                message: "Corrupt prompt cache: invalid ConvolutionStatesCache slots.")
+        }
+        let cache = ConvolutionStatesCache(
+            slots: slotCount, stateLength: stateLength, maximumRewind: maximumRewind)
+        for (arrayIndex, slotIndex) in presentSlots.enumerated() {
+            cache[slotIndex] = state[arrayIndex]
+        }
+        cache.offset = offset
+        return cache
+    }
+
     public let stateLength: Int
     public let maximumRewind: Int
 
@@ -2202,6 +2235,24 @@ public final class ConvolutionStatesCache: ArraysCache {
         copy.windows = windows
         copy.rewindable = rewindable
         return copy
+    }
+
+    /// Stable prompt-cache metadata. Transient batch lengths are finalized
+    /// before serialization and intentionally excluded.
+    public override var metaState: [String] {
+        get {
+            [
+                "\(offset)", "\(stateLength)", "\(maximumRewind)",
+                "\(slotCount)", presentSlotIndices.map(String.init).joined(separator: ","),
+            ]
+        }
+        set {
+            assertionFailure(
+                """
+                ConvolutionStatesCache.metaState cannot be set directly; \
+                restore through prompt-cache loading.
+                """)
+        }
     }
 }
 
