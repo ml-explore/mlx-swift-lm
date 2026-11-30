@@ -1423,8 +1423,15 @@ public final class DeepseekV4Model: Module, LLMModel {
     /// The window is the architecture's own, and the pools keep every entry (one per 4 or 128
     /// tokens) to match the reference. A requested capacity (`maxKVSize`) throws
     /// `incompatibleCapacity` and KV quantization throws `noCompatibleLayers`.
+    ///
+    /// A rewind reserve (`kvCache.rewind`) goes to every window, so a trim still works once the
+    /// window has wrapped. A trim stays bounded by the pools too: each reopens at most its open
+    /// window and the last pooled one (`DeepseekV4PoolCache.maxTrimCount`).
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        let cache = makeCache()
+        let cache = try makeCache {
+            try makeSlidingWindowKVCache(
+                parameters: parameters, window: self.configuration.slidingWindow)
+        }
         guard let plan = try parameters?.kvCachePlan(), let configuration = plan.configuration
         else { return cache }
         _ = try plan.validated(cache)
@@ -1437,9 +1444,14 @@ public final class DeepseekV4Model: Module, LLMModel {
         return cache
     }
 
+    /// Caches with a plain window, as `newCache(parameters: nil)` makes them.
     func makeCache() -> [KVCache] {
-        layers.map { layer -> KVCache in
-            let window = RotatingKVCache(maxSize: configuration.slidingWindow)
+        makeCache { RotatingKVCache(maxSize: configuration.slidingWindow) }
+    }
+
+    private func makeCache(window makeWindow: () throws -> KVCache) rethrows -> [KVCache] {
+        try layers.map { layer -> KVCache in
+            let window = try makeWindow()
             switch layer.attn.ratio {
             case 0: return window
             case 4:

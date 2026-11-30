@@ -643,6 +643,60 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// A typed rewind reserve goes to every window, so a trim after the window (8) has wrapped
+    /// replays the untrimmed run; without it the wrapped window refuses the trim.
+    func testRewindReserveTrimsPastWindowWrap() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try loadTiny(float32: true)
+            let tokens = (0 ..< 20).map { Int32(2 + $0 * 7 % 120) }
+            let rewind = GenerateParameters(
+                kvCache: KVCacheConfiguration(rewind: try .init(maxTokens: 4)))
+            func prefill(_ parameters: GenerateParameters?) throws -> [KVCache] {
+                let cache = try model.newCache(parameters: parameters)
+                eval(model(MLXArray(Array(tokens[..<3])).reshaped(1, 3), cache: cache))
+                return cache
+            }
+            func decode(_ cache: [KVCache], _ range: Range<Int>) -> [MLXArray] {
+                range.map { t in
+                    let logits = model(MLXArray([tokens[t]]).reshaped(1, 1), cache: cache)[0, -1]
+                    eval(logits)
+                    return logits
+                }
+            }
+            func offsets(_ cache: [KVCache]) -> Set<Int> {
+                Set(KVCacheTree.leaves(in: cache).map(\.cache.offset))
+            }
+
+            let windows = KVCacheTree.leaves(in: try model.newCache(parameters: rewind))
+                .compactMap { $0.cache as? RotatingKVCache }
+            XCTAssertEqual(windows.count, 4)
+            XCTAssertEqual(windows.map(\.rewindCapacity), [4, 4, 4, 4])
+
+            // `expected[i]` follows token `3 + i`.
+            let expected = decode(try prefill(nil), 3 ..< 20)
+
+            let plain = try prefill(nil)
+            _ = decode(plain, 3 ..< 16)
+            XCTAssertEqual(trimPromptCache(plain, numTokens: 3), 0)
+
+            // At offset 16 the ratio-4 pools can reopen their last window (4 rows) and each
+            // window keeps 4 rows past its 8.
+            let trimmed = try prefill(rewind)
+            _ = decode(trimmed, 3 ..< 16)
+            XCTAssertTrue(canTrimPromptCache(trimmed, numTokens: 4))
+            XCTAssertEqual(trimPromptCache(trimmed, numTokens: 3), 3)
+            XCTAssertEqual(offsets(trimmed), [13])
+            for (t, logits) in zip(13 ..< 20, decode(trimmed, 13 ..< 20)) {
+                let reference = expected[t - 3]
+                XCTAssertEqual(
+                    logits.argMax(axis: -1).item(Int.self),
+                    reference.argMax(axis: -1).item(Int.self), "token \(t)")
+                XCTAssertLessThanOrEqual(
+                    abs(logits - reference).max().item(Float.self), 1e-5, "token \(t)")
+            }
+        }
+    }
+
     /// On the bfloat16 checkpoint, pooling and routing equal exactly the reference's float32
     /// computation cast back where the reference casts.
     func testBFloat16PoolingAndRoutingFollowReferenceFloat32() throws {
