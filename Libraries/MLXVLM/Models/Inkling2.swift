@@ -2086,8 +2086,8 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         }
     }
 
-    /// Converts Thinking Machines' layout, strips the `model.` scope and sets each expert layer to
-    /// its checkpoint's quantization.
+    /// Converts Thinking Machines' layout, strips the `model.` scope from the tensors and layer
+    /// settings and sets each expert layer to its checkpoint's quantization.
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
         var weights = [String: MLXArray](minimumCapacity: checkpoint.weights.count)
@@ -2095,6 +2095,16 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
             var key = key
             if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
             weights[key] = value
+        }
+        if let quantization = checkpoint.perLayerQuantization {
+            var settings = [String: BaseConfiguration.QuantizationOption]()
+            for (key, option) in quantization.perLayerQuantization {
+                var key = key
+                if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
+                settings[key] = option
+            }
+            checkpoint.perLayerQuantization = .init(
+                quantization: quantization.quantization, perLayerQuantization: settings)
         }
 
         let text = config.textConfiguration
