@@ -288,6 +288,31 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// A stream width the 4-wide kernel cannot take goes down the op path on the GPU too.
+    func testHyperConnectionWidthNotMultipleOfFourUsesOpPathOnGPU() throws {
+        #if canImport(Metal)
+        try XCTSkipUnless(MTLCreateSystemDefaultDevice() != nil, "no GPU")
+        #else
+        throw XCTSkip("no GPU")
+        #endif
+        var config = try tinyConfiguration()
+        config.hiddenSize = 6
+        let connection = DeepseekV4HyperConnection(config)
+        connection.update(
+            parameters: connection.parameters().mapValues {
+                MLXRandom.uniform(-0.5 ..< 0.5, $0.shape, key: MLXRandom.key(3))
+            })
+        connection.train(false)
+        let row = MLXRandom.normal([1, 3, config.hcMult, 6], key: MLXRandom.key(5))
+        let cpu = Device.withDefaultDevice(.cpu) { connection(row) }
+        let gpu = Device.withDefaultDevice(.gpu) { connection(row) }
+        eval(cpu.0, cpu.1, cpu.2, gpu.0, gpu.1, gpu.2)
+        XCTAssertEqual(gpu.0.shape, [1, 3, 6])
+        XCTAssertLessThanOrEqual(abs(cpu.0 - gpu.0).max().item(Float.self), 2.9e-5, "collapse")
+        XCTAssertLessThanOrEqual(abs(cpu.1 - gpu.1).max().item(Float.self), 1e-5, "post")
+        XCTAssertLessThanOrEqual(abs(cpu.2 - gpu.2).max().item(Float.self), 1e-5, "comb")
+    }
+
     /// `nextTokenLogits` drops rows before a quantized head; its last row equals the full forward's.
     func testNextTokenLogitsMatchesFullForward() throws {
         try Device.withDefaultDevice(.cpu) {

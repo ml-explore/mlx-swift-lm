@@ -440,6 +440,7 @@ private let deepseekV4HCSinkhornCollapseKernel = MLXFast.metalKernel(
         const device T4* x_row3 = (const device T4*)(x_row + 3*D);
         device U4*       out4   = (device U4*)out_row;
 
+        static_assert(D % 4 == 0, "the Swift call site sends other widths to the op path");
         constexpr uint D4 = (uint)D / 4;
 
         for (uint d4 = tid; d4 < D4; d4 += 256) {
@@ -454,14 +455,6 @@ private let deepseekV4HCSinkhornCollapseKernel = MLXFast.metalKernel(
 
             out4[d4] = U4(result);
         }
-
-        #if (D % 4) != 0
-        for (uint d = D4 * 4 + tid; d < (uint)D; d += 256) {
-            float val = p0*(float)x_row[0*D+d] + p1*(float)x_row[1*D+d]
-                      + p2*(float)x_row[2*D+d] + p3*(float)x_row[3*D+d];
-            out_row[d] = (U)val;
-        }
-        #endif
         """)
 
 /// mHC (`hc_attn_*` / `hc_ffn_*`): mixes the `hc_mult` residual streams into one branch input
@@ -525,7 +518,8 @@ final class DeepseekV4HyperConnection: Module {
         let z = MLXFast.rmsNorm(y.reshaped(B, L, H * D), weight: MLXArray.mlxNone, eps: normEps)
         let mixes = matmul(z, fn.T)
         // As the reference: the fused kernel on the GPU outside training, else the op path.
-        if hcMult == 4, !training, Device.defaultDevice().deviceType == .gpu {
+        // The kernel reads rows as 4-wide vectors.
+        if hcMult == 4, D % 4 == 0, !training, Device.defaultDevice().deviceType == .gpu {
             let out = deepseekV4HCSinkhornCollapseKernel(
                 [x, mixes.asType(.float32), scale.asType(.float32), base.asType(.float32)],
                 template: [
