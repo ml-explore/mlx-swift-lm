@@ -680,8 +680,9 @@ final class DeepseekV4MoE: Module {
 final class DeepseekV4PoolCache: BaseKVCache {
     override class var serializedClassName: String? { "MLXLLM.DeepseekV4PoolCache" }
 
-    /// Registers the type for prompt cache files once, on first use.
-    private static let registration: Void = {
+    /// Registers the type for prompt cache files once; `DeepseekV4Model.init` and `init` touch it,
+    /// so a prompt cache file loads in a process that has not made a pool yet.
+    static let registration: Void = {
         try! registerKVCacheType(DeepseekV4PoolCache.self)
     }()
 
@@ -713,10 +714,10 @@ final class DeepseekV4PoolCache: BaseKVCache {
 
     init(ratio: Int) {
         precondition(ratio > 0)
-        _ = Self.registration
         self.ratio = ratio
         self.overlap = ratio == 4
         super.init()
+        _ = DeepseekV4PoolCache.registration
     }
 
     /// `[B, pooledCount, D]` live entries, or `nil` before the first window.
@@ -1404,6 +1405,7 @@ public final class DeepseekV4Model: Module, LLMModel {
         _head.wrappedValue = Linear(
             configuration.hiddenSize, configuration.vocabularySize, bias: false)
         super.init()
+        _ = DeepseekV4PoolCache.registration
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

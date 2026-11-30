@@ -364,6 +364,14 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// Making the model registers the pool cache, so a prompt cache file loads before any cache
+    /// is made. The registry is process-wide, so this checks the lookup right after the init.
+    func testModelInitRegistersPoolCache() throws {
+        _ = DeepseekV4Model(try tinyConfiguration())
+        let type = KVCacheTypeRegistry.shared.type(named: "MLXLLM.DeepseekV4PoolCache")
+        XCTAssertTrue(type == DeepseekV4PoolCache.self)
+    }
+
     /// A requested capacity or KV quantization throws the typed error, from `newCache` and from
     /// generation, instead of running with no effect.
     func testCacheRequestsThatCannotApplyThrow() throws {
