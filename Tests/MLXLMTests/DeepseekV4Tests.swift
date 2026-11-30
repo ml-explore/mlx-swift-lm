@@ -414,6 +414,26 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// Generation's check of a supplied cache has no model hook, so legacy `kvBits` with a cache
+    /// made without `newCache` runs as documented: in full precision, no layer converted.
+    func testSuppliedCacheWithLegacyKVBitsRunsFullPrecision() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try loadTiny()
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([Int32(2), 3, 4])), model: model,
+                cache: model.makeCache(),
+                parameters: GenerateParameters(maxTokens: 2, kvBits: 4, temperature: 0))
+            XCTAssertNotNil(iterator.next())
+            XCTAssertNotNil(iterator.next())
+            let leaves = KVCacheTree.leaves(in: iterator.cache)
+            XCTAssertEqual(leaves.count, 9)
+            XCTAssertFalse(leaves.contains { $0.isCompressed })
+            XCTAssertTrue(
+                leaves.allSatisfy { $0.cache is RotatingKVCache || $0.cache is DeepseekV4PoolCache }
+            )
+        }
+    }
+
     func testPoolCacheCompletesWindowsAcrossChunksAndDecode() throws {
         try Device.withDefaultDevice(.cpu) {
             let cache = DeepseekV4PoolCache(ratio: 4)

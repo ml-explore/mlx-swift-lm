@@ -1422,7 +1422,12 @@ public final class DeepseekV4Model: Module, LLMModel {
 
     /// The window is the architecture's own, and the pools keep every entry (one per 4 or 128
     /// tokens) to match the reference. A requested capacity (`maxKVSize`) throws
-    /// `incompatibleCapacity` and KV quantization throws `noCompatibleLayers`.
+    /// `incompatibleCapacity` and KV quantization throws `noCompatibleLayers`, even under an
+    /// explicit `.allowPartial`, since no layer here can be quantized.
+    ///
+    /// Only this method rejects quantization. A cache the caller supplies goes through
+    /// generation's own check, which has no model hook: a typed request with the default policy
+    /// still throws there, but legacy `kvBits` or `.allowPartial` runs in full precision.
     ///
     /// A rewind reserve (`kvCache.rewind`) goes to every window, so a trim still works once the
     /// window has wrapped. A trim stays bounded by the pools too: each reopens at most its open
