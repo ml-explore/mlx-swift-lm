@@ -364,6 +364,48 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// A requested capacity or KV quantization throws the typed error, from `newCache` and from
+    /// generation, instead of running with no effect.
+    func testCacheRequestsThatCannotApplyThrow() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = DeepseekV4Model(try tinyConfiguration())
+            let input = LMInput(tokens: MLXArray([Int32(2), 3, 4]))
+            // Every pool (2 + 1 + 2) is outside the capacity; the windows are the model's own.
+            let capacity = KVCacheConfigurationError.incompatibleCapacity(expected: 16, count: 5)
+            let affine = KVCacheConfigurationError.noCompatibleLayers(strategy: .affine)
+            let typedAffine = GenerateParameters(
+                kvCache: KVCacheConfiguration(
+                    strategy: .affine(try AffineKVCacheConfiguration(bits: 4))))
+            let cases: [(GenerateParameters, KVCacheConfigurationError)] = [
+                (GenerateParameters(maxKVSize: 16), capacity),
+                (GenerateParameters(kvBits: 4), affine),
+                (typedAffine, affine),
+            ]
+            for (parameters, expected) in cases {
+                XCTAssertThrowsError(try model.newCache(parameters: parameters)) {
+                    XCTAssertEqual($0 as? KVCacheConfigurationError, expected)
+                }
+                XCTAssertThrowsError(
+                    try TokenIterator(input: input, model: model, parameters: parameters)
+                ) {
+                    XCTAssertEqual($0 as? KVCacheConfigurationError, expected)
+                }
+            }
+            // A cache made without `newCache` meets the same check when generation validates it.
+            for (parameters, expected) in [cases[0], cases[2]] {
+                XCTAssertThrowsError(
+                    try TokenIterator(
+                        input: input, model: model, cache: model.makeCache(),
+                        parameters: parameters)
+                ) {
+                    XCTAssertEqual($0 as? KVCacheConfigurationError, expected)
+                }
+            }
+            XCTAssertEqual(try model.newCache(parameters: GenerateParameters()).count, 4)
+            XCTAssertEqual(try model.newCache(parameters: nil).count, 4)
+        }
+    }
+
     func testPoolCacheCompletesWindowsAcrossChunksAndDecode() throws {
         try Device.withDefaultDevice(.cpu) {
             let cache = DeepseekV4PoolCache(ratio: 4)

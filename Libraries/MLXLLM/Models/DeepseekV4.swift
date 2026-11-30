@@ -1326,11 +1326,21 @@ public final class DeepseekV4Model: Module, LLMModel {
             logits: projectLogits(quantizedVocabularyProjectionInput(hidden, projection: head)))
     }
 
-    /// The window is the architecture's own; the pools grow with the context (one entry per 4
-    /// or 128 tokens), so `maxKVSize` and KV quantization do not apply.
+    /// The window is the architecture's own, and the pools keep every entry (one per 4 or 128
+    /// tokens) to match the reference. A requested capacity (`maxKVSize`) throws
+    /// `incompatibleCapacity` and KV quantization throws `noCompatibleLayers`.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        _ = try parameters?.kvCachePlan()
-        return makeCache()
+        let cache = makeCache()
+        guard let plan = try parameters?.kvCachePlan(), let configuration = plan.configuration
+        else { return cache }
+        _ = try plan.validated(cache)
+        // The legacy fields resolve to `allowPartial`, which validation accepts with no layer
+        // quantized.
+        let strategy = configuration.strategy.identifier
+        guard strategy == .fullPrecision else {
+            throw KVCacheConfigurationError.noCompatibleLayers(strategy: strategy)
+        }
+        return cache
     }
 
     func makeCache() -> [KVCache] {
