@@ -53,6 +53,10 @@ struct TextToolCallRecoveryScanner: Sendable {
         case gemma4
         case qwenFunction
         case mistral
+        /// A DeepSeek-V4 `<｜DSML｜invoke` whose `<｜DSML｜tool_calls>` opener
+        /// the model left out (vllm-project/vllm#48931). Registered only when
+        /// DeepSeek-V4 is the selected format.
+        case dsmlInvoke
     }
 
     private enum Kind: Sendable, Equatable {
@@ -98,13 +102,20 @@ struct TextToolCallRecoveryScanner: Sendable {
         case explicit(ExplicitKind)
         case declaredArgs(name: String)
         case nativeNamedJSON
+        /// A closed orphan DSML invoke waiting to see what follows it: the
+        /// block close the model may still write, another invoke, or text.
+        case dsmlInvokeTail
 
         func shouldInspect(_ chunk: String) -> Bool {
             switch self {
             case .explicit(.mistral), .declaredArgs, .nativeNamedJSON:
                 chunk.contains("}")
-            case .explicit(.toolCallFrame), .explicit(.gemma4), .explicit(.qwenFunction):
+            case .explicit(.toolCallFrame), .explicit(.gemma4), .explicit(.qwenFunction),
+                .explicit(.dsmlInvoke):
                 chunk.contains(">")
+            case .dsmlInvokeTail:
+                // Any non-whitespace decides it; prose after the call must not wait for EOS.
+                !chunk.allSatisfy(\.isWhitespace)
             }
         }
     }
@@ -129,6 +140,7 @@ struct TextToolCallRecoveryScanner: Sendable {
         startTag: "<tool_call>", endTag: "</tool_call>")
     private let gemmaParser = GemmaFunctionParser(
         startTag: "<|tool_call>", endTag: "<tool_call|>", escapeMarker: "<|\"|>")
+    private let dsmlParser = DeepSeekV4ToolCallParser()
 
     /// Provenance for every call promoted by recovery, in source order.
     private(set) var events: [ToolCallRecoveryEvent] = []
@@ -188,6 +200,13 @@ struct TextToolCallRecoveryScanner: Sendable {
                 ("<function=", .qwenFunction), ("[TOOL_CALLS]", .mistral),
             ] where !signals.contains(where: { $0.text == marker }) {
                 signals.append(Signal(text: marker, kind: .explicit(kind)))
+            }
+            // An orphan invoke is DeepSeek-V4's own syntax missing its opener,
+            // so it is recovered only for that format. Inside a native block the
+            // frame context hides it from this signal.
+            if primaryFormat == .deepseekV4 {
+                signals.append(
+                    Signal(text: DeepSeekV4ToolCallParser.invokeOpen, kind: .explicit(.dsmlInvoke)))
             }
         }
         signals.append(Signal(text: "<thinking>", kind: .reasoning(close: "</thinking>")))
@@ -532,7 +551,9 @@ struct TextToolCallRecoveryScanner: Sendable {
                         {
                             recordEvent(
                                 for: call, kind: match.signal.kind,
-                                repair: .alternateDialect, wasIncompleteAtEOS: false)
+                                repair: explicitKind == .dsmlInvoke
+                                    ? .missingOuterOpen : .alternateDialect,
+                                wasIncompleteAtEOS: false)
                             output.append(.toolCall(call, rawText: raw))
                         } else {
                             output.append(rejection(for: raw, kind: explicitKind, atEOS: false))
@@ -548,7 +569,10 @@ struct TextToolCallRecoveryScanner: Sendable {
                                     toolName: extractToolName(from: raw, kind: explicitKind)))
                             context = .opaqueUntilEOS
                         } else {
-                            pendingCandidate = .explicit(explicitKind)
+                            pendingCandidate =
+                                explicitKind == .dsmlInvoke
+                                    && buffer.contains(DeepSeekV4ToolCallParser.invokeClose)
+                                ? .dsmlInvokeTail : .explicit(explicitKind)
                             break scanLoop
                         }
                     case .malformed(let consumed):
@@ -664,10 +688,12 @@ struct TextToolCallRecoveryScanner: Sendable {
             if let call = recoverExplicit(
                 buffer, as: explicitKind, allowMissingOuterEnd: allowMissingOuterEnd)
             {
+                let repair: ToolCallRecoveryEvent.Repair =
+                    explicitKind == .dsmlInvoke
+                    ? .missingOuterOpen
+                    : allowMissingOuterEnd ? .missingOuterClose : .alternateDialect
                 recordEvent(
-                    for: call, kind: match.signal.kind,
-                    repair: allowMissingOuterEnd ? .missingOuterClose : .alternateDialect,
-                    wasIncompleteAtEOS: true)
+                    for: call, kind: match.signal.kind, repair: repair, wasIncompleteAtEOS: true)
                 output.append(.toolCall(call, rawText: buffer))
                 previousSourceCharacter = buffer.last
             } else {
@@ -1181,6 +1207,29 @@ struct TextToolCallRecoveryScanner: Sendable {
             let tail = String(text[brace...])
             guard let split = jsonScanner.splitLeadingObject(from: tail) else { return .needMore }
             return .complete(end: text.index(brace, offsetBy: split.object.count))
+
+        case .dsmlInvoke:
+            let blockClose = dsmlParser.endTag ?? ""
+            guard let close = text.range(of: DeepSeekV4ToolCallParser.invokeClose) else {
+                if let stray = text.range(of: blockClose) {
+                    return .malformed(consumed: stray.upperBound)
+                }
+                return .needMore
+            }
+            // One invoke is one candidate. The block close the model may still
+            // write after it belongs to the call; another invoke starts the next.
+            var afterClose = close.upperBound
+            while afterClose < text.endIndex, text[afterClose].isWhitespace {
+                afterClose = text.index(after: afterClose)
+            }
+            let rest = text[afterClose...]
+            if rest.isEmpty || (blockClose.hasPrefix(rest) && rest.count < blockClose.count) {
+                return .needMore
+            }
+            if rest.hasPrefix(blockClose) {
+                return .complete(end: text.index(afterClose, offsetBy: blockClose.count))
+            }
+            return .complete(end: close.upperBound)
         }
     }
 
@@ -1219,6 +1268,7 @@ struct TextToolCallRecoveryScanner: Sendable {
         case .explicit(.gemma4): dialect = .gemma4
         case .explicit(.qwenFunction): dialect = .qwenFunction
         case .explicit(.mistral): dialect = .mistral
+        case .explicit(.dsmlInvoke): dialect = .dsmlInvoke
         case .declaredArgs: dialect = .declaredArgs
         case .nativeFrame, .nativeUntilEOS, .nativeInlineJSON, .nativeNamedJSON, .opaqueJSONValue,
             .reasoning, .codeBacktick, .codeTilde:
@@ -1251,6 +1301,10 @@ struct TextToolCallRecoveryScanner: Sendable {
             call = parseStrictQwenFunction(raw, allowMissingFunctionClose: allowMissingOuterEnd)
         case .mistral:
             call = parseMistralStyle(raw)
+        case .dsmlInvoke:
+            // Exactly one invoke, as the candidate extent cuts it.
+            let calls = dsmlParser.parseFrame(content: raw, tools: tools)
+            call = calls.count == 1 ? calls[0] : nil
         }
 
         guard let call, allowedToolNames.contains(call.function.name) else { return nil }
@@ -1335,6 +1389,14 @@ struct TextToolCallRecoveryScanner: Sendable {
             let name = text[..<delimiter.lowerBound]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return name.isEmpty ? nil : name
+        case .dsmlInvoke:
+            guard let open = raw.range(of: DeepSeekV4ToolCallParser.invokeOpen),
+                let nameStart = raw.range(
+                    of: "name=\"", range: open.upperBound ..< raw.endIndex)?.upperBound,
+                let nameEnd = raw[nameStart...].firstIndex(of: "\"")
+            else { return nil }
+            let name = raw[nameStart ..< nameEnd]
+            return name.isEmpty ? nil : String(name)
         }
     }
 

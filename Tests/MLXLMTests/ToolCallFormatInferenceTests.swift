@@ -14,6 +14,7 @@ struct ToolCallFormatInferenceTests {
         "Each dialect is recognized by its template markers",
         arguments: [
             ("<minimax:tool_call>{...}</minimax:tool_call>", ToolCallFormat.minimaxM2),
+            ("{%- set dsml_token = '｜DSML｜' -%}<{{ dsml_token }}tool_calls>", .deepseekV4),
             (#"<function name="{{ name }}"><param name="k">v</param></function>"#, .miniCPM5),
             (#"<|tool_call>call:{{ name }}{...}<tool_call|>"#, .gemma4),
             ("<start_function_call>call:{{ name }}<end_function_call>", .gemma),
@@ -68,6 +69,7 @@ struct ToolCallFormatInferenceTests {
             ("kimi_k2", .kimiK2),
             ("mistral", .mistral),
             ("minimax_m2", .minimaxM2),
+            ("deepseek_v4", .deepseekV4),
             ("minicpm5", .miniCPM5),
             ("json_tools", .json),
         ] as [(String, ToolCallFormat)]
