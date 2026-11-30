@@ -531,6 +531,36 @@ final class DeepseekV4Tests: XCTestCase {
         }
     }
 
+    /// `restore` refuses a state whose shapes or offset the cache could not have saved.
+    func testPoolCacheRestoreRejectsInconsistentState() throws {
+        let rows = MLXArray.zeros([1, 4, 6])
+        let pool = MLXArray.zeros([1, 1, 3])
+        XCTAssertNoThrow(
+            try DeepseekV4PoolCache.restore(state: [rows, rows, pool], metaState: ["4", "1", "5"]))
+        XCTAssertNoThrow(try DeepseekV4PoolCache.restore(state: [], metaState: ["4", "0", "0"]))
+        let invalid: [(String, [MLXArray], [String])] = [
+            ("no arrays for a nonzero offset", [], ["4", "3", "3"]),
+            (
+                "buffer shorter than the ratio", [MLXArray.zeros([1, 3, 6]), rows], ["4", "1", "1"]
+            ),
+            (
+                "previous window shorter than the ratio",
+                [rows, rows, MLXArray.zeros([1, 2, 6]), rows, pool], ["4", "1", "5"]
+            ),
+            ("batch mismatch", [rows, MLXArray.zeros([2, 4, 6]), pool], ["4", "1", "5"]),
+            ("pool batch mismatch", [rows, rows, MLXArray.zeros([2, 1, 3])], ["4", "1", "5"]),
+            (
+                "kv width mismatch", [rows, rows, MLXArray.zeros([1, 4, 8]), rows, pool],
+                ["4", "1", "5"]
+            ),
+            ("not three-dimensional", [rows, MLXArray.zeros([1, 4, 6, 1])], ["4", "1", "1"]),
+        ]
+        for (label, state, metaState) in invalid {
+            XCTAssertThrowsError(
+                try DeepseekV4PoolCache.restore(state: state, metaState: metaState), label)
+        }
+    }
+
     /// A trim inside the open window, or back into the last pooled one, replays exactly; a
     /// deeper trim is refused and changes nothing.
     func testPoolCacheTrimReopensTheLastWindow() throws {

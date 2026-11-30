@@ -871,6 +871,20 @@ final class DeepseekV4PoolCache: BaseKVCache {
             let remainder = Int(metaState[1]), let offset = Int(metaState[2]), offset >= 0,
             remainder == offset % ratio, state.isEmpty || (2 ... 7).contains(state.count)
         else { throw restoreError("invalid state or metadata \(metaState)") }
+        guard !state.isEmpty || offset == 0 else {
+            throw restoreError("no arrays for offset \(offset)")
+        }
+        // Raw rows come in kv/gate pairs of `[B, ratio, width]`; the pool is `[B, P, D]`.
+        let rows = Array(state.prefix(state.count / 2 * 2))
+        let kvRows = stride(from: 0, to: rows.count, by: 2).map { rows[$0] }
+        let gateRows = stride(from: 1, to: rows.count, by: 2).map { rows[$0] }
+        let batch = state.first?.dim(0)
+        guard state.allSatisfy({ $0.ndim == 3 && $0.dim(0) == batch }),
+            rows.allSatisfy({ $0.dim(1) == ratio }),
+            Set(kvRows.map { $0.dim(2) }).count <= 1, Set(gateRows.map { $0.dim(2) }).count <= 1
+        else {
+            throw restoreError("array shapes \(state.map(\.shape)) for ratio \(ratio)")
+        }
         let cache = DeepseekV4PoolCache(ratio: ratio)
         cache.state = state
         cache.metaState = metaState
