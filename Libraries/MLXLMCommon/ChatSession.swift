@@ -196,7 +196,7 @@ public struct SpeculativeDecodingConfig: Sendable {
 ///   the session when that retained context is no longer needed.
 public final class ChatSession {
 
-    private struct Conversation: Sendable {
+    private struct Conversation {
         var messages: [Chat.Message]
         // Do not repeatedly rebuild the transcript after an MTP attempt fails.
         var allowsMTPRecovery = true
@@ -2242,9 +2242,8 @@ public final class ChatSession {
     ///   this one
     /// - Returns: a session that owns a copy of this session's cache
     public nonisolated(nonsending) func fork(history: [Chat.Message]? = nil) async -> ChatSession {
-        let history = SendableBox(history)
         let forked = await cache.read { cache in
-            SendableBox(history.consume().map(cache.replacingTranscript) ?? cache.copy())
+            SendableBox(history.map(cache.replacingTranscript) ?? cache.copy())
         }.consume()
         return ChatSession(forking: self, cache: forked)
     }
