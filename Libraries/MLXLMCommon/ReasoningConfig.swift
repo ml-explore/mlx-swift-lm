@@ -31,6 +31,12 @@ public enum ReasoningPromptStrategy: Sendable, Equatable {
     /// model's own template default.
     case templateFlag(key: String, defaultOn: Bool)
 
+    /// Toggleable via a string-valued chat-template keyword argument, such as
+    /// DeepSeek-V4's `thinking_mode` (`"thinking"` / `"chat"`). The template
+    /// receives `onValue` or `offValue`; `defaultOn` picks between them when the
+    /// caller expresses no preference, matching the template's own default.
+    case templateValue(key: String, onValue: String, offValue: String, defaultOn: Bool)
+
     /// The model always reasons and cannot be turned off (e.g. DeepSeek-R1).
     case alwaysOn
 
@@ -52,6 +58,8 @@ public enum ReasoningPromptStrategy: Sendable, Equatable {
         switch self {
         case .templateFlag(let key, let defaultOn):
             return [key: thinkingEnabled ?? defaultOn]
+        case .templateValue(let key, let onValue, let offValue, let defaultOn):
+            return [key: (thinkingEnabled ?? defaultOn) ? onValue : offValue]
         case .alwaysOn:
             if thinkingEnabled == false {
                 throw ReasoningError.cannotDisableReasoning
@@ -66,6 +74,19 @@ public enum ReasoningPromptStrategy: Sendable, Equatable {
             if thinkingEnabled == false {
                 throw ReasoningError.cannotDisableReasoning
             }
+            return nil
+        }
+    }
+
+    /// The template's own thinking default for a strategy the caller can toggle
+    /// (``templateFlag(key:defaultOn:)`` and
+    /// ``templateValue(key:onValue:offValue:defaultOn:)``), or `nil` for
+    /// ``alwaysOn`` and ``none``.
+    public var toggleDefault: Bool? {
+        switch self {
+        case .templateFlag(_, let defaultOn), .templateValue(_, _, _, let defaultOn):
+            return defaultOn
+        case .alwaysOn, .none:
             return nil
         }
     }
@@ -240,6 +261,22 @@ public struct ReasoningConfig: Sendable, Equatable {
         isSpecialToken: true,
         implicitEndDelimiters: ["<|tool_call>"],
         channel: .gemma4)
+
+    /// DeepSeek-V4: `<think>` / `</think>` (tokens 128821 and 128822 of
+    /// deepseek-ai/DeepSeek-V4-Flash, added but not special), toggled by the
+    /// string `thinking_mode` that DeepSeek's `encoding_dsv4.py` takes
+    /// (`"thinking"` / `"chat"`, default `"chat"`).
+    ///
+    /// The template ends the prompt with `<think>` in thinking mode and `</think>`
+    /// in chat mode. The model can open a DSML block without closing its
+    /// reasoning first (as reported in vllm-project/vllm#48931), so that marker
+    /// also ends it. DeepSeek publishes no early-stopping text, so no budget
+    /// transition is declared.
+    public static let deepseekV4 = ReasoningConfig(
+        startDelimiter: "<think>", endDelimiter: "</think>",
+        promptStrategy: .templateValue(
+            key: "thinking_mode", onValue: "thinking", offValue: "chat", defaultOn: false),
+        implicitEndDelimiters: ["<｜DSML｜tool_calls>"])
 }
 
 /// A reasoning block a chat template prefilled at the end of a prompt.

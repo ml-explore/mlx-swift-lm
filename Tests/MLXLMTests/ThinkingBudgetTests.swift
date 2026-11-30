@@ -592,6 +592,72 @@ final class ThinkingBudgetTests: XCTestCase {
             tokenizer.encode(text: "</think>", addSpecialTokens: false))
     }
 
+    // MARK: - DeepSeek-V4
+
+    /// DeepSeek-V4 declares no transition, so a hard budget needs the caller's.
+    func testDeepSeekV4BudgetNeedsACallerTransition() throws {
+        XCTAssertThrowsError(
+            try ThinkingBudgetProcessor(
+                configuration: ThinkingBudgetConfiguration(maximumTokenCount: 2),
+                reasoning: .deepseekV4,
+                tokenizer: tokenizer)
+        ) { error in
+            XCTAssertEqual(error as? ThinkingBudgetError, .unsupportedReasoningProtocol)
+        }
+    }
+
+    /// Thinking mode ends the prompt with `<think>`; the budget closes it with
+    /// `</think>` and leaves the answer alone.
+    func testDeepSeekV4ThinkingModePromptIsBudgeted() throws {
+        var processor = try ThinkingBudgetProcessor(
+            configuration: ThinkingBudgetConfiguration(
+                maximumTokenCount: 2, transitionOverride: .immediate),
+            reasoning: .deepseekV4,
+            tokenizer: tokenizer)
+        processor.prompt(tokens("<｜User｜>Hi<｜Assistant｜><think>"))
+
+        XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
+        XCTAssertEqual(sample(&processor, modelToken: ascii("B")), ascii("B"))
+        for expected in tokenizer.encode(text: "</think>", addSpecialTokens: false) {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("Z")), expected)
+        }
+        XCTAssertEqual(sample(&processor, modelToken: ascii("Z")), ascii("Z"))
+    }
+
+    /// Chat mode ends the prompt with `</think>`, so there is nothing to budget.
+    func testDeepSeekV4ChatModePromptIsNotBudgeted() throws {
+        var processor = try ThinkingBudgetProcessor(
+            configuration: ThinkingBudgetConfiguration(
+                maximumTokenCount: 1, transitionOverride: .immediate),
+            reasoning: .deepseekV4,
+            tokenizer: tokenizer)
+        processor.prompt(tokens("<｜User｜>Hi<｜Assistant｜></think>"))
+
+        for _ in 0 ..< 5 {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
+        }
+    }
+
+    /// A DSML block opened from inside the reasoning ends it, so the budget
+    /// never writes `</think>` into tool-call arguments.
+    func testDeepSeekV4ToolCallBlockEndsTheBudget() throws {
+        var processor = try ThinkingBudgetProcessor(
+            configuration: ThinkingBudgetConfiguration(
+                maximumTokenCount: 32, transitionOverride: .immediate),
+            reasoning: .deepseekV4,
+            tokenizer: tokenizer)
+        processor.prompt(tokens("<｜Assistant｜><think>"))
+
+        for token in tokenizer.encode(text: "plan<｜DSML｜tool_calls>", addSpecialTokens: false) {
+            XCTAssertEqual(sample(&processor, modelToken: token), token)
+        }
+        for token in tokenizer.encode(
+            text: #"<｜DSML｜invoke name="search">"#, addSpecialTokens: false)
+        {
+            XCTAssertEqual(sample(&processor, modelToken: token), token)
+        }
+    }
+
     // MARK: - Fail-safe
 
     /// Losing sync with the sampler must never trap. `precondition` would take
