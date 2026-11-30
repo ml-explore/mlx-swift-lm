@@ -266,15 +266,80 @@ import Testing
         #expect(estimate.layers.allSatisfy { $0.strategy == .varianceNormalized })
     }
 
-    @Test func compressionStartDoesNotChangeTheEstimate() throws {
-        let late = GenerateParameters(
+    @Test func compressionStartKeepsFullPrecisionUntilItIsReached() throws {
+        let parameters = GenerateParameters(
             kvCache: KVCacheConfiguration(
-                strategy: .affine(try .init(bits: 4, compressionStart: 100_000))))
-        let early = GenerateParameters(
-            kvCache: KVCacheConfiguration(strategy: .affine(.fourBit)))
-        #expect(
-            try qwen3().estimator(parameters: late).cache
-                == qwen3().estimator(parameters: early).cache)
+                strategy: .affine(try .init(bits: 4, compressionStart: 300))))
+        let estimate = try expectEstimateMatchesGeneration(
+            qwen3(), parameters: parameters, tokens: 256)
+        try expectEstimateMatchesGeneration(
+            qwen3(), parameters: parameters, allowingStepSlack: true, tokens: 512)
+        let fullPrecision = try qwen3().estimator(parameters: .init()).cache
+        for layer in estimate.layers {
+            #expect(layer.compressionStart == 300)
+            #expect(layer.uncompressedBytesPerToken == 2 * 64 * 4)
+            #expect(layer.bytesPerToken < layer.uncompressedBytesPerToken / 3)
+        }
+        #expect(estimate.bytes(tokens: 300) == fullPrecision.bytes(tokens: 300))
+        #expect(estimate.bytes(tokens: 301) < fullPrecision.bytes(tokens: 301) / 3)
+    }
+
+    @Test func peakIncludesTheConversionOfAPrompt() {
+        let estimate = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 10, compressionStart: 100)
+        ])
+        #expect(estimate.bytes(tokens: 100) == 1_000)
+        #expect(estimate.bytes(tokens: 101) == 303)
+        #expect(estimate.peakBytes(tokens: 50) == 500)
+        // The whole context arrives as one prompt and converts at 200 tokens.
+        #expect(estimate.peakBytes(tokens: 200) == 2_000 + 600)
+        // A 50-token prompt that crosses the start converts by 150 tokens.
+        #expect(estimate.peakBytes(tokens: 200, promptTokens: 50) == 1_500 + 450)
+        // Decoding past the start converts at 101 tokens, then the cache grows compressed.
+        #expect(estimate.peakBytes(tokens: 200, promptTokens: 1) == 1_010 + 303)
+        #expect(estimate.peakBytes(tokens: 1_000, promptTokens: 1) == 3_000)
+
+        #expect(estimate.maxTokens(fittingIn: 2_600) == 200)
+        #expect(estimate.maxTokens(fittingIn: 1_313, promptTokens: 1) == 437)
+        // The conversion at 101 tokens does not fit, so the cache stays at the start.
+        #expect(estimate.maxTokens(fittingIn: 1_312, promptTokens: 1) == 100)
+    }
+
+    @Test func onePromptConvertsEveryStartItCrosses() {
+        func layer(_ path: Int, start: Int) -> GenerationEstimator.Cache.Layer {
+            .init(
+                path: [path], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 10, compressionStart: start)
+        }
+        let estimate = GenerationEstimator.Cache(layers: [layer(0, start: 0), layer(1, start: 100)])
+        #expect(estimate.peakBytes(tokens: 200) == 2 * (2_000 + 600))
+    }
+
+    @Test func extremeBudgetsAndStartsDoNotOverflow() {
+        let unbounded = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 2, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 1, compressionStart: 0)
+        ])
+        #expect(unbounded.maxTokens(fittingIn: .max) == Int.max / 3)
+        let bounded = GenerationEstimator.Cache(layers: [
+            .init(
+                path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 2, fixedBytes: 0, capacity: 10,
+                uncompressedBytesPerToken: 4, compressionStart: .max)
+        ])
+        #expect(bounded.maxTokens(fittingIn: .max) == nil)
+    }
+
+    @Test func peakWithoutCompressionIsTheCache() throws {
+        let estimate = try qwen3().estimator(parameters: .init()).cache
+        #expect(estimate.peakBytes(tokens: 4_096) == estimate.bytes(tokens: 4_096))
+        #expect(estimate.layers.allSatisfy { $0.compressionStart == nil })
     }
 
     @Test func maxTokensFittingInBudget() {

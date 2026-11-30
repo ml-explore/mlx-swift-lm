@@ -148,11 +148,14 @@ Its `cache` follows windows, recurrent state, and compression.
 ```swift
 let estimator = try await container.estimator(parameters: params)
 let bytes = estimator.cache.bytes(tokens: 32_768)
-// The longest context that fits, or nil when every length fits
+// Includes the full-precision copy a compressed cache holds while it converts
+let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
+// The longest context whose peak fits, or nil when every length fits
 let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
 
 for layer in estimator.cache.layers {
     print(layer.path, layer.strategy as Any, layer.bytesPerToken,
+          layer.uncompressedBytesPerToken, layer.compressionStart as Any,
           layer.fixedBytes, layer.capacity as Any)
 }
 ```

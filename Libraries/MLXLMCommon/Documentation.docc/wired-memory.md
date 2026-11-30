@@ -132,7 +132,8 @@ state, and cache quantization instead of a hand-written formula.
 
 ```swift
 let estimator = try await container.estimator(parameters: parameters)
-let kvBytes = estimator.cache.bytes(tokens: contextLength)
+// The peak includes the full-precision copy a compressed cache holds while it converts.
+let kvBytes = estimator.cache.peakBytes(tokens: contextLength)
 ```
 
 Dense, hybrid, and mixture-of-experts models need different sums per layer, which is what the

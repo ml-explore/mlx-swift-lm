@@ -91,6 +91,24 @@ let bytes = estimator.cache.bytes(tokens: 32_768)
 let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
 ```
 
+A compressed cache stays in full precision until it holds more than its
+compression start, and generation compresses it only after a prefill or a decode
+step. A prompt that crosses the start is written in full precision first, and
+while the cache converts it holds both copies. ``GenerationEstimator/Cache/bytes(tokens:)``
+is what the cache holds once it has compressed, and
+``GenerationEstimator/Cache/peakBytes(tokens:promptTokens:)`` includes the
+conversion, but not the working memory of the conversion itself: variance
+normalization computes in float32 and needs more while it converts.
+`maxTokens(fittingIn:)` uses the peak. Pass `promptTokens` when
+prompts are shorter than the whole context, for example in a chat:
+
+```swift
+let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
+```
+
+The estimate covers the cache, not the activations of a prefill step, which grow
+with ``PrefillParameters/stepSize``.
+
 ``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
 holds now. Each ``GenerationEstimator/Cache/Layer`` has its bytes per token,
 fixed bytes, and capacity. Combine layers from several models, such as a target
