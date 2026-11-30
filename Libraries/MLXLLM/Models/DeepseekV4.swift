@@ -741,14 +741,20 @@ final class DeepseekV4PoolCache: BaseKVCache {
         let n = ready.kv.dim(1)
         guard n > 0 else { return (ready.kv, ready.gate, ready.base, nil, nil) }
         let previous = (previousKV, previousGate)
+        // A window of a longer chunk is copied out, so the cache does not keep the chunk alive.
+        func window(_ rows: MLXArray, from start: Int) -> MLXArray {
+            guard n > ratio else { return rows }
+            let copy = MLXArray.zeros([rows.dim(0), ratio, rows.dim(2)], dtype: rows.dtype)
+            copy[0..., 0...] = rows[0..., start ..< (start + ratio)]
+            return copy
+        }
         if overlap {
-            earlierKV = n > ratio ? ready.kv[0..., (n - 2 * ratio) ..< (n - ratio)] : previousKV
-            earlierGate =
-                n > ratio ? ready.gate[0..., (n - 2 * ratio) ..< (n - ratio)] : previousGate
+            earlierKV = n > ratio ? window(ready.kv, from: n - 2 * ratio) : previousKV
+            earlierGate = n > ratio ? window(ready.gate, from: n - 2 * ratio) : previousGate
         }
         // The last window completed here precedes the next call's first one.
-        previousKV = ready.kv[0..., (n - ratio)...]
-        previousGate = ready.gate[0..., (n - ratio)...]
+        previousKV = window(ready.kv, from: n - ratio)
+        previousGate = window(ready.gate, from: n - ratio)
         guard overlap else { return (ready.kv, ready.gate, ready.base, nil, nil) }
         return (ready.kv, ready.gate, ready.base, previous.0, previous.1)
     }
