@@ -2170,8 +2170,11 @@ public final class ConvolutionStatesCache: ArraysCache {
     /// Positions of the last write that are still kept.
     private var rewindable = 0
 
-    /// - Parameter maximumRewind: the widest write that keeps its windows. Make it the widest
-    ///   speculative round the model takes part in: a wider round cannot open on this cache.
+    /// - Parameters:
+    ///   - slots: the number of convolutions, one state per slot.
+    ///   - stateLength: the inputs each slot keeps, the convolution's state width.
+    ///   - maximumRewind: the widest write that keeps its windows. Make it the widest
+    ///     speculative round the model takes part in: a wider round cannot open on this cache.
     public init(slots: Int, stateLength: Int, maximumRewind: Int) {
         precondition(stateLength > 0 && maximumRewind > 0)
         self.stateLength = stateLength
