@@ -3450,6 +3450,8 @@ public class ChatSessionTests: XCTestCase {
         _ = try await session.respond(to: "first")
         let firstRenderedLength = await lengthIterator.next()
         let firstPromptLength = try XCTUnwrap(firstRenderedLength)
+        // The instructions with an empty user message, rendered to find where the system prompt ends.
+        _ = await lengthIterator.next()
         let sourceState = await session.withCache(Self.cachedValues)
 
         let fork = await session.fork(history: [])

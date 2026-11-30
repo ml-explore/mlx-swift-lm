@@ -125,8 +125,8 @@ final class PromptCheckpointNumericsTests: XCTestCase {
                     input: LMInput(tokens: MLXArray(prefix + [12])), model: model,
                     cacheStorage: live,
                     parameters: GenerateParameters(temperature: 0, prefill: .init(stepSize: 16)),
-                    checkpointAt: prefix.count)
-                let checkpoint = try XCTUnwrap(iterator.prefillCheckpoint)
+                    checkpointsAt: [prefix.count])
+                let checkpoint = try XCTUnwrap(iterator.prefillCheckpoints.first)
                 _ = try prefill(
                     tokens(96, seed: 11), model: model, cache: live, state: iterator.state)
 
@@ -174,8 +174,8 @@ final class PromptCheckpointNumericsTests: XCTestCase {
         let live = try storage(model)
         let iterator = try TokenIterator(
             input: LMInput(tokens: MLXArray(prefix + [12])), model: model, cacheStorage: live,
-            parameters: GenerateParameters(temperature: 0), checkpointAt: prefix.count)
-        let checkpoint = try XCTUnwrap(iterator.prefillCheckpoint)
+            parameters: GenerateParameters(temperature: 0), checkpointsAt: [prefix.count])
+        let checkpoint = try XCTUnwrap(iterator.prefillCheckpoints.first)
         XCTAssertEqual(
             checkpoint.cache.retainedBytes, 2 * 2 * 2 * 32 * 32 * MemoryLayout<Float>.size)
         _ = try prefill(tokens(65), model: model, cache: live)
@@ -210,12 +210,13 @@ final class PromptCheckpointNumericsTests: XCTestCase {
                 {
                     let iterator = try TokenIterator(
                         input: LMInput(tokens: MLXArray(input)), model: model, cacheStorage: cache,
-                        state: state, parameters: parameters, checkpointAt: position)
+                        state: state, parameters: parameters,
+                        checkpointsAt: position.map { [$0] } ?? [])
                     _ = iterator.y.tokens.item(Int.self)
                     return iterator
                 }
                 let iterator = try run(prefix + [12], cache: live, checkpointAt: count)
-                let checkpoint = try XCTUnwrap(iterator.prefillCheckpoint)
+                let checkpoint = try XCTUnwrap(iterator.prefillCheckpoints.first)
                 _ = try run(tokens(64, seed: 19), cache: live)
                 var cold: [Double] = []
                 var warm: [Double] = []
@@ -253,7 +254,7 @@ final class PromptCheckpointNumericsTests: XCTestCase {
                     // Both prompts extend the live cache. Neither restores its checkpoint.
                     model.forwards = 0
                     let appendSplitStart = Date.timeIntervalSinceReferenceDate
-                    _ = try withExtendedLifetime(splitIterator.prefillCheckpoint) {
+                    _ = try withExtendedLifetime(splitIterator.prefillCheckpoints) {
                         try run(suffix, cache: splitCache, state: splitIterator.state)
                     }
                     appendSplit.append(Date.timeIntervalSinceReferenceDate - appendSplitStart)
