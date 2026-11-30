@@ -405,7 +405,7 @@ private func expectCommitEquivalence(
 }
 
 @Test func testOverlayPresentsACacheListInItsSlot() throws {
-    let convolution = ConvolutionStatesCache(slots: 1, stateLength: 3)
+    let convolution = ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 16)
     let list = CacheList(RotatingKVCache(maxSize: 8), convolution)
     let overlay = try #require(StagedRound([KVCacheSimple(), list]))
     let presented = try #require(overlay.caches[1] as? CacheList)
@@ -706,9 +706,12 @@ private func expectRoundMatchesAcceptedOnlyReplay(
 private func makeListShapedStorage(window: Int) -> KVCacheStorage {
     KVCacheStorage(
         [
-            CacheList(KVCacheSimple(), ConvolutionStatesCache(slots: 1, stateLength: 3)),
             CacheList(
-                RotatingKVCache(maxSize: window), ConvolutionStatesCache(slots: 1, stateLength: 3)),
+                KVCacheSimple(),
+                ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 16)),
+            CacheList(
+                RotatingKVCache(maxSize: window),
+                ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 16)),
         ], plan: .disabled)
 }
 
@@ -808,7 +811,7 @@ private func expectListRoundsMatchAcceptedOnlyReplay(
 /// rewind stops rather than report success.
 @Test func testListRewindStopsWhenAChildCannotTakeBackItsPositions() async {
     await #expect(processExitsWith: .failure) {
-        let convolution = ConvolutionStatesCache(slots: 1, stateLength: 3)
+        let convolution = ConvolutionStatesCache(slots: 1, stateLength: 3, maximumRewind: 16)
         convolution.commit(states: [MLXArray.zeros([1, 3, 1])], windows: nil, count: 2)
         let point = CacheListRestorePoint(children: [nil], committedPositions: 2)
         point.restore(into: CacheList(convolution), retaining: 0)

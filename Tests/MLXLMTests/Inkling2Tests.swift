@@ -920,6 +920,16 @@ struct Inkling2SpeculativeDecodingTests {
         #expect(iterator.acceptedCount > 0 && iterator.acceptedCount < iterator.proposedCount)
     }
 
+    @Test("The caches open a verify round of 64 positions")
+    func wideRound() throws {
+        let config = try JSONDecoder().decode(
+            Inkling2Configuration.self, from: Data(Inkling2ModelTests.tinyJSON.utf8))
+        let storage = KVCacheStorage(
+            try Inkling2(config).newCache(parameters: nil), plan: .disabled)
+        let round = try #require(storage.beginRound(maximumPositions: 64))
+        storage.rollback(round)
+    }
+
     @Test("The DSpark draft runs on the target's features and keeps greedy decoding")
     func draftKeepsGreedy() throws {
         let model = try Inkling2ModelTests.makeModel()

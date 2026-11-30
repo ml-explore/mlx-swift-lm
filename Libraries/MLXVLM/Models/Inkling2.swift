@@ -1942,6 +1942,10 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         super.init()
     }
 
+    /// The widest speculative round the convolution states can rewind. The DSpark drafter of the
+    /// checkpoints drafts blocks of 8; a write of up to 64 positions keeps about 67 rows per state.
+    private static let maximumSpeculativeRewind = 64
+
     /// Each layer visit has its own attention cache and the states of its four convolutions.
     /// The attention kernels read the keys and values, so an unbounded cache is a
     /// `DirectAttentionKVCache`.
@@ -1955,7 +1959,9 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
                     ?? DirectAttentionKVCache()
             return CacheList(
                 attention,
-                ConvolutionStatesCache(slots: 4, stateLength: text.convolutionKernelSize - 1))
+                ConvolutionStatesCache(
+                    slots: 4, stateLength: text.convolutionKernelSize - 1,
+                    maximumRewind: Self.maximumSpeculativeRewind))
         }
     }
 
