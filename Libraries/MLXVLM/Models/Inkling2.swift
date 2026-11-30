@@ -924,7 +924,7 @@ private final class Inkling2Attention: Module {
                 })
         } else {
             precondition(
-                !(cache is KVCacheAttentionProtocol),
+                !Self.attendsItself(cache),
                 "Inkling 2 attention needs full-precision or affine-quantized KV caches")
             if let cache {
                 (k, v) = cache.update(keys: k, values: v)
@@ -939,7 +939,12 @@ private final class Inkling2Attention: Module {
 
     /// Whether ``decode(queryInput:keyInput:valueInput:cache:states:)`` handles this cache.
     static func supportsDecode(_ cache: KVCache) -> Bool {
-        !(cache is QuantizedKVCacheProtocol) && !(cache is KVCacheAttentionProtocol)
+        !(cache is QuantizedKVCacheProtocol) && !attendsItself(cache)
+    }
+
+    /// A rotating cache attends itself only as a shortcut; Inkling 2 reads its ring through `update`.
+    private static func attendsItself(_ cache: KVCache?) -> Bool {
+        cache is KVCacheAttentionProtocol && !(cache is RotatingKVCache)
     }
 
     /// One token per row through the decode kernels.
