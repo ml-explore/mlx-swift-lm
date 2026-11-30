@@ -900,7 +900,10 @@ final class DeepseekV4PoolCache: BaseKVCache {
             userInfo: [NSLocalizedDescriptionKey: "Corrupt prompt cache: \(message)"])
     }
 
-    override var isTrimmable: Bool { true }
+    /// As `RotatingKVCache` and `CacheList`, `isTrimmable(after: 0)`: appending nothing completes
+    /// no window, so this holds even when `maxTrimCount` is 0 (a fresh cache, or one at a window
+    /// boundary without the last window's rows). Counted trims go by `maxTrimCount`.
+    override var isTrimmable: Bool { isTrimmable(after: 0) }
 
     /// The open window's rows, plus the last pooled window when its raw rows (and, on overlapping
     /// pools, those of the window before it) are kept.
