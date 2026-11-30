@@ -24,12 +24,13 @@ enum Inkling2Checkpoint {
     /// The vocabulary head in Thinking Machines' layout.
     static let originalHead = "model.llm.unembed"
 
-    /// Every namespace of the model except its vocabulary head, in either layout.
+    /// Every namespace of the model except its vocabulary head, in any layout.
     static let namespacesBesideHead = [
         "model.language_model", "model.vision_tower", "vision_tower", "model.visual",
         "model.llm.layers", "model.llm.attn_res", "model.llm.embed", "model.llm.embed_norm",
         "model.llm.norm", "model.llm.middle_cycle_cross_pass_queries",
-        "model.llm.middle_cycle_cross_pass_kv_queries",
+        "model.llm.middle_cycle_cross_pass_kv_queries", "model.layers", "model.embed",
+        "model.embed_norm", "model.norm", "model.final_input",
     ]
 
     private static let originalNamespaces = ["model.llm.", "model.visual."]
