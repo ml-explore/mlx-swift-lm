@@ -1298,6 +1298,7 @@ final class Raon1SwitchGLU: Module {
             let order: MLXArray
             (x, routes, order) = gatherSort(x: x, indices: indices)
             inverseOrder = order
+            (x, routes) = Self.padded(x, routes, experts: gateProj.weight.dim(0))
         }
         let activated = activation(
             upProj(x, routes, sorted: sorted), gateProj(x, routes, sorted: sorted))
@@ -1306,6 +1307,21 @@ final class Raon1SwitchGLU: Module {
             y = scatterUnsort(x: y, invOrder: inverseOrder, shape: indices.shape)
         }
         return y.squeezed(axis: -2)
+    }
+
+    /// Sorted rows padded to four per expert, so the gathered products read each expert once.
+    ///
+    /// MLX takes that path only from four rows per expert; below it, each row reads its expert
+    /// again. Under one row per expert the padding costs more than it saves. The padding repeats
+    /// the last row and expert, and `scatterUnsort` never reads it.
+    static func padded(_ x: MLXArray, _ routes: MLXArray, experts: Int) -> (MLXArray, MLXArray) {
+        let padding = 4 * experts - routes.size
+        guard routes.size >= experts, padding > 0 else { return (x, routes) }
+        let last = routes.size - 1
+        return (
+            concatenated([x, repeated(x[last...], count: padding, axis: 0)]),
+            concatenated([routes, repeated(routes[last...], count: padding, axis: 0)])
+        )
     }
 
     /// The projections for ``Raon1MoEKernels``, or `nil` unless each is NVFP4 with global scales.
