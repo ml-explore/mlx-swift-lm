@@ -1147,8 +1147,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     // Internal metrics
     public var promptPrefillTime: TimeInterval = 0.0
 
-    /// The cache and model state at the position prefill was asked to stop at.
-    package private(set) var prefillCheckpoint: PrefillCheckpoint?
+    /// The cache and model state at each position prefill was asked to stop at, in order.
+    package private(set) var prefillCheckpoints: [PrefillCheckpoint] = []
 
     /// Initialize a `TokenIterator` with the given tokens. Note: this has been
     /// replaced with ``init(input:model:cache:state:parameters:components:)``.
@@ -1206,7 +1206,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         state: LMOutput.State? = nil,
         parameters: GenerateParameters,
         components: GenerationComponents = .init(),
-        checkpointAt checkpointPosition: Int? = nil
+        checkpointsAt checkpointPositions: [Int] = []
     ) throws {
         let kvCachePlan = cacheStorage.plan
         let cacheStorage = try kvCachePlan.validated(cacheStorage)
@@ -1224,7 +1224,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         self.promptPrefillTime = try measure {
             try prepare(
-                input: input, prefill: parameters.prefill, checkpointAt: checkpointPosition)
+                input: input, prefill: parameters.prefill, checkpointsAt: checkpointPositions)
         }
     }
 
@@ -1281,19 +1281,19 @@ public struct TokenIterator: TokenIteratorProtocol {
             prefill: .init(stepSize: prefillStepSize), maxTokens: maxTokens)
     }
 
-    /// - Parameter checkpointPosition: a position in `input` where prefill stops to record
-    ///   ``prefillCheckpoint``. The input must then be text only.
+    /// - Parameter checkpointPositions: ascending positions in `input` where prefill stops to
+    ///   record ``prefillCheckpoints``. The input must then be text only.
     mutating func prepare(
         input: LMInput, prefill: PrefillParameters = .init(),
-        checkpointAt checkpointPosition: Int? = nil
+        checkpointsAt checkpointPositions: [Int] = []
     ) throws {
         processor?.prompt(input.text.tokens)
         prefill.prefix?(cacheStorage.processedTokenCount)
         var input = input
         var prefill = prefill
-        if let checkpointPosition, prefill.chunking == .balanced {
-            (input, prefill) = try prefillToCheckpoint(
-                input, at: checkpointPosition, prefill: prefill)
+        if !checkpointPositions.isEmpty, prefill.chunking == .balanced {
+            (input, prefill) = try prefillToCheckpoints(
+                input, at: checkpointPositions, prefill: prefill)
         }
         let inputLength = input.text.cacheSequenceLength
 
@@ -1329,10 +1329,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         try kvCachePlan.applyAndValidate(to: cacheStorage)
     }
 
-    /// Prefills `input` up to `position`, records ``prefillCheckpoint`` there, and returns the
-    /// rest of the input with the parameters to prefill it as the remainder of one prefill.
-    private mutating func prefillToCheckpoint(
-        _ input: LMInput, at position: Int, prefill: PrefillParameters
+    /// Prefills `input` up to each of `positions`, records ``prefillCheckpoints`` there, and
+    /// returns the rest of the input with the parameters to prefill it as the remainder of one
+    /// prefill.
+    private mutating func prefillToCheckpoints(
+        _ input: LMInput, at positions: [Int], prefill: PrefillParameters
     ) throws -> (LMInput, PrefillParameters) {
         precondition(
             input.image == nil && input.video == nil && input.audio == nil
@@ -1340,23 +1341,30 @@ public struct TokenIterator: TokenIteratorProtocol {
             "a prefill checkpoint splits text-only input")
         let total = input.text.cacheSequenceLength
         precondition(
-            (0 ..< total).contains(position),
+            positions.allSatisfy { (0 ..< total).contains($0) },
             "a prefill checkpoint leaves at least the last input token to sample from")
+        precondition(
+            zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 },
+            "prefill checkpoints are ascending")
 
-        if position > 0 {
-            state = try model.prefill(
-                LMInput(text: input.text[.ellipsis, ..<position]), into: cacheStorage,
-                state: state, parameters: prefill.pass(after: 0, of: total))
-        }
-        if kvCachePlan.requiresRealizedCheckpoint {
-            try kvCachePlan.applyAndValidate(to: cacheStorage)
-        }
-        prefillCheckpoint = cacheStorage.checkpoint().map {
-            PrefillCheckpoint(cache: $0, state: state)
+        var start = 0
+        for position in positions {
+            if position > start {
+                state = try model.prefill(
+                    LMInput(text: input.text[.ellipsis, start ..< position]), into: cacheStorage,
+                    state: state, parameters: prefill.pass(after: start, of: total))
+            }
+            if kvCachePlan.requiresRealizedCheckpoint {
+                try kvCachePlan.applyAndValidate(to: cacheStorage)
+            }
+            if let checkpoint = cacheStorage.checkpoint() {
+                prefillCheckpoints.append(PrefillCheckpoint(cache: checkpoint, state: state))
+            }
+            start = position
         }
         return (
-            LMInput(text: input.text[.ellipsis, position...]),
-            prefill.pass(after: position, of: total)
+            LMInput(text: input.text[.ellipsis, start...]),
+            prefill.pass(after: start, of: total)
         )
     }
 

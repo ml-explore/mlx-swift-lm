@@ -20,7 +20,9 @@ final class ChatSessionCheckpointTests: XCTestCase {
         var specialTokens: [String] {
             [ChatMLTemplate.imStart, ChatMLTemplate.imEnd, "<think>", "</think>"]
         }
-        var corpus: [String] { ["user\n", "assistant\n", "\n\n", "word ", "reason", "answer"] }
+        var corpus: [String] {
+            ["system\n", "user\n", "assistant\n", "\n\n", "word ", "reason", "answer"]
+        }
         var endOfTurnToken: String? { ChatMLTemplate.imEnd }
 
         func render(
@@ -133,7 +135,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
     private let firstQuestion = String(repeating: "word ", count: 40)
 
     private func makeSession(
-        reply: String, reasoning: ReasoningConfig? = nil,
+        reply: String, instructions: String? = nil, reasoning: ReasoningConfig? = nil,
         additionalContext: [String: any Sendable]? = nil,
         prefill: PrefillParameters = .init(), kvCache: KVCacheConfiguration? = nil,
         headDim: Int = 16
@@ -160,6 +162,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
                     messageGenerator: DefaultMessageGenerator(),
                     vocabularySize: tokenizer.vocabulary.size),
                 tokenizer: tokenizer),
+            instructions: instructions,
             generateParameters: GenerateParameters(
                 maxTokens: replyTokens.count + 1, kvCache: kvCache, temperature: 0, prefill: prefill
             ),
@@ -258,6 +261,40 @@ final class ChatSessionCheckpointTests: XCTestCase {
         XCTAssertEqual(retained.checkpoint, forked.checkpoint)
         let reply = try await respond(fork, to: "word")
         XCTAssertGreaterThan(reply.info.cachedPromptTokenCount, 0)
+    }
+
+    func testAForkThatStartsAnotherConversationResumesAfterThePreamble() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(reply: "answer", instructions: instructions)
+        _ = try await respond(session, to: firstQuestion)
+        let status = try await session.cacheStatus()
+        let checkpointBytes = 2 * 16 * 16 * MemoryLayout<Float>.size + MemoryLayout<Int32>.size
+        XCTAssertEqual(status.checkpoint?.memory, 2 * checkpointBytes, "one preamble, one turn")
+
+        let fork = await session.fork(history: [])
+        model.clearForwards()
+        let reply = try await respond(fork, to: "reason")
+
+        let prompt = try render([("system", instructions), ("user", "reason")])
+        let preamble = zip(try render([("system", instructions), ("user", "")]), prompt)
+            .prefix { $0 == $1 }.count
+        XCTAssertGreaterThan(preamble, 16, "the preamble must wrap the window")
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
+    }
+
+    func testAForkWithOtherInstructionsDoesNotResumeAfterThePreamble() async throws {
+        let (session, model) = try makeSession(
+            reply: "answer", instructions: String(repeating: "word ", count: 30))
+        _ = try await respond(session, to: firstQuestion)
+
+        let fork = await session.fork(history: [])
+        fork.instructions = String(repeating: "reason", count: 30)
+        model.clearForwards()
+        let reply = try await respond(fork, to: "reason")
+
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(model.forwards.first?.stateBefore, 0)
     }
 
     func testReferencePrefillSchedulesReportNoCheckpointMemory() async throws {

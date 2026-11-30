@@ -224,8 +224,11 @@ public final class ChatSession {
             let prefill: PrefillCheckpoint
         }
 
-        /// The two places a later prompt rewrites from.
+        /// The places a later prompt rewrites from.
         struct Checkpoints {
+            /// After the instructions and the tools. Every prompt with the same instructions and
+            /// tools starts here, so a fork that starts another conversation resumes from it.
+            var preamble: Checkpoint?
             /// Before the reply to the last user message. A template that drops past reasoning
             /// rewrites from here on the next user turn.
             var turn: Checkpoint?
@@ -233,7 +236,7 @@ public final class ChatSession {
             /// differently from how the model wrote it, so the next tool step rewrites from here.
             var step: Checkpoint?
 
-            var all: [Checkpoint] { [turn, step].compactMap { $0 } }
+            var all: [Checkpoint] { [preamble, turn, step].compactMap { $0 } }
 
             /// The longest checkpoint that `tokens` starts with.
             func longest(prefixing tokens: [Int]) -> Checkpoint? {
@@ -244,6 +247,7 @@ public final class ChatSession {
 
             /// Drops each checkpoint that `tokens` no longer starts with.
             mutating func keep(prefixing tokens: [Int]) {
+                if let preamble, !tokens.starts(with: preamble.tokens) { self.preamble = nil }
                 if let turn, !tokens.starts(with: turn.tokens) { self.turn = nil }
                 if let step, !tokens.starts(with: step.tokens) { self.step = nil }
             }
@@ -1451,6 +1455,8 @@ public final class ChatSession {
                         // the role of the message whose reply follows that checkpoint.
                         var checkpointPosition: Int?
                         var checkpointAnswers = Chat.Message.Role.user
+                        // Where it pauses after the instructions and the tools, in `input`.
+                        var preambleCheckpointPosition: Int?
                         pendingMessages.removeAll()
 
                         let speculativeMemoryEvaluation: SpeculativeDecodingMemoryEvaluation?
@@ -1741,6 +1747,12 @@ public final class ChatSession {
                                 prefixing: currentConversation.cachedTokens)
                             conversation = currentConversation
 
+                            let canCheckpoint =
+                                generateParameters.prefill.chunking == .balanced
+                                && !containsNewMedia && !carriesPreparedMedia
+                                && draftKVCache == nil && input.text.mask == nil
+                                && kvCache.needsCheckpoint
+
                             // A user turn keeps its checkpoint until a prompt rewrites the turn.
                             // Every tool step moves the step checkpoint, because the next step
                             // rewrites the call this one makes. Both sit before prefilled
@@ -1749,10 +1761,7 @@ public final class ChatSession {
                                 answering == .tool
                                     || (answering == .user
                                         && (!decision.reusesCachedPrefix || decision.rewinds)),
-                                generateParameters.prefill.chunking == .balanced,
-                                !containsNewMedia, !carriesPreparedMedia, draftKVCache == nil,
-                                input.text.mask == nil,
-                                kvCache.needsCheckpoint
+                                canCheckpoint
                             {
                                 let prefilledReasoning = modelConfiguration.reasoningConfig?
                                     .prefilledBlock(
@@ -1761,6 +1770,28 @@ public final class ChatSession {
                                 if input.text.cacheSequenceLength >= heldBack {
                                     checkpointPosition = input.text.cacheSequenceLength - heldBack
                                     checkpointAnswers = answering
+                                }
+                            }
+
+                            // As in mlx-lm's server, the system prompt ends where this prompt parts
+                            // from the instructions followed by an empty user message. Every
+                            // conversation with these instructions and tools starts there, so a fork
+                            // that starts another conversation resumes after it.
+                            if currentConversation.checkpoints.preamble == nil, canCheckpoint,
+                                templateMessages.last?.role == .user, let instructions,
+                                let system = try? tokenizer.applyChatTemplate(
+                                    messages: [
+                                        ["role": "system", "content": instructions],
+                                        ["role": "user", "content": ""],
+                                    ],
+                                    tools: tools, additionalContext: additionalContext)
+                            {
+                                let shared = zip(system, promptTokenIds).prefix { $0 == $1 }.count
+                                let position = shared - cachedPromptTokenCount
+                                if position > 0,
+                                    position < checkpointPosition ?? input.text.cacheSequenceLength
+                                {
+                                    preambleCheckpointPosition = position
                                 }
                             }
                         }
@@ -1806,17 +1837,24 @@ public final class ChatSession {
                                 input: input, model: model, cacheStorage: kvCache,
                                 state: lmState,
                                 parameters: generateParameters, components: components,
-                                checkpointAt: checkpointPosition)
+                                checkpointsAt: [preambleCheckpointPosition, checkpointPosition]
+                                    .compactMap { $0 })
                             lmState = iterator.state
-                            if let prefill = iterator.prefillCheckpoint,
-                                let tokens = conversation?.cachedTokens
-                            {
-                                conversation?.checkpoints.record(
-                                    .init(
-                                        tokens: Array(
-                                            tokens.prefix(prefill.cache.processedTokenCount)),
-                                        prefill: prefill),
-                                    answering: checkpointAnswers)
+                            if let tokens = conversation?.cachedTokens {
+                                let preambleLength = preambleCheckpointPosition.map {
+                                    cachedPromptTokenCount + $0
+                                }
+                                for prefill in iterator.prefillCheckpoints {
+                                    let length = prefill.cache.processedTokenCount
+                                    let checkpoint = Conversation.Checkpoint(
+                                        tokens: Array(tokens.prefix(length)), prefill: prefill)
+                                    if length == preambleLength {
+                                        conversation?.checkpoints.preamble = checkpoint
+                                    } else {
+                                        conversation?.checkpoints.record(
+                                            checkpoint, answering: checkpointAnswers)
+                                    }
+                                }
                             }
 
                             return startGeneration(iterator)
