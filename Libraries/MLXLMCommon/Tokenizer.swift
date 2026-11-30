@@ -22,6 +22,17 @@ public protocol Tokenizer: Sendable {
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int]
+
+    /// Renders `chatTemplate`, a Jinja chat template, in place of the tokenizer's own.
+    ///
+    /// The default renders the tokenizer's own template: a tokenizer without a
+    /// template engine cannot render another one.
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        chatTemplate: String,
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int]
 }
 
 extension Tokenizer {
@@ -58,6 +69,32 @@ extension Tokenizer {
         tools: [[String: any Sendable]]?
     ) throws -> [Int] {
         try applyChatTemplate(messages: messages, tools: tools, additionalContext: nil)
+    }
+
+    public func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        chatTemplate: String,
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        try applyChatTemplate(
+            messages: messages, tools: tools, additionalContext: additionalContext)
+    }
+
+    /// Renders `chatTemplate` when it is set, otherwise the tokenizer's own template.
+    package func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        overridingTemplate chatTemplate: String?,
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        if let chatTemplate {
+            return try applyChatTemplate(
+                messages: messages, chatTemplate: chatTemplate, tools: tools,
+                additionalContext: additionalContext)
+        }
+        return try applyChatTemplate(
+            messages: messages, tools: tools, additionalContext: additionalContext)
     }
 }
 

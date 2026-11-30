@@ -10,4 +10,7 @@ extension DeepseekV4Model {
 
     /// `<think>` / `</think>`, toggled by the string `thinking_mode` template argument.
     public var reasoningConfig: ReasoningConfig? { .deepseekV4 }
+
+    /// The official checkpoint ships no chat template; see ``DeepseekV4ChatTemplate``.
+    public var chatTemplate: String? { DeepseekV4ChatTemplate.jinja }
 }

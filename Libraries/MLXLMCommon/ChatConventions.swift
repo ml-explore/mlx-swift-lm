@@ -21,9 +21,15 @@ public protocol ChatConventionsProviding {
 
     /// The model's reasoning protocol, or `nil` for non-reasoning models.
     var reasoningConfig: ReasoningConfig? { get }
+
+    /// A Jinja chat template to use in place of the checkpoint's, or `nil` to
+    /// use the checkpoint's. For a model whose official checkpoint ships none.
+    /// ``ModelConfiguration/chatTemplate`` overrides it.
+    var chatTemplate: String? { get }
 }
 
 extension ChatConventionsProviding {
     public var toolCallFormat: ToolCallFormat? { nil }
     public var reasoningConfig: ReasoningConfig? { nil }
+    public var chatTemplate: String? { nil }
 }

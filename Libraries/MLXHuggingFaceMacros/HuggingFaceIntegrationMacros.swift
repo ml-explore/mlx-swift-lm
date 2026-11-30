@@ -121,6 +121,18 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                             throw MLXLMCommon.TokenizerError.missingChatTemplate
                         }
                     }
+
+                    func applyChatTemplate(
+                        messages: [[String: any Sendable]],
+                        chatTemplate: String,
+                        tools: [[String: any Sendable]]?,
+                        additionalContext: [String: any Sendable]?
+                    ) throws -> [Int] {
+                        try upstream.applyChatTemplate(
+                            messages: messages, chatTemplate: .literal(chatTemplate),
+                            addGenerationPrompt: true, truncation: false, maxLength: nil,
+                            tools: tools, additionalContext: additionalContext)
+                    }
                 }
 
                 return TokenizerBridge(huggingFaceTokenizer)

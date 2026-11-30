@@ -691,7 +691,8 @@ private struct LLMUserInputProcessor: UserInputProcessor {
         let messages = messageGenerator.generate(from: input)
         do {
             let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+                messages: messages, overridingTemplate: configuration.chatTemplate,
+                tools: input.tools, additionalContext: input.additionalContext)
 
             return LMInput(tokens: MLXArray(promptTokens))
         } catch TokenizerError.missingChatTemplate {
@@ -828,6 +829,9 @@ public final class LLMModelFactory: GenericModelFactory {
                     modelId: modelId, modelType: baseConfig.modelType)
                 ?? model.reasoningConfig
         }
+        if mutableConfiguration.chatTemplate == nil {
+            mutableConfiguration.chatTemplate = model.chatTemplate
+        }
 
         // Load tokenizer and weights in parallel
         async let tokenizerTask = tokenizerLoader.load(
@@ -856,7 +860,7 @@ public final class LLMModelFactory: GenericModelFactory {
             configuration.tokenizerDirectory == modelDirectory
             ? nil
             : .directory(configuration.tokenizerDirectory)
-        let modelConfig = ModelConfiguration(
+        var modelConfig = ModelConfiguration(
             directory: modelDirectory,
             tokenizerSource: tokenizerSource,
             defaultPrompt: configuration.defaultPrompt,
@@ -867,6 +871,7 @@ public final class LLMModelFactory: GenericModelFactory {
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
             generationConfig: mutableConfiguration.generationConfig)
+        modelConfig.chatTemplate = mutableConfiguration.chatTemplate
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,

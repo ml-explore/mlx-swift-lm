@@ -1799,6 +1799,7 @@ public final class ChatSession {
                                         ["role": "system", "content": instructions],
                                         ["role": "user", "content": ""],
                                     ],
+                                    overridingTemplate: modelConfiguration.chatTemplate,
                                     tools: tools, additionalContext: additionalContext)
                             {
                                 let shared = zip(system, promptTokenIds).prefix { $0 == $1 }.count
