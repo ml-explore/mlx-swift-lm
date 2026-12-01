@@ -35,8 +35,53 @@
 /// conversions ship one without tools. This one renders tools, DSML tool calls,
 /// tool results and reasoning. `tools/deepseek-v4-chat-template.py` renders the
 /// same conversations with Python's Jinja for the IntegrationTesting comparison.
+///
+/// JSON (tool schemas, `response_format` and non-string tool-call arguments) is
+/// written by the template's own `dsv4_json` macro, not by `tojson`, so every
+/// swift-jinja that swift-transformers 1.3 or later accepts renders the same
+/// text. swift-jinja before 2.5.0 implements `tojson` with `JSONEncoder`, which
+/// writes `{"a":1}` instead of Python's `{"a": 1}` and escapes non-ASCII text,
+/// and swift-transformers 1.3.0 through 1.3.5 can resolve to those versions.
+/// The macro writes `json.dumps(value, ensure_ascii=False)` for the values chat
+/// requests carry: strings, integers, booleans, `null`, arrays and objects.
+/// Strings escape the quote, backslash, newline, carriage return and tab; other
+/// control characters are written as they are, and floats print as each
+/// engine's `str`.
 public enum DeepseekV4ChatTemplate {
     public static let jinja = #"""
+        {%- macro dsv4_json(value) -%}
+          {%- if value is none -%}
+            {{- 'null' -}}
+          {%- elif value is boolean -%}
+            {%- if value -%}
+              {{- 'true' -}}
+            {%- else -%}
+              {{- 'false' -}}
+            {%- endif -%}
+          {%- elif value is string -%}
+            {{- '"' + (value | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', '\\n') | replace('\r', '\\r') | replace('\t', '\\t')) + '"' -}}
+          {%- elif value is mapping -%}
+            {{- '{' -}}
+            {%- for key, item in value.items() -%}
+              {{- dsv4_json(key) + ': ' + dsv4_json(item) -}}
+              {%- if not loop.last -%}
+                {{- ', ' -}}
+              {%- endif -%}
+            {%- endfor -%}
+            {{- '}' -}}
+          {%- elif value is iterable -%}
+            {{- '[' -}}
+            {%- for item in value -%}
+              {{- dsv4_json(item) -}}
+              {%- if not loop.last -%}
+                {{- ', ' -}}
+              {%- endif -%}
+            {%- endfor -%}
+            {{- ']' -}}
+          {%- else -%}
+            {{- value -}}
+          {%- endif -%}
+        {%- endmacro -%}
         {%- if not add_generation_prompt is defined -%}
           {%- set add_generation_prompt = false -%}
         {%- endif -%}
@@ -76,7 +121,7 @@ public enum DeepseekV4ChatTemplate {
           {%- set ts = namespace(schemas='') -%}
           {%- for tool in tools -%}
             {%- if tool['type'] == 'function' -%}
-              {%- set ts.schemas = ts.schemas + (tool['function'] | tojson) + '\n' -%}
+              {%- set ts.schemas = ts.schemas + dsv4_json(tool['function']) + '\n' -%}
             {%- endif -%}
           {%- endfor -%}
           {%- if ns.system_prompt -%}
@@ -89,7 +134,7 @@ public enum DeepseekV4ChatTemplate {
           {%- if ns.system_prompt -%}
             {%- set ns.system_prompt = ns.system_prompt + '\n\n' -%}
           {%- endif -%}
-          {%- set ns.system_prompt = ns.system_prompt + response_format_template + (response_format | tojson) -%}
+          {%- set ns.system_prompt = ns.system_prompt + response_format_template + dsv4_json(response_format) -%}
         {%- endif -%}
         {{- bos_token -}}
         {%- if messages and thinking and reasoning_effort is defined and reasoning_effort == 'max' -%}
@@ -155,7 +200,7 @@ public enum DeepseekV4ChatTemplate {
                   {%- if val is string -%}
                     {{- '<' + dsml_token + 'parameter name="' + key + '" string="true">' + val + '</' + dsml_token + 'parameter>\n' -}}
                   {%- else -%}
-                    {{- '<' + dsml_token + 'parameter name="' + key + '" string="false">' + (val | tojson) + '</' + dsml_token + 'parameter>\n' -}}
+                    {{- '<' + dsml_token + 'parameter name="' + key + '" string="false">' + dsv4_json(val) + '</' + dsml_token + 'parameter>\n' -}}
                   {%- endif -%}
                 {%- endfor -%}
                 {%- if not args -%}
