@@ -119,7 +119,10 @@ extension ModelLoadingSuite.StructuredToolOutputSessionTests {
             profile: StructuredToolOutputProfile(model: model))
 
         let response = try await session.respond(
-            to: "Retrieve record alpha and follow the profile instructions.")
+            to: "Retrieve record alpha and follow the profile instructions.",
+            options: GenerationOptions(
+                samplingMode: reproducibleSampling(
+                    thinking: modelID == TestFixtures.qwen3ModelID)))
 
         #expect(session.properties.structuredToolOutputCallCount == 1)
 

@@ -165,6 +165,16 @@ func makeMLXExecutor(for model: MLXLanguageModel) throws -> MLXLanguageModel.Exe
     )
 }
 
+/// Reproducible sampling for live tests that assert on what the model generates.
+///
+/// The default samples at temperature 0.6 with no seed, so these tests fail now
+/// and then. Thinking models use a fixed seed instead of greedy, because greedy
+/// decoding can loop while Qwen3 is thinking.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+func reproducibleSampling(thinking: Bool = false) -> GenerationOptions.SamplingMode {
+    thinking ? .random(probabilityThreshold: 0.95, seed: 42) : .greedy
+}
+
 /// Creates a LanguageModelExecutorGenerationRequest with sensible defaults.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func makeExecutorRequest(
