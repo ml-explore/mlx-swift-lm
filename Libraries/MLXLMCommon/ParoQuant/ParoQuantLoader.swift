@@ -533,8 +533,8 @@ private struct ParoQuantInputProcessor: UserInputProcessor {
         let messages = messageGenerator.generate(from: input)
         do {
             let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messages, overridingTemplate: configuration.chatTemplate,
-                tools: input.tools, additionalContext: input.additionalContext)
+                messages: messages, tools: input.tools,
+                additionalContext: input.additionalContext)
             return LMInput(tokens: MLXArray(promptTokens))
         } catch {
             // Fallback for missing chat template or other tokenizer errors
