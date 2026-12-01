@@ -273,32 +273,19 @@ private let residualAdd: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(sh
 
 /// `linear(x)` for the rows of `x` `[N, 1, D]`, each with the bits it has as the only row.
 ///
-/// MLX reduces a quantized product of 2 or more rows in a different order from the one-row
-/// `qmv` kernel (`qmv_wide` on M3 and later, then `qmm`), and a dense one with a matrix kernel.
-/// A gathered product of one row per batch entry runs `qmv`'s own kernel body for each row in
-/// one dispatch, reading the weights once per row. Shapes where the one-row product takes
-/// another kernel (`qmv_quad` for `D` of 64 or 128, or an output width not a multiple of 8) and
-/// dense projections run one row at a time.
+/// MLX reduces a contiguous quantized product of 2 or more rows in a different order from the
+/// one-row `qmv` / `qmv_fast` kernel (`qmv_wide` on M3 and later, then `qmm`), and a dense one
+/// with a matrix kernel. A strided `[N, 1, D]` batch (entries `2D` apart) is not folded across
+/// rows, so `linear` runs its exact one-row kernel (`qmv_fast` when `D % 512 == 0`, `qmv`
+/// otherwise) on every row in one dispatch. Dense projections run one row at a time.
 private func inkling2LoneRows(_ linear: Linear, _ x: MLXArray) -> MLXArray {
     let rows = x.dim(0)
     guard rows > 1 else { return linear(x) }
-    if let quantized = linear as? QuantizedLinear, quantized.weight.dim(0) % 8 == 0,
-        ![64, 128].contains(x.dim(-1))
-    {
-        var out = gatherQuantizedMM(
-            x, quantized.weight.expandedDimensions(axis: 0),
-            scales: quantized.scales.expandedDimensions(axis: 0),
-            biases: quantized.biases?.expandedDimensions(axis: 0),
-            rhsIndices: MLXArray.zeros([rows], dtype: .uint32), transpose: true,
-            groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
-        // `QuantizedLinear` scales NVFP4 outputs after the product, in the output dtype.
-        if let globalScale = quantized.globalScale {
-            out = (out * (globalScale / (448 * 6))).asType(out.dtype)
-        }
-        if let bias = quantized.bias {
-            out = out + bias
-        }
-        return out
+    if linear is QuantizedLinear {
+        let k = x.dim(-1)
+        let flat = x.reshaped(rows, 1, k)
+        let strided = concatenated([flat, flat], axis: 1)[0..., ..<1, 0...]
+        return linear(strided).reshaped(Array(x.shape.dropLast()) + [-1])
     }
     return concatenated((0 ..< rows).map { linear(x[$0 ..< ($0 + 1)]) }, axis: 0)
 }
