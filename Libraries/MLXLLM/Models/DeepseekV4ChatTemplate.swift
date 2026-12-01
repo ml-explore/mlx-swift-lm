@@ -47,6 +47,9 @@
 /// Strings escape the quote, backslash, newline, carriage return and tab; other
 /// control characters are written as they are, and floats print as each
 /// engine's `str`.
+///
+/// A tool call's `function.arguments` must be an object, as `Chat.Message`
+/// renders it (`argumentsObject`), not a JSON string.
 public enum DeepseekV4ChatTemplate {
     public static let jinja = #"""
         {%- macro dsv4_json(value) -%}
@@ -193,9 +196,6 @@ public enum DeepseekV4ChatTemplate {
                 {%- set func = tool['function'] -%}
                 {{- '<' + dsml_token + 'invoke name="' + func['name'] + '">\n' -}}
                 {%- set args = func['arguments'] -%}
-                {%- if args is string -%}
-                  {%- set args = args | from_json -%}
-                {%- endif -%}
                 {%- for key, val in args.items() -%}
                   {%- if val is string -%}
                     {{- '<' + dsml_token + 'parameter name="' + key + '" string="true">' + val + '</' + dsml_token + 'parameter>\n' -}}

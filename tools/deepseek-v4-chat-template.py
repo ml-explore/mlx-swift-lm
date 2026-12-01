@@ -164,7 +164,6 @@ def main():
     source = template_source()
     environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     environment.filters["tojson"] = lambda value: json.dumps(value, ensure_ascii=False)
-    environment.filters["from_json"] = json.loads
     template = environment.from_string(source)
 
     cases = []
