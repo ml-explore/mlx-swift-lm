@@ -223,10 +223,29 @@ struct PrefillParametersTests {
 
         let iterator = try TokenIterator(
             input: Self.prompt(20), model: model, cacheStorage: storage,
-            parameters: parameters, checkpointAt: 14)
+            parameters: parameters, checkpointsAt: [14])
 
         #expect(log.events == [[0], [7, 20], [13, 20], [14, 20], [20, 20]])
-        #expect(iterator.prefillCheckpoint?.cache.processedTokenCount == 14)
+        #expect(iterator.prefillCheckpoints.map(\.cache.processedTokenCount) == [14])
+        #expect(storage.processedTokenCount == 20)
+    }
+
+    @Test("checkpoints pause prefill at each position, which still reports as one")
+    func checkpointsKeepOnePrefillReport() throws {
+        let log = ProgressLog()
+        let (model, parameters, cache) = try Self.recordingPrefill(log)
+        let storage = KVCacheStorage(cache, plan: try parameters.kvCachePlan())
+
+        let iterator = try TokenIterator(
+            input: Self.prompt(20), model: model, cacheStorage: storage,
+            parameters: parameters, checkpointsAt: [6, 14])
+
+        let progress = log.events.dropFirst().map { $0[0] }
+        #expect(log.events.first == [0])
+        #expect(progress == progress.sorted())
+        #expect(log.events.dropFirst().allSatisfy { $0[1] == 20 })
+        #expect(log.events.last == [20, 20])
+        #expect(iterator.prefillCheckpoints.map(\.cache.processedTokenCount) == [6, 14])
         #expect(storage.processedTokenCount == 20)
     }
 
@@ -242,8 +261,8 @@ struct PrefillParametersTests {
         let storage = KVCacheStorage(cache, plan: try parameters.kvCachePlan())
         let iterator = try TokenIterator(
             input: Self.prompt(20), model: model, cacheStorage: storage,
-            parameters: parameters, checkpointAt: 14)
-        #expect(iterator.prefillCheckpoint == nil)
+            parameters: parameters, checkpointsAt: [14])
+        #expect(iterator.prefillCheckpoints.isEmpty)
         #expect(
             log.events
                 == (chunking == .unchunked
