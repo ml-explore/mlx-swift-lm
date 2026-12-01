@@ -271,6 +271,48 @@ private let residualAdd: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(sh
     (residual + x.asType(.float32)).asType(x.dtype)
 }
 
+/// `linear(x)` for the rows of `x` `[N, 1, D]`, each with the bits it has as the only row.
+///
+/// MLX reduces a quantized product of 2 or more rows in a different order from the one-row
+/// `qmv` kernel (`qmv_wide` on M3 and later, then `qmm`), and a dense one with a matrix kernel.
+/// A gathered product of one row per batch entry runs `qmv`'s own kernel body for each row in
+/// one dispatch, reading the weights once per row. Shapes where the one-row product takes
+/// another kernel (`qmv_quad` for `D` of 64 or 128, or an output width not a multiple of 8) and
+/// dense projections run one row at a time.
+private func inkling2LoneRows(_ linear: Linear, _ x: MLXArray) -> MLXArray {
+    let rows = x.dim(0)
+    guard rows > 1 else { return linear(x) }
+    if let quantized = linear as? QuantizedLinear, quantized.weight.dim(0) % 8 == 0,
+        ![64, 128].contains(x.dim(-1))
+    {
+        var out = gatherQuantizedMM(
+            x, quantized.weight.expandedDimensions(axis: 0),
+            scales: quantized.scales.expandedDimensions(axis: 0),
+            biases: quantized.biases?.expandedDimensions(axis: 0),
+            rhsIndices: MLXArray.zeros([rows], dtype: .uint32), transpose: true,
+            groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+        // `QuantizedLinear` scales NVFP4 outputs after the product, in the output dtype.
+        if let globalScale = quantized.globalScale {
+            out = (out * (globalScale / (448 * 6))).asType(out.dtype)
+        }
+        if let bias = quantized.bias {
+            out = out + bias
+        }
+        return out
+    }
+    return concatenated((0 ..< rows).map { linear(x[$0 ..< ($0 + 1)]) }, axis: 0)
+}
+
+/// The convolution state each row of a write reads, `[N, 3, C]`: rows `i ..< i + 3` of the
+/// window `[1, 3 + N, C]` of the previous state and the write's inputs.
+private func inkling2RowStates(_ window: MLXArray) -> MLXArray {
+    let rows = window.dim(1) - 3
+    let index =
+        MLXArray.arange(rows, dtype: .int32)[0..., .newAxis]
+        + MLXArray.arange(3, dtype: .int32)[.newAxis, 0...]
+    return window[0].take(index, axis: 0)
+}
+
 /// Hides an inference-only projection from `Module` reflection.
 private final class QuantizedLinearBox: @unchecked Sendable {
     var value: QuantizedLinear?
@@ -776,9 +818,12 @@ private final class Inkling2Attention: Module {
     }
 
     /// The projections of the attention inputs, fused into as few matmuls as the inputs allow.
-    private func project(queryInput: MLXArray, keyInput: MLXArray, valueInput: MLXArray)
-        -> Projections
-    {
+    ///
+    /// - Parameter apply: runs each projection, ``inkling2LoneRows(_:_:)`` for a verify.
+    private func project(
+        queryInput: MLXArray, keyInput: MLXArray, valueInput: MLXArray,
+        apply: (Linear, MLXArray) -> MLXArray = { $0($1) }
+    ) -> Projections {
         let queryDim = heads * headDim
         let relativeDim = relativeProj.weight.dim(0)
         let kvDim = kvHeads * headDim
@@ -794,36 +839,39 @@ private final class Inkling2Attention: Module {
         var result: Projections
         if isSliding, sharedInput, let fused = fusedQuery.fused {
             let parts = split(
-                fused(queryInput), [queryDim, relativeDim, queryDim, heads, kvDim, kvDim])
+                apply(fused, queryInput),
+                [queryDim, relativeDim, queryDim, heads, kvDim, kvDim])
             return Projections(
                 queries: parts[0], relative: parts[1], gate: parts[2], sinks: parts[3],
                 keys: parts[4], values: parts[5])
         } else if let fused = isSliding ? queryRows.value : fusedQuery.fused {
-            let parts = split(fused(queryInput), [queryDim, relativeDim, queryDim, heads])
+            let parts = split(apply(fused, queryInput), [queryDim, relativeDim, queryDim, heads])
             result = Projections(
                 queries: parts[0], relative: parts[1], gate: parts[2], sinks: parts[3],
-                keys: keyProj(keyInput), values: valueProj(valueInput))
+                keys: apply(keyProj, keyInput), values: apply(valueProj, valueInput))
         } else {
             result = Projections(
-                queries: queryProj(queryInput), relative: relativeProj(queryInput),
-                gate: gateProj(queryInput), sinks: sinkProj(queryInput),
-                keys: keyProj(keyInput), values: valueProj(valueInput))
+                queries: apply(queryProj, queryInput), relative: apply(relativeProj, queryInput),
+                gate: apply(gateProj, queryInput), sinks: apply(sinkProj, queryInput),
+                keys: apply(keyProj, keyInput), values: apply(valueProj, valueInput))
         }
 
         if let convolution = dynamicKeyConvolution {
             if let fused = fusedKey.fused {
-                let parts = split(fused(keyInput), [kvDim, convolution.weightProj.weight.dim(0)])
+                let parts = split(
+                    apply(fused, keyInput), [kvDim, convolution.weightProj.weight.dim(0)])
                 (result.keys, result.keyTaps) = (parts[0], parts[1])
             } else {
-                result.keyTaps = convolution.weightProj(keyInput)
+                result.keyTaps = apply(convolution.weightProj, keyInput)
             }
         }
         if let convolution = dynamicValueConvolution {
             if let fused = fusedValue.fused {
-                let parts = split(fused(valueInput), [kvDim, convolution.weightProj.weight.dim(0)])
+                let parts = split(
+                    apply(fused, valueInput), [kvDim, convolution.weightProj.weight.dim(0)])
                 (result.values, result.valueTaps) = (parts[0], parts[1])
             } else {
-                result.valueTaps = convolution.weightProj(valueInput)
+                result.valueTaps = apply(convolution.weightProj, valueInput)
             }
         }
         return result
@@ -961,6 +1009,15 @@ private final class Inkling2Attention: Module {
         !(cache is QuantizedKVCacheProtocol) && !attendsItself(cache)
     }
 
+    /// Whether ``verify(queryInput:keyInput:valueInput:cache:states:)`` handles a write of `rows`
+    /// tokens: a cache the decode kernels read, holding every key of the write oldest first, as
+    /// a ring that has not wrapped does.
+    static func verifies(rows: Int, _ cache: KVCache) -> Bool {
+        guard supportsDecode(cache) else { return false }
+        guard let maxSize = (cache as? any RotatingKVCacheLayout)?.maxSize else { return true }
+        return cache.offset + rows <= maxSize
+    }
+
     /// A rotating cache attends itself only as a shortcut; Inkling 2 reads its ring through `update`.
     private static func attendsItself(_ cache: KVCache?) -> Bool {
         cache is KVCacheAttentionProtocol && !(cache is RotatingKVCache)
@@ -1014,6 +1071,78 @@ private final class Inkling2Attention: Module {
             window: window, keep: rotating?.preservedPrefixTokens ?? 0,
             evicted: offset + 1 - keys.dim(2))
         return (outputProj(attention.reshaped(rows, 1, -1)), out[4], out[5])
+    }
+
+    /// ``decode(queryInput:keyInput:valueInput:cache:states:)`` of the tokens of one sequence,
+    /// one per row, each row computed as its own decode step computes it.
+    ///
+    /// Every projection runs through ``inkling2LoneRows(_:_:)``. Each row reads the convolution
+    /// state of the rows before it, its own log-length scaling, and attends to the keys up to
+    /// its own position through the decode kernel. The keys must reach the rows oldest first:
+    /// past a wrapped ring a decode step reads the slots as stored, which this does not
+    /// reproduce.
+    ///
+    /// - Parameter states: the key and value convolution states before the write, `[1, 3, C]`.
+    /// - Returns: the output `[N, 1, D]` and the key and value windows `[1, 3 + N, C]`.
+    func verify(
+        queryInput: MLXArray, keyInput: MLXArray, valueInput: MLXArray, cache: KVCache,
+        states: (MLXArray, MLXArray)
+    ) -> (MLXArray, keyWindow: MLXArray, valueWindow: MLXArray) {
+        let rows = queryInput.dim(0)
+        let offset = cache.offset
+        let kvDim = kvHeads * headDim
+        let p = project(
+            queryInput: queryInput, keyInput: keyInput, valueInput: valueInput,
+            apply: inkling2LoneRows)
+        let keyWindow = concatenated([states.0, p.keys.reshaped(1, rows, kvDim)], axis: 1)
+        let valueWindow = concatenated([states.1, p.values.reshaped(1, rows, kvDim)], axis: 1)
+
+        var taps: (k: MLXArray, v: MLXArray)?
+        let weights: (k: MLXArray, v: MLXArray)
+        var tau: MLXArray?
+        if let keyConvolution = dynamicKeyConvolution,
+            let valueConvolution = dynamicValueConvolution
+        {
+            taps = (p.keyTaps!, p.valueTaps!)
+            weights = (keyConvolution.staticWeight, valueConvolution.staticWeight)
+            // The scaling of each row's position, computed as its decode step computes it.
+            tau = MLXArray(
+                (0 ..< rows).map { row -> Float in
+                    1 + logScalingAlpha * log(max(Float(offset + row + 1) / logScalingFloor, 1))
+                })
+        } else {
+            let keyConvolution = keyConvolution as! Inkling2ShortConvolution
+            let valueConvolution = valueConvolution as! Inkling2ShortConvolution
+            weights = (keyConvolution.conv1d.weight, valueConvolution.conv1d.weight)
+        }
+        let out = inkling2AttentionPrologue(
+            q: p.queries, r: p.relative, k: p.keys, v: p.values, taps: taps, weights: weights,
+            states: (inkling2RowStates(keyWindow), inkling2RowStates(valueWindow)),
+            qScale: queryClip.scale, rScale: relativeClip.scale, tau: tau,
+            heads: heads, kvHeads: kvHeads, headDim: headDim,
+            relativeDim: relativeLogits.proj.dim(0), qkThreshold: qkThreshold,
+            relativeThreshold: relativeThreshold)
+
+        // One write of the rows, oldest first.
+        func sequence(_ x: MLXArray) -> MLXArray {
+            x.reshaped(rows, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        }
+        let (keys, values) = cache.update(keys: sequence(out[2]), values: sequence(out[3]))
+        let keep = (cache as? any RotatingKVCacheLayout)?.preservedPrefixTokens ?? 0
+        let before = keys.dim(2) - rows
+        let attention = concatenated(
+            (0 ..< rows).map { row in
+                let count = before + row + 1
+                return inkling2DecodeAttention(
+                    q: out[0][row ..< (row + 1)], k: keys[0..., 0..., ..<count, 0...],
+                    v: values[0..., 0..., ..<count, 0...], relative: out[1][row ..< (row + 1)],
+                    table: relativeLogits.proj, sinks: p.sinks[row ..< (row + 1)],
+                    gate: p.gate[row ..< (row + 1)], scale: scale, ringIndex: nil,
+                    window: window, keep: keep, evicted: offset + rows - keys.dim(2))
+            }, axis: 0)
+        return (
+            inkling2LoneRows(outputProj, attention.reshaped(rows, 1, -1)), keyWindow, valueWindow
+        )
     }
 
     /// Attention with a relative position bias and a sink, `[B, L, H, D]`.
@@ -1278,6 +1407,27 @@ private final class Inkling2Experts: Module {
         return (out.reshaped(-1, out.dim(-1)), inverseOrder)
     }
 
+    /// Whether ``verifyOutputs(_:_:)`` gives the expert outputs of
+    /// ``decode(_:indices:weights:residual:state:convolutionWeight:)``'s fused kernels: the
+    /// shared kernels run the same per-row dot products, rounding and activation.
+    func verifies(topK: Int) -> Bool {
+        let (gateUp, down) = (gateUpProj.tensors, downProj.tensors)
+        let (dims, hidden) = (down.weight.dim(1), gateUp.weight.dim(1) / 2)
+        return topK <= 32 && hidden % 4 == 0 && dims % 4 == 0
+            && Device.defaultDevice().deviceType == .gpu
+            && gateUp.supportsFusedDecode(inputDims: dims)
+            && down.supportsFusedDecode(inputDims: hidden)
+    }
+
+    /// The expert outputs `[N * K, D]` of up to ``inkling2SharedExpertRows`` rows, in the order
+    /// of the flattened `indices`, each routed expert read once for all rows.
+    func verifyOutputs(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
+        let rows = indices.dim(0)
+        return inkling2SharedExperts(
+            x.reshaped(rows, -1), gateUp: gateUpProj.tensors, down: downProj.tensors,
+            indices: indices, softcaps: softcaps.value)
+    }
+
     /// The layer output `residual + conv(sum(weights * experts(x)))` of one token per row and
     /// the next convolution state. Few rows run through the fused expert kernels.
     func decode(
@@ -1330,6 +1480,18 @@ private final class Inkling2Router: Module {
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         return (indices.asType(.uint32), weights * routeScale)
     }
+
+    /// ``callAsFunction(_:)`` of the rows of `x` `[N, D]` on the GPU, each row's logits from
+    /// its own one-row product: a product of several rows takes a matrix kernel, whose sums can
+    /// differ from the one-row product's in the last bits and swap near-tied experts.
+    func loneRows(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+        let logits = concatenated(
+            (0 ..< x.dim(0)).map {
+                matmul(x[$0 ..< ($0 + 1)].asType(.float32), weight.transposed())
+            }, axis: 0)
+        return inkling2ExpertRouting(
+            logits: logits, bias: bias, topK: topK, scoreEps: 1e-20, routeScale: routeScale)
+    }
 }
 
 private final class Inkling2SparseMoE: Module {
@@ -1378,6 +1540,34 @@ private final class Inkling2SparseMoE: Module {
         return experts.decode(
             x, indices: indices, weights: weights, residual: residual, state: state,
             convolutionWeight: convolutionWeight)
+    }
+
+    /// ``decode(_:routerInput:residual:state:convolutionWeight:)`` of the tokens of one sequence,
+    /// one per row, each row computed as its own decode step computes it.
+    ///
+    /// The fused decode kernel convolves each row with the expert sums of the rows before it,
+    /// so the sums come first, rounded as that kernel rounds them, and the row convolution
+    /// then runs its arithmetic over them.
+    ///
+    /// - Parameter state: the convolution state before the write, `[1, 3, D]`.
+    /// - Returns: the layer output `[N, D]` and the convolution window `[1, 3 + N, D]`.
+    func verify(
+        _ x: MLXArray, routerInput: MLXArray, residual: MLXArray, state: MLXArray,
+        convolutionWeight: MLXArray
+    ) -> (MLXArray, window: MLXArray) {
+        let (rows, dims) = (x.dim(0), x.dim(1))
+        let (indices, weights) = router.loneRows(routerInput)
+        let outputs = experts.verifyOutputs(x, indices)
+        let sums = inkling2ExpertEpilogue(
+            outputs: outputs.reshaped(rows, indices.dim(-1), dims), weights: weights,
+            residual: MLXArray.zeros([rows, dims], dtype: .float32),
+            state: MLXArray.zeros([rows, 3, dims], dtype: x.dtype),
+            convolutionWeight: convolutionWeight
+        ).state[0..., 2, 0...].expandedDimensions(axis: 0)
+        let (output, _) = inkling2RowConvolution(
+            sums, state: state, weight: convolutionWeight,
+            base: residual.expandedDimensions(axis: 0), outputType: x.dtype)
+        return (output.reshaped(rows, dims), concatenated([state, sums], axis: 1))
     }
 }
 
@@ -1495,9 +1685,11 @@ private final class Inkling2DecoderLayer: Module {
     ///   - blocks: float32 `[K, B, L, D]`, the normalized completed blocks.
     ///   - messages: float32 `[B, L, 4 * coreLayers, D]` and the core index of this layer, whose
     ///     query, key, value and MLP messages start at `4 * index`.
+    ///   - verifiesRows: whether the rows are a write that
+    ///     ``Inkling2TextModel/verifiesRows(_:cache:)`` gives each row its decode step's bits.
     func callAsFunction(
         _ hidden: MLXArray, blocks: MLXArray?, cache: CacheList?, convolutionMask: MLXArray?,
-        messages bank: (MLXArray, Int)?, masks: Inkling2DecodeMasks
+        messages bank: (MLXArray, Int)?, masks: Inkling2DecodeMasks, verifiesRows: Bool = false
     ) -> (MLXArray, MLXArray) {
         if let cache, let convolutionCache = cache[1] as? ArraysCache, hidden.dim(1) == 1,
             hidden.dtype == .bfloat16, convolutionMask == nil,
@@ -1505,6 +1697,14 @@ private final class Inkling2DecoderLayer: Module {
             Device.defaultDevice().deviceType == .gpu
         {
             return decode(
+                hidden, blocks: blocks, cache: cache, convolutionCache: convolutionCache,
+                bank: bank)
+        }
+        if verifiesRows, let cache, let convolutionCache = cache[1] as? ArraysCache,
+            convolutionMask == nil, Inkling2Attention.verifies(rows: hidden.dim(1), cache[0]),
+            mlp.experts.verifies(topK: mlp.router.topK)
+        {
+            return verify(
                 hidden, blocks: blocks, cache: cache, convolutionCache: convolutionCache,
                 bank: bank)
         }
@@ -1687,6 +1887,117 @@ private final class Inkling2DecoderLayer: Module {
         return (output.reshaped(rows, 1, dims), blocks!.reshaped(-1, rows, 1, dims))
     }
 
+    /// ``decode(_:blocks:cache:convolutionCache:bank:)`` of the `N` tokens of one sequence as a
+    /// speculative verify writes them, `[1, N, D]`: the tokens become the rows of a decode
+    /// batch, whose kernels compute each row on its own, and the computations that join the rows
+    /// of a sequence reproduce what each row's own decode step reads. Each convolution reads the
+    /// rows before it, the attention reads the keys up to each row
+    /// (``Inkling2Attention/verify(queryInput:keyInput:valueInput:cache:states:)``), and the
+    /// router and the projections take their one-row products. Every row's output then has the
+    /// bits a one-token decode step gives it, so a greedy verify accepts exactly what greedy
+    /// decoding emits.
+    private func verify(
+        _ hidden: MLXArray, blocks: MLXArray?, cache: CacheList, convolutionCache: ArraysCache,
+        bank: (MLXArray, Int)?
+    ) -> (MLXArray, MLXArray) {
+        let (rows, dims) = (hidden.dim(1), hidden.dim(2))
+        let kvDims = attention.kvHeads * attention.headDim
+        func previous(_ slot: Int, _ channels: Int) -> MLXArray {
+            convolutionCache[slot] ?? MLXArray.zeros([1, 3, channels], dtype: hidden.dtype)
+        }
+        // The tokens as the rows of a decode batch, `[N, 1, D]`.
+        let tokens = hidden.reshaped(rows, 1, dims)
+        let rowBank = bank.map { ($0.0.reshaped(rows, 1, -1, dims), $0.1) }
+        let x = hidden.reshaped(rows, dims)
+        let eps = postAttentionNorm.eps
+        let messages = rowBank.map { ($0.0.reshaped(rows, -1, dims), $0.1 * 4) }
+        let controllers = messages == nil ? nil : messageControllers()
+        let attentionNorms =
+            inputNorm.map { $0.weight.reshaped(1, dims) }
+            ?? stacked([queryInputNorm!.weight, keyInputNorm!.weight, valueInputNorm!.weight])
+
+        // The normalized attention inputs.
+        let normedResidual: MLXArray
+        var inputs: [MLXArray]
+        if let attentionInput, let blocks {
+            let mix = inkling2DepthMix(
+                blocks: blocks.reshaped(-1, rows, dims), base: x, convolution: nil,
+                queries: attentionInput.query.reshaped(-1, dims),
+                normWeight: controllers == nil ? attentionNorms : nil, eps: eps)
+            normedResidual = mix.normed
+            if let messages, let controllers {
+                let (out, _) = inkling2MessageControllers(
+                    inputs: mix.readout.transposed(1, 0, 2), messages: messages.0,
+                    first: messages.1, down: controllers.down[..<3],
+                    forget: controllers.forget[..<3], gain: controllers.gain[..<3],
+                    normWeight: attentionNorms, eps: eps, f32Copy: false)
+                inputs = (0 ..< 3).map { out[$0 ..< ($0 + 1)].reshaped(rows, 1, dims) }
+            } else {
+                let readout = mix.readout.reshaped(rows, 1, -1, dims)
+                inputs = (0 ..< readout.dim(2)).map { readout[0..., 0..., $0, 0...] }
+            }
+        } else {
+            normedResidual = unweightedRMSNorm(x.asType(.float32))
+            let (q, k, v) = attentionInputs(
+                tokens, readout: nil,
+                messages: rowBank.map { bank, index in
+                    bank[.ellipsis, (index * 4) ..< (index * 4 + 4), 0...]
+                })
+            inputs = [q, k, v]
+        }
+        if inputs.count == 1 {
+            inputs = [inputs[0], inputs[0], inputs[0]]
+        }
+
+        let (attentionOutput, keyWindow, valueWindow) = attention.verify(
+            queryInput: inputs[0], keyInput: inputs[1], valueInput: inputs[2], cache: cache[0],
+            states: (previous(0, kvDims), previous(1, kvDims)))
+        let attentionWindow = concatenated(
+            [previous(2, dims), attentionOutput.reshaped(1, rows, dims)], axis: 1)
+
+        // The MoE input from the blocks and the residual after the attention.
+        var blocks = blocks?.reshaped(-1, rows, dims)
+        if isBlockBoundary {
+            let block = normedResidual.expandedDimensions(axis: 0)
+            blocks = blocks.map { concatenated([$0, block]) } ?? block
+        }
+        let mlpNorm = postAttentionNorm.weight.reshaped(1, dims)
+        let mix = inkling2DepthMix(
+            blocks: blocks!, base: isBlockBoundary ? nil : x,
+            convolution: (
+                attentionOutput.reshaped(rows, dims), inkling2RowStates(attentionWindow),
+                postAttentionConvolution.conv1d.weight
+            ),
+            queries: mlpInput.query.reshaped(1, dims),
+            normWeight: controllers == nil ? mlpNorm : nil, f32Copy: controllers == nil,
+            eps: eps)
+        var expertInput = mix.readout.reshaped(rows, dims)
+        var routerInput = mix.readoutF32?.reshaped(rows, dims)
+        if let messages, let controllers {
+            let (out, f32) = inkling2MessageControllers(
+                inputs: mix.readout.reshaped(1, rows, dims), messages: messages.0,
+                first: messages.1 + 3, down: controllers.down[3...],
+                forget: controllers.forget[3...], gain: controllers.gain[3...],
+                normWeight: mlpNorm, eps: eps, f32Copy: true)
+            expertInput = out.reshaped(rows, dims)
+            routerInput = f32!.reshaped(rows, dims)
+        }
+        let (output, mlpWindow) = mlp.verify(
+            expertInput, routerInput: routerInput!, residual: mix.residual,
+            state: previous(3, dims), convolutionWeight: postMLPConvolution.conv1d.weight)
+
+        let windows = [keyWindow, valueWindow, attentionWindow, mlpWindow]
+        let keepsWindows =
+            (convolutionCache as? ConvolutionStatesCache)?.keepsWindows(count: rows) ?? false
+        commitConvolutions(
+            windows.map {
+                convolutionState(
+                    $0, lengths: convolutionCache.currentLengths, count: convolutionStateLength)
+            },
+            windows: keepsWindows ? windows : nil, count: rows, to: convolutionCache)
+        return (output.reshaped(1, rows, dims), blocks!.reshaped(-1, 1, rows, dims))
+    }
+
     // MARK: Stacked message controllers
 
     struct MessageControllers {
@@ -1807,6 +2118,18 @@ private final class Inkling2TextModel: Module {
         forward(embeddings, cache: cache, outputRows: outputRows).hidden
     }
 
+    /// Whether a forward of `embeddings` gives each row the bits of its own one-token decode
+    /// step: a write of 2 to ``inkling2SharedExpertRows`` tokens of one sequence into caches
+    /// that take the bfloat16 decode kernels, as a speculative verify writes. A layer whose
+    /// caches or experts the decode kernels do not take runs the chunk path instead.
+    static func verifiesRows(_ embeddings: MLXArray, cache: [KVCache]?) -> Bool {
+        guard embeddings.dim(0) == 1, (2 ... inkling2SharedExpertRows).contains(embeddings.dim(1)),
+            embeddings.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+            let first = cache?.first as? CacheList, let states = first[1] as? ArraysCache
+        else { return false }
+        return states.makeMask(N: embeddings.dim(1)) == nil
+    }
+
     /// The final hidden states, and the partial block entering each layer visit of `capturing`.
     /// The visit after the last, `visits.count`, captures the final hidden states.
     func forward(
@@ -1822,15 +2145,17 @@ private final class Inkling2TextModel: Module {
             convolutionMask = first.makeMask(N: hidden.dim(1))
         }
 
+        let verifiesRows = Self.verifiesRows(hidden, cache: cache)
         var visit = 0
         var blocks: MLXArray?
         /// The messages of a loop pass read the previous pass's blocks after the prelude and its
         /// partial block, with the `[layers, 4, D]` queries of the core layers.
         typealias MessageSources = (blocks: MLXArray, partial: MLXArray, queries: MLXArray)
         func run(_ layerRange: Range<Int>, messages: MessageSources?) {
-            // One token reads every core layer's messages at once; a chunk reads them per layer.
+            // One token reads every core layer's messages at once, as do the rows of a verify;
+            // a chunk reads them per layer.
             let bank = messages.flatMap { sources in
-                hidden.dim(1) == 1
+                hidden.dim(1) == 1 || verifiesRows
                     ? inkling2DepthReadout(
                         blocks: sources.blocks, partial: sources.partial,
                         queries: sources.queries.reshaped(-1, config.hiddenSize),
@@ -1847,7 +2172,7 @@ private final class Inkling2TextModel: Module {
                 if capturing.contains(visit) { captured.append(hidden) }
                 (hidden, blocks) = layers[layer](
                     hidden, blocks: blocks, cache: caches?[visit], convolutionMask: convolutionMask,
-                    messages: layerMessages, masks: masks)
+                    messages: layerMessages, masks: masks, verifiesRows: verifiesRows)
                 visit += 1
             }
         }
@@ -1995,9 +2320,16 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         return embeddings
     }
 
-    private func logits(_ hidden: MLXArray) -> MLXArray {
+    /// - Parameter loneRows: whether each row takes the one-row head product, as the rows of a
+    ///   verify do (``Inkling2TextModel/verifiesRows(_:cache:)``).
+    private func logits(_ hidden: MLXArray, loneRows: Bool = false) -> MLXArray {
         let text = config.textConfiguration
-        var logits = lmHead(hidden).asType(.float32)
+        let head =
+            loneRows
+            ? inkling2LoneRows(lmHead, hidden.reshaped(-1, 1, hidden.dim(-1))).reshaped(
+                hidden.dim(0), hidden.dim(1), -1)
+            : lmHead(hidden)
+        var logits = head.asType(.float32)
         if text.finalLogitSoftcap > 0 {
             logits = tanh(logits / text.finalLogitSoftcap) * text.finalLogitSoftcap
         }
@@ -2043,7 +2375,9 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        logits(languageModel(languageModel.embed(inputs), cache: cache))
+        let embeddings = languageModel.embed(inputs)
+        let loneRows = Inkling2TextModel.verifiesRows(embeddings, cache: cache)
+        return logits(languageModel(embeddings, cache: cache), loneRows: loneRows)
     }
 
     /// Emits the drafter's features of every row when a drafter asks for them.
@@ -2053,10 +2387,11 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         guard let visits = drafterVisits(state) else {
             return LMOutput(logits: self(input.tokens, cache: cache))
         }
-        let output = languageModel.forward(
-            languageModel.embed(input.tokens), cache: cache, capturing: visits)
+        let embeddings = languageModel.embed(input.tokens)
+        let loneRows = Inkling2TextModel.verifiesRows(embeddings, cache: cache)
+        let output = languageModel.forward(embeddings, cache: cache, capturing: visits)
         return LMOutput(
-            logits: logits(output.hidden),
+            logits: logits(output.hidden, loneRows: loneRows),
             state: Self.drafterState(state, features: concatenated(output.captured, axis: -1)))
     }
 
@@ -2122,6 +2457,28 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
 extension Inkling2: LoRAModel {
     public var loraLayers: [Module] {
         languageModel.layers
+    }
+}
+
+/// A verify takes the decode kernels row by row only while every key it writes lands in temporal
+/// order (``Inkling2Attention/verifies(rows:_:)``): past a sliding window a one-token step reads
+/// the ring as stored. So a verify spans at most ``inkling2SharedExpertRows`` positions and ends
+/// where the narrowest window does, and decoding goes on one token at a time after it.
+extension Inkling2: MTPExactVerifyLimitModel {
+    public func exactVerifyPositions(remainingIn cache: [KVCache]) -> Int? {
+        // Off the GPU or in float32 a verify runs the chunk path, whose rows were never exact.
+        guard Device.defaultDevice().deviceType == .gpu,
+            languageModel.embedNorm.weight.dtype == .bfloat16
+        else { return nil }
+        var positions = inkling2SharedExpertRows
+        for case let list as CacheList in cache {
+            let attention = list[0]
+            guard Inkling2Attention.supportsDecode(attention) else { return nil }
+            if let maxSize = attention.maxSize {
+                positions = Swift.min(positions, Swift.max(0, maxSize - attention.offset))
+            }
+        }
+        return positions
     }
 }
 
