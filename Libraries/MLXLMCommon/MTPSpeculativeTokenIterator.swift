@@ -386,6 +386,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
     }
 
+    static let pastExactVerifyReason =
+        "the target's verify rows are no longer exact; continuing without speculation"
+
     static let missingSharedKVSourcesReason =
         "main model did not report which cache entries its shared K/V came from; continuing "
         + "without speculation"
@@ -619,7 +622,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // A speculative round can emit up to `numDraft + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
-        let numDraft: Int
+        let exactPositions = (mainModel as? any MTPExactVerifyLimitModel)?
+            .exactVerifyPositions(remainingIn: mainCache)
+        if let exactPositions, exactPositions < 2 {
+            switchToPassthrough(reason: Self.pastExactVerifyReason)
+            return
+        }
+        var numDraft: Int
         if let maxTokens {
             let remaining = maxTokens - tokenCount
             guard remaining > 0 else { return }
@@ -637,6 +646,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             numDraft = draftBudget
         } else {
             numDraft = blockSize - 1
+        }
+        // The bonus row and the drafts must all be rows the target verifies exactly.
+        if let exactPositions {
+            numDraft = Swift.min(numDraft, exactPositions - 1)
         }
 
         guard let state = mainState,

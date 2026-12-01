@@ -140,6 +140,18 @@ public protocol SpeculativeCacheRewindModel {
     var maximumNativeTargetCacheRewind: Int { get }
 }
 
+/// A target whose verify gives each row the logits of a one-token decode step only for writes
+/// of a bounded width, or only up to some cache position.
+///
+/// The iterator verifies at most ``exactVerifyPositions(remainingIn:)`` positions per round,
+/// and once fewer than two remain it decodes one token at a time, so greedy speculative output
+/// stays identical to greedy decoding.
+public protocol MTPExactVerifyLimitModel {
+    /// The most positions the next verify can write into `cache` with every row exact, or `nil`
+    /// for no limit.
+    func exactVerifyPositions(remainingIn cache: [KVCache]) -> Int?
+}
+
 /// Per-stream state for MTP drafters that need their own transient storage.
 ///
 /// The state is intentionally separate from ``LMOutput/State``: `LMOutput`
