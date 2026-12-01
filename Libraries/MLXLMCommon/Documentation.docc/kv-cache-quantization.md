@@ -37,16 +37,32 @@ The standalone legacy ``maybeQuantizeKVCache(cache:kvBits:kvGroupSize:quantizedK
 hook leaves custom schemes unchanged; generation APIs reject them.
 
 When the model starts its caches compressed (``KVCacheStart/compressed(headDim:)``)
-and the strategy compresses from token 0, the cache starts compressed and
-encodes every prefill chunk as it lands, so the full-precision cache never
-exists. This moves compression earlier, not only allocation: each prefill chunk
-after the first attends over already-compressed history, where the dynamic path
-ran the whole first prompt at full precision before converting. Expect small
-logit differences between the two, growing with chunk count and shrinking with
-more bits. Models that start ``KVCacheStart/deferred``, deferred compression starts, and
-TurboQuant keep the dynamic path: raw fp16 during prompt processing, one
-conversion on the first decode step, then incremental encoding. Compressed
-caches round-trip through prompt-cache save/restore either way.
+and an affine or variance-normalized strategy compresses from token 0, the cache
+starts compressed and encodes every prefill chunk as it lands, so the
+full-precision cache never exists. This moves compression earlier, not only
+allocation: each prefill chunk after the first attends over already-compressed
+history, where the dynamic path ran the whole first prompt at full precision
+before converting. Expect small logit differences between the two, growing with
+chunk count and shrinking with more bits.
+
+Otherwise the cache starts in full precision and converts dynamically. An affine
+cache then compresses while it prefills, like mlx-lm: the prefill stops right
+after the compression start, converts the cache, and writes the rest of the
+prompt into it. A long prompt is never held in full precision past the start. On
+Qwen3-Reranker-0.6B-4bit with a 32,768-token prompt (M5 Max), the prefill peaked
+at 2.4 GB above the weights instead of 4.2 GB, at the same speed.
+Each chunk attends to a dequantized copy of the cache, except for head
+dimensions the fused kernel does not cover, such as 256, which attend through
+quantized matmuls and hold the attention scores. On Qwen3.8-27B-4bit with an
+8,192-token prompt that peaked 190 MB higher and ran 10% slower.
+Set ``PrefillParameters/cacheCompression`` to
+``PrefillParameters/CacheCompression/afterPrefill`` to write the whole prompt
+in full precision first and compress it afterwards. Dynamic TurboQuant and
+variance-normalized caches always do that: their attention over a compressed
+cache is much slower for a prompt chunk and does not use less memory.
+TurboQuant compresses on the first decode step and encodes each new token
+incrementally afterwards. Compressed caches round-trip through prompt-cache
+save/restore either way.
 
 ## Capacity and compatibility
 
@@ -107,15 +123,17 @@ let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
 ```
 
 A compressed cache stays in full precision until it holds more than its
-compression start, and generation compresses it only after a prefill or a decode
-step. A prompt that crosses the start is written in full precision first, and
-while the cache converts it holds both copies. ``GenerationEstimator/Cache/bytes(tokens:)``
+compression start. Generation compresses it after the prefill or decode step
+that crosses the start, or, for an affine cache that compresses while it
+prefills, right after the start. It converts one layer at a time, and the
+converting layer holds both copies. ``GenerationEstimator/Cache/bytes(tokens:)``
 is what the cache holds once it has compressed, and
 ``GenerationEstimator/Cache/peakBytes(tokens:promptTokens:)`` includes the
-conversion, but not the working memory of the conversion itself: variance
+conversion, but not the working memory of converting one layer: variance
 normalization computes in float32 and needs more while it converts.
-`maxTokens(fittingIn:)` uses the peak. Pass `promptTokens` when
-prompts are shorter than the whole context, for example in a chat:
+`maxTokens(fittingIn:)` uses the peak. Pass `promptTokens` when the cache
+compresses after the prefill and prompts are shorter than the whole context,
+for example in a chat, or when a prompt with media cannot stop at the start:
 
 ```swift
 let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
@@ -142,10 +160,22 @@ quantized weights it is the precision of their scales. Some repositories store
 another precision than they declare; pass the stored one as `precision`. Use
 `VLMTypeRegistry.shared` for a vision-language model.
 
+A ``ChatSession`` also keeps prompt checkpoints, so a later prompt that rewrites
+what followed resumes from one instead of from the start. A checkpoint copies the
+layers that cannot trim back to it: sliding windows, recurrent state, a requested
+capacity once it evicts, and the incomplete tile of a variance-normalized cache.
+``GenerationEstimator/Cache/checkpointBytes(tokens:)`` estimates one checkpoint. A
+session keeps up to three, each at a shorter context than the conversation:
+
+```swift
+let session = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
+    + 3 * estimator.cache.checkpointBytes(tokens: 32_768)
+```
+
 ``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
 holds now. Each ``GenerationEstimator/Cache/Layer`` has its bytes per token,
 fixed bytes, and capacity. Combine layers from several models, such as a target
-and its drafter, with ``GenerationEstimator/Cache/init(layers:)``.
+and its drafter, with ``GenerationEstimator/Cache/init(layers:prefillCompression:)``.
 
 Its ``GenerationEstimator/decode`` reports what one decoded token reads: the
 model's weights and the cache it attends to. The weights belong to the model, so

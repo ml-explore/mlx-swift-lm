@@ -50,6 +50,30 @@ public struct PrefillParameters: Sendable {
     /// The closure is retained like ``progress``.
     public var prefix: (@Sendable (_ positions: Int) -> Void)?
 
+    /// When an affine KV cache compresses a prompt that crosses its compression start.
+    /// See ``CacheCompression``.
+    public var cacheCompression: CacheCompression
+
+    /// When an affine KV cache compresses a prompt that crosses its compression start.
+    ///
+    /// TurboQuant and variance-normalized caches always compress after the prefill: their
+    /// attention over a compressed cache is much slower for a prompt chunk and does not
+    /// use less memory.
+    public enum CacheCompression: Sendable, Hashable {
+        /// Stop the prefill right after the compression start, compress the cache, and
+        /// write the rest of the prompt into it, like mlx-lm (the default).
+        ///
+        /// The prompt is never held in full precision past the start, and the prompt
+        /// past the start attends to quantized keys and values. It needs
+        /// ``Chunking/balanced`` chunking and a text-only prompt. A prompt with media,
+        /// and the multi-token prediction and block diffusion iterators, compress after
+        /// the prefill.
+        case whilePrefilling
+
+        /// Write the whole prompt in full precision, then compress it.
+        case afterPrefill
+    }
+
     /// Strategy dividing the prompt into prefill forwards.
     public enum Chunking: Sendable {
         /// The fewest equal chunks that respect the step-size ceiling, so no
@@ -74,12 +98,14 @@ public struct PrefillParameters: Sendable {
         stepSize: Int? = nil,
         chunking: Chunking = .balanced,
         progress: (@Sendable (_ processed: Int, _ total: Int) -> Void)? = nil,
-        prefix: (@Sendable (_ positions: Int) -> Void)? = nil
+        prefix: (@Sendable (_ positions: Int) -> Void)? = nil,
+        cacheCompression: CacheCompression = .whilePrefilling
     ) {
         self.stepSize = stepSize
         self.chunking = chunking
         self.progress = progress
         self.prefix = prefix
+        self.cacheCompression = cacheCompression
     }
 
     /// The step size used when neither ``stepSize`` nor a model default applies.

@@ -134,6 +134,8 @@ state, and cache quantization instead of a hand-written formula.
 let estimator = try await container.estimator(parameters: parameters)
 // The peak includes the full-precision copy a compressed cache holds while it converts.
 let kvBytes = estimator.cache.peakBytes(tokens: contextLength)
+// A ChatSession keeps up to three prompt checkpoints beside the cache.
+let checkpointBytes = 3 * estimator.cache.checkpointBytes(tokens: contextLength)
 ```
 
 Dense, hybrid, and mixture-of-experts models need different sums per layer, which is what the

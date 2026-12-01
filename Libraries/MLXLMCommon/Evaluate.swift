@@ -1318,9 +1318,13 @@ public struct TokenIterator: TokenIteratorProtocol {
         prefill.prefix?(cacheStorage.processedTokenCount)
         var input = input
         var prefill = prefill
-        if !checkpointPositions.isEmpty, prefill.chunking == .balanced {
+        let compressionSplit = kvCachePlan.compressionSplit(
+            of: input, after: cacheStorage.processedTokenCount, cache: cacheStorage.cache,
+            prefill: prefill)
+        if prefill.chunking == .balanced, !checkpointPositions.isEmpty || compressionSplit != nil {
             (input, prefill) = try prefillToCheckpoints(
-                input, at: checkpointPositions, prefill: prefill)
+                input, at: checkpointPositions, compressingAt: compressionSplit,
+                prefill: prefill)
         }
         let inputLength = input.text.cacheSequenceLength
 
@@ -1358,9 +1362,10 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Prefills `input` up to each of `positions`, records ``prefillCheckpoints`` there, and
     /// returns the rest of the input with the parameters to prefill it as the remainder of one
-    /// prefill.
+    /// prefill. At `compression`, the cache compresses before the prefill goes on.
     private mutating func prefillToCheckpoints(
-        _ input: LMInput, at positions: [Int], prefill: PrefillParameters
+        _ input: LMInput, at positions: [Int], compressingAt compression: Int?,
+        prefill: PrefillParameters
     ) throws -> (LMInput, PrefillParameters) {
         precondition(
             input.image == nil && input.video == nil && input.audio == nil
@@ -1375,16 +1380,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             "prefill checkpoints are ascending")
 
         var start = 0
-        for position in positions {
+        for position in Set(positions + [compression].compactMap { $0 }).sorted() {
             if position > start {
                 state = try model.prefill(
                     LMInput(text: input.text[.ellipsis, start ..< position]), into: cacheStorage,
                     state: state, parameters: prefill.pass(after: start, of: total))
             }
-            if kvCachePlan.requiresRealizedCheckpoint {
+            if position == compression || kvCachePlan.requiresRealizedCheckpoint {
                 try kvCachePlan.applyAndValidate(to: cacheStorage)
             }
-            if let checkpoint = cacheStorage.checkpoint() {
+            if positions.contains(position), let checkpoint = cacheStorage.checkpoint() {
                 prefillCheckpoints.append(PrefillCheckpoint(cache: checkpoint, state: state))
             }
             start = position
@@ -1712,6 +1717,14 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
         processor?.prompt(input.text.tokens)
         prefill.prefix?(mainCacheStorage.processedTokenCount)
+        var input = input
+        var prefill = prefill
+        if let split = kvCachePlan.compressionSplit(
+            of: input, after: mainCacheStorage.processedTokenCount,
+            cache: mainCacheStorage.cache + draftCacheStorage.cache, prefill: prefill)
+        {
+            (input, prefill) = try prefillAndCompress(input, at: split, prefill: prefill)
+        }
         let inputLength = input.text.cacheSequenceLength
 
         // Prefill main model
@@ -1769,6 +1782,28 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
         try kvCachePlan.applyAndValidate(to: draftCacheStorage)
+    }
+
+    /// Prefills both models up to `split`, compresses their caches, and returns the rest of the
+    /// input with the parameters to prefill it as the remainder of one prefill.
+    private mutating func prefillAndCompress(
+        _ input: LMInput, at split: Int, prefill: PrefillParameters
+    ) throws -> (LMInput, PrefillParameters) {
+        let total = input.text.cacheSequenceLength
+        let head = LMInput(text: input.text[.ellipsis, ..<split])
+        let pass = prefill.pass(after: 0, of: total)
+        state = try mainModel.prefill(
+            head, into: mainCacheStorage, state: state, parameters: pass)
+        var draftPass = pass
+        draftPass.progress = nil
+        _ = try draftModel.prefill(
+            head, into: draftCacheStorage, state: nil, parameters: draftPass)
+        try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+        try kvCachePlan.applyAndValidate(to: draftCacheStorage)
+        return (
+            LMInput(text: input.text[.ellipsis, split...]),
+            prefill.pass(after: split, of: total)
+        )
     }
 
     /// Run one round of speculative decoding: draft, verify, accept/reject

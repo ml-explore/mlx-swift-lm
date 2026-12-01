@@ -20,23 +20,30 @@ package func applyKVCacheConfigurationValidated(
     configuration: KVCacheConfiguration
 ) throws -> (result: KVCacheApplicationResult, isTerminal: Bool) {
     try validateKVCacheCompatibility(cache, configuration: configuration)
-    let before = KVCacheTree.leaves(in: cache)
+    let simplePaths: Set<[Int]>
+    let alreadyCompatible: Int
+    // Keeping the leaves would keep every full-precision layer alive while the next converts.
+    do {
+        let before = KVCacheTree.leaves(in: cache)
+        let protectedPaths = protectedPaths(for: before, configuration: configuration)
+        alreadyCompatible = before.count { leaf in
+            if case .simple = leaf.kind {
+                return configuration.strategy.identifier == .fullPrecision
+            } else {
+                return leaf.supports(configuration, protectedPaths: protectedPaths) == true
+            }
+        }
+        simplePaths = Set(
+            before.filter {
+                if case .simple = $0.kind { true } else { false }
+            }.map(\.path))
+    }
     let isTerminal = applyKVCacheConfigurationFast(
         cache: &cache, configuration: configuration)
 
-    let after = KVCacheTree.leaves(in: cache)
     let report = kvCacheRuntimeReport(cache: cache, configuration: configuration)
-    let converted = zip(before, after).count { original, current in
-        guard case .simple = original.kind else { return false }
-        return current.isCompressed
-    }
-    let protectedPaths = protectedPaths(for: before, configuration: configuration)
-    let alreadyCompatible = before.count { leaf in
-        if case .simple = leaf.kind {
-            return configuration.strategy.identifier == .fullPrecision
-        } else {
-            return leaf.supports(configuration, protectedPaths: protectedPaths) == true
-        }
+    let converted = KVCacheTree.leaves(in: cache).count {
+        simplePaths.contains($0.path) && $0.isCompressed
     }
     return (
         KVCacheApplicationResult(
