@@ -82,7 +82,7 @@ struct ReasoningConfigTests {
         #expect(config.startDelimiter == "<think>")
         #expect(config.endDelimiter == "</think>")
         #expect(config.implicitEndDelimiters == ["<｜DSML｜tool_calls>"])
-        #expect(config.budgetTransition == nil)
+        #expect(config.budgetTransition == .immediate)
         #expect(
             config.promptStrategy
                 == .templateValue(

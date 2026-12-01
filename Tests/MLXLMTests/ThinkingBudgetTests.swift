@@ -594,24 +594,12 @@ final class ThinkingBudgetTests: XCTestCase {
 
     // MARK: - DeepSeek-V4
 
-    /// DeepSeek-V4 declares no transition, so a hard budget needs the caller's.
-    func testDeepSeekV4BudgetNeedsACallerTransition() throws {
-        XCTAssertThrowsError(
-            try ThinkingBudgetProcessor(
-                configuration: ThinkingBudgetConfiguration(maximumTokenCount: 2),
-                reasoning: .deepseekV4,
-                tokenizer: tokenizer)
-        ) { error in
-            XCTAssertEqual(error as? ThinkingBudgetError, .unsupportedReasoningProtocol)
-        }
-    }
-
-    /// Thinking mode ends the prompt with `<think>`; the budget closes it with
-    /// `</think>` and leaves the answer alone.
+    /// Thinking mode ends the prompt with `<think>`; with no caller override the
+    /// budget closes it with DeepSeek-V4's declared transition, `</think>` alone,
+    /// and leaves the answer alone.
     func testDeepSeekV4ThinkingModePromptIsBudgeted() throws {
         var processor = try ThinkingBudgetProcessor(
-            configuration: ThinkingBudgetConfiguration(
-                maximumTokenCount: 2, transitionOverride: .immediate),
+            configuration: ThinkingBudgetConfiguration(maximumTokenCount: 2),
             reasoning: .deepseekV4,
             tokenizer: tokenizer)
         processor.prompt(tokens("<｜User｜>Hi<｜Assistant｜><think>"))
@@ -627,8 +615,7 @@ final class ThinkingBudgetTests: XCTestCase {
     /// Chat mode ends the prompt with `</think>`, so there is nothing to budget.
     func testDeepSeekV4ChatModePromptIsNotBudgeted() throws {
         var processor = try ThinkingBudgetProcessor(
-            configuration: ThinkingBudgetConfiguration(
-                maximumTokenCount: 1, transitionOverride: .immediate),
+            configuration: ThinkingBudgetConfiguration(maximumTokenCount: 1),
             reasoning: .deepseekV4,
             tokenizer: tokenizer)
         processor.prompt(tokens("<｜User｜>Hi<｜Assistant｜></think>"))
@@ -642,8 +629,7 @@ final class ThinkingBudgetTests: XCTestCase {
     /// never writes `</think>` into tool-call arguments.
     func testDeepSeekV4ToolCallBlockEndsTheBudget() throws {
         var processor = try ThinkingBudgetProcessor(
-            configuration: ThinkingBudgetConfiguration(
-                maximumTokenCount: 32, transitionOverride: .immediate),
+            configuration: ThinkingBudgetConfiguration(maximumTokenCount: 32),
             reasoning: .deepseekV4,
             tokenizer: tokenizer)
         processor.prompt(tokens("<｜Assistant｜><think>"))

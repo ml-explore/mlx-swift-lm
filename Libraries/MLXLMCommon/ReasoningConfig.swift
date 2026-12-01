@@ -270,13 +270,20 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// The template ends the prompt with `<think>` in thinking mode and `</think>`
     /// in chat mode. The model can open a DSML block without closing its
     /// reasoning first (as reported in vllm-project/vllm#48931), so that marker
-    /// also ends it. DeepSeek publishes no early-stopping text, so no budget
-    /// transition is declared.
+    /// also ends it.
+    ///
+    /// A hard budget closes the span with `</think>` alone
+    /// (``ReasoningBudgetTransition/immediate``), as Qwen3.5's does. DeepSeek
+    /// publishes no early-stopping text, and its encoder writes every reply, with
+    /// or without reasoning, straight after `</think>` (token 128822), so an answer
+    /// after a bare closing tag is the format the model was trained on. This rests
+    /// on that encoding, not on measured forced cuts.
     public static let deepseekV4 = ReasoningConfig(
         startDelimiter: "<think>", endDelimiter: "</think>",
         promptStrategy: .templateValue(
             key: "thinking_mode", onValue: "thinking", offValue: "chat", defaultOn: false),
-        implicitEndDelimiters: ["<｜DSML｜tool_calls>"])
+        implicitEndDelimiters: ["<｜DSML｜tool_calls>"],
+        budgetTransition: .immediate)
 }
 
 /// A reasoning block a chat template prefilled at the end of a prompt.
