@@ -1,6 +1,8 @@
 // Copyright © 2024 Apple Inc.
 
 import Foundation
+import MLX
+import MLXNN
 
 public actor ModelTypeRegistry<T> {
 
@@ -67,4 +69,75 @@ public actor ModelTypeRegistry<T> {
         creators[modelType]?.contains { $0.matches(configuration) } ?? false
     }
 
+}
+
+extension ModelTypeRegistry where T == any LanguageModel {
+    /// Estimate what generation will need with the model a `config.json` describes,
+    /// before its weights are downloaded.
+    ///
+    /// The model is built from `configuration` without weights and traced as
+    /// ``LanguageModel/estimator(parameters:)`` traces a loaded model, so both give the
+    /// same estimate. Nothing is evaluated, so the weights are never allocated.
+    ///
+    /// The caches hold keys and values in the precision of the weights. The
+    /// configuration declares it as `torch_dtype` or `dtype`, at its top level or in
+    /// its `text_config`. A configuration that declares none is taken as `bfloat16`.
+    ///
+    /// ```swift
+    /// // A config.json from a model repository, a few kilobytes.
+    /// let (configuration, _) = try await URLSession.shared.data(from: configurationURL)
+    /// let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configuration)
+    /// let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+    /// ```
+    ///
+    /// - Throws: `DecodingError` when the configuration has no `model_type` or declares
+    ///   a precision other than `float16`, `bfloat16`, or `float32`, and
+    ///   ``ModelFactoryError/unsupportedModelType(_:)`` when no creator accepts it.
+    public nonisolated func estimator(
+        configuration: Data, parameters: GenerateParameters? = nil
+    ) async throws -> GenerationEstimator {
+        let declaration = try JSONDecoder.json5().decode(
+            ModelDeclaration.self, from: configuration)
+        let model = try await createModel(
+            configuration: configuration, modelType: declaration.modelType)
+        // A model built without weights holds float32 placeholders.
+        model.update(
+            parameters: model.parameters().mapValues {
+                $0.dtype.isFloatingPoint ? $0.asType(declaration.precision) : $0
+            })
+        return try model.estimator(parameters: parameters)
+    }
+}
+
+/// What a `config.json` declares about its model: the architecture, and the precision
+/// of the weights.
+private struct ModelDeclaration: Decodable {
+    let modelType: String
+    let precision: DType
+
+    private enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+        case torchDType = "torch_dtype"
+        case dtype
+        case textConfig = "text_config"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let text = try? container.nestedContainer(keyedBy: CodingKeys.self, forKey: .textConfig)
+        func declared(in container: KeyedDecodingContainer<CodingKeys>?) throws -> String? {
+            try container?.decodeIfPresent(String.self, forKey: .torchDType)
+                ?? container?.decodeIfPresent(String.self, forKey: .dtype)
+        }
+        modelType = try container.decode(String.self, forKey: .modelType)
+        switch try declared(in: container) ?? declared(in: text) ?? "bfloat16" {
+        case "bfloat16": precision = .bfloat16
+        case "float16": precision = .float16
+        case "float32": precision = .float32
+        case let name:
+            throw DecodingError.dataCorruptedError(
+                forKey: .torchDType, in: container,
+                debugDescription: "A model in \(name) cannot be estimated.")
+        }
+    }
 }

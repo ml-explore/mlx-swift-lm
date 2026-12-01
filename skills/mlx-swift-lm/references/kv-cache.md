@@ -160,6 +160,15 @@ for layer in estimator.cache.layers {
 }
 ```
 
+Before the weights are downloaded, estimate from the `config.json` alone. The
+model is built without weights and nothing is evaluated. The cache takes the
+precision the configuration declares (`torch_dtype` or `dtype`, else `bfloat16`).
+
+```swift
+let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configData)
+// A vision-language model: VLMTypeRegistry.shared.estimator(configuration:)
+```
+
 Its `decode` reports what one decoded token reads. The weights are the
 model's, so pass the bytes they contribute to a token.
 
