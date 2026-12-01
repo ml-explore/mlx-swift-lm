@@ -1068,6 +1068,204 @@ struct Inkling2SpeculativeDecodingTests {
     }
 }
 
+// MARK: - Exact verify
+
+/// A verify of 2 to 8 tokens on the GPU runs the bfloat16 decode kernels row by row, so greedy
+/// speculative decoding must emit exactly what greedy decoding emits, with no tolerance.
+@Suite(
+    "Inkling2 exact verify", .enabled(if: Device.defaultDevice().deviceType == .gpu))
+struct Inkling2ExactVerifyTests {
+
+    /// The tiny model of ``Inkling2ModelTests`` with a window of 32, eight query heads and a
+    /// vocabulary of 56 rows, so the fused projections and the head have output widths the
+    /// one-row quantized kernel takes in a gathered product.
+    static func json(hidden: Int) -> String {
+        Inkling2ModelTests.tinyJSON
+            .replacingOccurrences(of: "\"hidden_size\": 64", with: "\"hidden_size\": \(hidden)")
+            .replacingOccurrences(
+                of: "\"sliding_window_size\": 8", with: "\"sliding_window_size\": 32"
+            )
+            .replacingOccurrences(
+                of: "\"num_attention_heads\": 4", with: "\"num_attention_heads\": 8"
+            )
+            .replacingOccurrences(of: "\"vocab_size\": 50", with: "\"vocab_size\": 56")
+    }
+
+    /// The model in bfloat16 with NVFP4 experts and 4-bit attention projections and head, as a
+    /// quantized checkpoint loads. At width 64 the projections read 64 or 128 inputs, which the
+    /// one-row product runs through another kernel, so a verify projects each row alone; at
+    /// width 256 it takes the gathered product.
+    static func makeModel(hidden: Int) throws -> Inkling2 {
+        let config = try JSONDecoder().decode(
+            Inkling2Configuration.self, from: Data(json(hidden: hidden).utf8))
+        let model = Inkling2(config)
+        MLXRandom.seed(21)
+        var parameters = [String: MLXArray]()
+        for (key, value) in model.parameters().flattened() where value.dtype == .float32 {
+            parameters[key] = MLXRandom.normal(value.shape) * 0.3
+        }
+        for (key, value) in model.parameters().flattened() where key.hasSuffix(".global_scale") {
+            parameters[key] = MLXArray.ones(value.shape)
+        }
+        for (key, value) in model.parameters().flattened()
+        where key.hasSuffix("_proj.weight") && value.dtype == .uint32 {
+            let prefix = String(key.dropLast(".weight".count))
+            let dense = MLXRandom.normal([value.dim(0), value.dim(1), value.dim(2) * 8]) * 0.3
+            let (weight, scales, _) = MLX.quantized(
+                dense, groupSize: 16, bits: 4, mode: .nvfp4)
+            parameters[key] = weight
+            parameters["\(prefix).scales"] = scales
+        }
+        let float32Suffixes = [
+            ".query", "mlp.gate.weight", "e_score_correction_bias",
+            "forget_gate_proj.weight", "message_gate_proj.weight", ".global_scale",
+        ]
+        for (key, value) in parameters
+        where value.dtype == .float32 && !float32Suffixes.contains(where: key.hasSuffix) {
+            parameters[key] = value.asType(.bfloat16)
+        }
+        try model.update(
+            parameters: ModuleParameters.unflattened(parameters), verify: .noUnusedKeys)
+        quantize(
+            model: model, groupSize: 64, bits: 4,
+            filter: { path, module in
+                module is Linear && (path.contains("self_attn") || path.hasSuffix("lm_head"))
+            })
+        try model.prepare()
+        eval(model)
+        return model
+    }
+
+    private static let tokens = MLXArray((0 ..< 48).map { Int32(($0 * 7 + 3) % 48) })
+        .reshaped(1, -1)
+
+    @Test(
+        "Each verify row has the logits of its one-token decode step, bit for bit",
+        arguments: [64, 256])
+    func verifyRowsAreDecodeSteps(hidden: Int) throws {
+        let model = try Self.makeModel(hidden: hidden)
+        let tokens = Self.tokens
+        let prompt = 3
+        func prefilled() throws -> [KVCache] {
+            let cache = try model.newCache(parameters: nil)
+            eval(model(tokens[0..., ..<prompt], cache: cache))
+            return cache
+        }
+
+        let cache = try prefilled()
+        let steps = (prompt ..< (prompt + 8)).map { position -> MLXArray in
+            let step = model(tokens[0..., position ..< (position + 1)], cache: cache)
+            eval(step)
+            return step
+        }
+
+        for width in [2, 5, 8] {
+            let verify = tokens[0..., prompt ..< (prompt + width)]
+            // Through the staged round a speculative iterator opens, and straight into the
+            // caches.
+            let storage = KVCacheStorage(try prefilled(), plan: .disabled)
+            let round = try #require(storage.beginRound(maximumPositions: width))
+            #expect(round.caches.contains { ($0 as? CacheList)?[0] is RotatingStagedKVCache })
+            let staged = model(verify, cache: round.caches)
+            eval(staged)
+            storage.rollback(round)
+            let direct = model(verify, cache: try prefilled())
+            eval(direct)
+
+            for row in 0 ..< width {
+                let rows = row ..< (row + 1)
+                #expect(
+                    maxDifference(staged[0..., rows], steps[row]) == 0,
+                    "staged width \(width) row \(row)")
+                #expect(
+                    maxDifference(direct[0..., rows], steps[row]) == 0,
+                    "direct width \(width) row \(row)")
+            }
+        }
+    }
+
+    @Test("A verify spans at most 8 positions and ends where the window does")
+    func exactVerifyPositions() throws {
+        let model = try Self.makeModel(hidden: 64)
+        let cache = try model.newCache(parameters: nil)
+        eval(model(Self.tokens[0..., ..<3], cache: cache))
+        #expect(model.exactVerifyPositions(remainingIn: cache) == 8)
+        eval(model(Self.tokens[0..., 3 ..< 28], cache: cache))
+        #expect(model.exactVerifyPositions(remainingIn: cache) == 4)
+        eval(model(Self.tokens[0..., 28 ..< 33], cache: cache))
+        #expect(model.exactVerifyPositions(remainingIn: cache) == 0)
+
+        let float32 = try Inkling2ModelTests.makeModel()
+        #expect(
+            float32.exactVerifyPositions(remainingIn: try float32.newCache(parameters: nil)) == nil)
+    }
+
+    private static func greedy(_ model: Inkling2, prompt: LMInput, count: Int) throws -> [Int] {
+        var iterator = try TokenIterator(
+            input: prompt, model: model, parameters: .init(maxTokens: count, temperature: 0))
+        return Array(AnyIterator { iterator.next() })
+    }
+
+    @Test(
+        "Greedy speculation emits greedy decoding's tokens, then decodes past the window",
+        arguments: [64, 256])
+    func scriptedParity(hidden: Int) throws {
+        let model = try Self.makeModel(hidden: hidden)
+        let prompt = LMInput(tokens: Self.tokens[0, ..<5])
+        let expected = try Self.greedy(model, prompt: prompt, count: 40)
+        let drafter = ScriptedDrafter(continuation: expected, promptLength: 5)
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: model, drafter: drafter,
+            parameters: .init(maxTokens: 40, temperature: 0), blockSize: 8)
+        let output = Array(AnyIterator { iterator.next() })
+
+        #expect(output == expected)
+        #expect(iterator.acceptedCount > 0 && iterator.acceptedCount < iterator.proposedCount)
+        // 5 + 40 positions pass the window of 32.
+        #expect(iterator.passthroughReason == MTPSpeculativeTokenIterator.pastExactVerifyReason)
+    }
+
+    @Test("The DSpark draft keeps greedy decoding through the verify kernels")
+    func draftParity() throws {
+        let model = try Self.makeModel(hidden: 64)
+        let draftJSON = Self.json(hidden: 64).replacingOccurrences(
+            of: "\"model_type\": \"inkling2_loop\",",
+            with: """
+                "model_type": "inkling2_loop",
+                "mtp_config": {
+                  "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+                  "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 32,
+                  "rms_norm_eps": 1e-06, "rope_theta": 10000.0, "local_layer_ids": [0],
+                  "sliding_window_size": 4, "block_size": 4, "markov_rank": 8,
+                  "markov_head_type": "rnn_hidden", "target_layer_ids": [1, 5, 8]
+                },
+                """)
+        let configuration = try JSONDecoder().decode(
+            Inkling2DSparkConfiguration.self, from: Data(draftJSON.utf8))
+        try configuration.validateModelConfiguration()
+        let drafter = Inkling2DSparkDraftModel(configuration)
+        MLXRandom.seed(22)
+        var parameters = [String: MLXArray]()
+        for (key, value) in drafter.parameters().flattened() {
+            parameters[key] = MLXRandom.normal(value.shape) * 0.3
+        }
+        try drafter.update(
+            parameters: ModuleParameters.unflattened(parameters), verify: .noUnusedKeys)
+        try drafter.validateCompatibility(with: model)
+
+        let prompt = LMInput(tokens: Self.tokens[0, ..<5])
+        let expected = try Self.greedy(model, prompt: prompt, count: 24)
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: model, drafter: drafter,
+            parameters: .init(maxTokens: 24, temperature: 0), blockSize: 4)
+        let output = Array(AnyIterator { iterator.next() })
+
+        #expect(output == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount > 0)
+    }
+}
+
 // MARK: - Stream protocol
 
 private final class InklingTestTokenizer: Tokenizer, @unchecked Sendable {
