@@ -93,6 +93,64 @@ struct ChatTemplateOverrideTests {
                 additionalContext: nil) == [0])
     }
 
+    /// Declares DSML tool calls and a template of its own, like DeepSeek-V4.
+    private struct BundledTemplateModel: ChatConventionsProviding {
+        var toolCallFormat: ToolCallFormat? { .deepseekV4 }
+        var chatTemplate: String? { "bundled" }
+    }
+
+    private static func checkpoint(_ files: [String: String]) throws -> URL {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appending(component: "chat-template-override-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, contents) in files {
+            try contents.write(
+                to: directory.appending(component: name), atomically: true, encoding: .utf8)
+        }
+        return directory
+    }
+
+    private static func tokenizerConfig(chatTemplate: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["chat_template": chatTemplate])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    @Test func theModelTemplateReplacesAMissingOrToollessTemplate() throws {
+        let model = BundledTemplateModel()
+
+        let none = try Self.checkpoint([:])
+        defer { try? FileManager.default.removeItem(at: none) }
+        #expect(model.chatTemplate(replacingTemplateIn: none) == "bundled")
+
+        let toolless = try Self.checkpoint([
+            "tokenizer_config.json": try Self.tokenizerConfig(chatTemplate: "{{ messages }}")
+        ])
+        defer { try? FileManager.default.removeItem(at: toolless) }
+        #expect(model.chatTemplate(replacingTemplateIn: toolless) == "bundled")
+    }
+
+    @Test func aCheckpointTemplateThatPromptsTheModelFormatIsKept() throws {
+        let model = BundledTemplateModel()
+        let dsml = "{%- set dsml_token = '｜DSML｜' -%}<{{ dsml_token }}tool_calls>"
+
+        let config = try Self.checkpoint([
+            "tokenizer_config.json": try Self.tokenizerConfig(chatTemplate: dsml)
+        ])
+        defer { try? FileManager.default.removeItem(at: config) }
+        #expect(model.chatTemplate(replacingTemplateIn: config) == nil)
+
+        let sidecar = try Self.checkpoint(["chat_template.jinja": dsml])
+        defer { try? FileManager.default.removeItem(at: sidecar) }
+        #expect(model.chatTemplate(replacingTemplateIn: sidecar) == nil)
+    }
+
+    @Test func aModelWithoutATemplateReplacesNothing() throws {
+        struct PlainModel: ChatConventionsProviding {}
+        let none = try Self.checkpoint([:])
+        defer { try? FileManager.default.removeItem(at: none) }
+        #expect(PlainModel().chatTemplate(replacingTemplateIn: none) == nil)
+    }
+
     @Test func deepseekV4TemplateReadsThinkingMode() {
         let template = DeepseekV4ChatTemplate.jinja
         #expect(template.contains("thinking_mode == 'thinking'"))

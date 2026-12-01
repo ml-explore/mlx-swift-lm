@@ -162,8 +162,9 @@ public struct ModelConfiguration: Sendable {
 
     /// A Jinja chat template to render prompts with in place of the checkpoint's.
     ///
-    /// `nil` uses the model's own template if it declares one
-    /// (``ChatConventionsProviding/chatTemplate``), then the checkpoint's. Models
+    /// `nil` uses the model's own template where it replaces the checkpoint's
+    /// (``ChatConventionsProviding/chatTemplate(replacingTemplateIn:)``), then
+    /// the checkpoint's. Models
     /// loaded by `LLMModelFactory` honor it; the tokenizer must be able to render
     /// a template it is given, as the swift-transformers integration does.
     public var chatTemplate: String? = nil

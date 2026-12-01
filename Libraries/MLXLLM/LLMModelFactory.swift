@@ -830,7 +830,8 @@ public final class LLMModelFactory: GenericModelFactory {
                 ?? model.reasoningConfig
         }
         if mutableConfiguration.chatTemplate == nil {
-            mutableConfiguration.chatTemplate = model.chatTemplate
+            mutableConfiguration.chatTemplate = model.chatTemplate(
+                replacingTemplateIn: configuration.tokenizerDirectory)
         }
 
         // Load tokenizer and weights in parallel
