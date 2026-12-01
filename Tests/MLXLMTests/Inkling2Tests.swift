@@ -1136,8 +1136,9 @@ struct Inkling2ExactVerifyTests {
         return model
     }
 
-    private static let tokens = MLXArray((0 ..< 48).map { Int32(($0 * 7 + 3) % 48) })
-        .reshaped(1, -1)
+    private static var tokens: MLXArray {
+        MLXArray((0 ..< 48).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
+    }
 
     @Test(
         "Each verify row has the logits of its one-token decode step, bit for bit",
