@@ -267,6 +267,10 @@ struct ChatConventionsTests {
                 modelType: "lfm2_moe")?.promptStrategy == .alwaysOn)
         #expect(
             resolver.reasoningConfig(
+                modelId: "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
+                modelType: "lfm2_moe")?.promptStrategy == .alwaysOn)
+        #expect(
+            resolver.reasoningConfig(
                 modelId: "mlx-community/LFM2-8B-A1B-4bit", modelType: "lfm2_moe") == nil)
         #expect(
             resolver.reasoningConfig(
@@ -275,13 +279,25 @@ struct ChatConventionsTests {
 
     @Test func lfm25ResolverDoesNotTreatEveryCheckpointAsReasoning() {
         let resolver = LFM25ConventionsResolver()
-        for model in ["LFM2.5-1.2B-Instruct", "LFM2.5-1.2B-Base", "LFM2.5-1.2B-JP"] {
+        for model in [
+            "LFM2.5-1.2B-Instruct", "LFM2.5-1.2B-Base", "LFM2.5-1.2B-JP", "LFM2.5-2.6B-Base",
+            "LFM2.5-2.6B-Base-4bit",
+        ] {
             #expect(
                 resolver.reasoningConfig(modelId: "LiquidAI/\(model)", modelType: "lfm2") == nil)
+        }
+        for model in ["LFM2.5-8B-A1B-Base", "LFM2.5-24B-A2B-Base"] {
+            #expect(
+                resolver.reasoningConfig(modelId: "LiquidAI/\(model)", modelType: "lfm2_moe")
+                    == nil)
         }
         #expect(
             resolver.reasoningConfig(
                 modelId: "LiquidAI/LFM2.5-1.2B-Thinking-MLX", modelType: "lfm2")
+                == .alwaysOnThinking)
+        #expect(
+            resolver.reasoningConfig(
+                modelId: "someone/LFM2.5-2.6B-based-tune", modelType: "lfm2")
                 == .alwaysOnThinking)
     }
 

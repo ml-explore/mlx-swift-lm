@@ -110,8 +110,9 @@ public struct DeepSeekR1ConventionsResolver: ChatConventionsResolving {
     }
 }
 
-/// Enables the always-on reasoning protocol for LFM2.5 checkpoints without
-/// applying it to every model that uses the broader `lfm2` architecture.
+/// Enables the always-on reasoning protocol for LFM2.5 reasoning checkpoints without
+/// applying it to every model that uses the broader `lfm2` architecture. Base
+/// checkpoints do not reason.
 public struct LFM25ConventionsResolver: ChatConventionsResolving {
 
     public init() {}
@@ -119,9 +120,12 @@ public struct LFM25ConventionsResolver: ChatConventionsResolving {
     public func reasoningConfig(modelId: String, modelType: String) -> ReasoningConfig? {
         let supportedModelTypes = Set(["lfm2", "lfm2_moe"])
         let modelName = modelId.split(separator: "/").last?.lowercased() ?? ""
-        let reasoningCheckpoints = ["lfm2.5-2.6b", "lfm2.5-8b-a1b", "lfm2.5-1.2b-thinking"]
+        let reasoningCheckpoints = [
+            "lfm2.5-2.6b", "lfm2.5-8b-a1b", "lfm2.5-24b-a2b", "lfm2.5-1.2b-thinking",
+        ]
         guard supportedModelTypes.contains(modelType.lowercased()),
-            reasoningCheckpoints.contains(where: modelName.hasPrefix)
+            reasoningCheckpoints.contains(where: modelName.hasPrefix),
+            !modelName.split(separator: "-").contains("base")
         else {
             return nil
         }
