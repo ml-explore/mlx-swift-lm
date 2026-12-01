@@ -25,8 +25,9 @@ public protocol Tokenizer: Sendable {
 
     /// Renders `chatTemplate`, a Jinja chat template, in place of the tokenizer's own.
     ///
-    /// The default renders the tokenizer's own template: a tokenizer without a
-    /// template engine cannot render another one.
+    /// The default throws ``TokenizerError/missingChatTemplate``: a tokenizer
+    /// without a template engine cannot render a template it is given, and
+    /// rendering its own instead would silently drop the one asked for.
     func applyChatTemplate(
         messages: [[String: any Sendable]],
         chatTemplate: String,
@@ -77,8 +78,7 @@ extension Tokenizer {
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        try applyChatTemplate(
-            messages: messages, tools: tools, additionalContext: additionalContext)
+        throw TokenizerError.missingChatTemplate
     }
 
     /// Renders `chatTemplate` when it is set, otherwise the tokenizer's own template.

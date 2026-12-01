@@ -86,10 +86,15 @@ struct ChatTemplateOverrideTests {
                 additionalContext: nil) == [0])
     }
 
-    @Test func aTokenizerWithoutATemplateEngineRendersItsOwn() throws {
-        #expect(
+    @Test func aTokenizerWithoutATemplateEngineRejectsAGivenTemplate() throws {
+        #expect(throws: TokenizerError.self) {
             try PlainTokenizer().applyChatTemplate(
                 messages: Self.messages, overridingTemplate: "{{ messages }}", tools: nil,
+                additionalContext: nil)
+        }
+        #expect(
+            try PlainTokenizer().applyChatTemplate(
+                messages: Self.messages, overridingTemplate: nil, tools: nil,
                 additionalContext: nil) == [0])
     }
 
