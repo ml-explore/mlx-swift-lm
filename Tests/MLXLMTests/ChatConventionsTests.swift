@@ -295,6 +295,10 @@ struct ChatConventionsTests {
             resolver.reasoningConfig(
                 modelId: "LiquidAI/LFM2.5-1.2B-Thinking-MLX", modelType: "lfm2")
                 == .alwaysOnThinking)
+        #expect(
+            resolver.reasoningConfig(
+                modelId: "someone/LFM2.5-2.6B-based-tune", modelType: "lfm2")
+                == .alwaysOnThinking)
     }
 
     @Test func sharedRegistryResolvesLFM25OutOfTheBox() {

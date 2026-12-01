@@ -125,7 +125,7 @@ public struct LFM25ConventionsResolver: ChatConventionsResolving {
         ]
         guard supportedModelTypes.contains(modelType.lowercased()),
             reasoningCheckpoints.contains(where: modelName.hasPrefix),
-            !modelName.contains("-base")
+            !modelName.split(separator: "-").contains("base")
         else {
             return nil
         }
