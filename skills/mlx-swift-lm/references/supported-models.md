@@ -113,6 +113,7 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `gpt_oss` | GPT OSS |
 | `minicpm` | MiniCPM |
 | `qwen4_exp` | Qwen3.8-Flash-Next (text only; no MTP or vision tower) |
+| `ricursive` | Ricursive (Ripple-65B Preview) |
 
 ### LFM3 tokenizer requirements
 
@@ -181,6 +182,7 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `mistral3` | Mistral 3 VLM |
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
+| `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image; greedy or sampled speculative decoding with the DSpark draft in `mtp.safetensors`) |
 
 ## Loading Any Model
 

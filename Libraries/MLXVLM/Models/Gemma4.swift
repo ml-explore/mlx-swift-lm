@@ -189,10 +189,16 @@ private func gemma4BlockSequenceIdsForMask(_ tokenTypeIds: MLXArray) -> MLXArray
     return MLX.where(isVision, groupIds, MLXArray.zeros(like: groupIds) - 1)
 }
 
-private func gemma4ApplyBlockwiseBidirectionalOverlay(
+/// Let the new tokens of each vision block attend to each other in both directions.
+///
+/// `tokenTypeIds` covers only the new tokens. Cached keys get no block, so this is
+/// right only when the cache does not end inside a vision block: an image's soft
+/// tokens must all reach the model in one call.
+func gemma4ApplyBlockwiseBidirectionalOverlay(
     _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
     tokenTypeIds: MLXArray,
     sequenceLength: Int,
+    cacheOffset: Int,
     windowSize: Int?
 ) -> MLXFast.ScaledDotProductAttentionMaskMode {
     let baseMask: MLXArray
@@ -205,18 +211,31 @@ private func gemma4ApplyBlockwiseBidirectionalOverlay(
         }
         baseMask = first
     case .causal:
-        baseMask = createCausalMask(n: sequenceLength, offset: 0, windowSize: windowSize)
+        baseMask = createCausalMask(
+            n: sequenceLength, offset: cacheOffset, windowSize: windowSize)
     case .none:
-        baseMask = MLXArray.ones([sequenceLength, sequenceLength], dtype: .bool)
+        baseMask = MLXArray.ones([sequenceLength, cacheOffset + sequenceLength], dtype: .bool)
     }
 
-    guard tokenTypeIds.dim(1) == baseMask.dim(-1) else {
+    // The cache sizes the key axis; a rotating cache can present fewer rows than its offset.
+    let cachedLength = baseMask.dim(-1) - sequenceLength
+    guard tokenTypeIds.dim(1) == sequenceLength, baseMask.dim(-2) == sequenceLength,
+        cachedLength >= 0
+    else {
         return mask
     }
 
     let blockSequenceIds = gemma4BlockSequenceIdsForMask(tokenTypeIds)
+    let keyBlockIds =
+        cachedLength == 0
+        ? blockSequenceIds
+        : concatenated(
+            [
+                MLXArray.zeros([blockSequenceIds.dim(0), cachedLength], dtype: .int32) - 1,
+                blockSequenceIds,
+            ], axis: 1)
     let queryBlocks = expandedDimensions(blockSequenceIds, axis: -1)
-    let keyBlocks = expandedDimensions(blockSequenceIds, axis: -2)
+    let keyBlocks = expandedDimensions(keyBlockIds, axis: -2)
     let sameBlock = (queryBlocks .!= -1) & (queryBlocks .== keyBlocks)
     return .array(baseMask | expandedDimensions(sameBlock, axis: 1))
 }
@@ -605,7 +624,7 @@ final class Gemma4TextAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: Gemma4RMSNormZeroShift
     @ModuleInfo(key: "k_norm") var kNorm: Gemma4RMSNormZeroShift?
     @ModuleInfo(key: "v_norm") var vNorm: Gemma4RMSNormNoScale?
-    @ModuleInfo var rope: OffsetLayer
+    @ModuleInfo var rope: RoPELayer
 
     init(config: Gemma4TextConfiguration, layerIdx: Int, kvSharedOnly: Bool = false) {
         self.config = config
@@ -664,18 +683,18 @@ final class Gemma4TextAttention: Module {
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
         cache: KVCache? = nil,
         sharedKV: Gemma4SharedKVState? = nil,
-        offset: Int? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, Int) {
+        offset: RoPEOffset? = nil
+    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
         let (batch, length, _) = (x.dim(0), x.dim(1), x.dim(2))
 
         var queries = qProj(x).reshaped(batch, length, numHeads, headDim)
         queries = qNorm(queries)
 
-        let currentOffset: Int
+        let currentOffset: RoPEOffset
         let kvState: Gemma4SharedKVState?
 
         if let sharedKV {
-            currentOffset = offset ?? 0
+            currentOffset = offset ?? .scalar(0)
             kvState = sharedKV
         } else {
             // KV-owning path: K/V projections must be present. If they are nil
@@ -686,7 +705,7 @@ final class Gemma4TextAttention: Module {
                 fatalError(
                     "Gemma4 attention called without sharedKV on a KV-shared layer")
             }
-            currentOffset = cache?.offset ?? 0
+            currentOffset = cache?.ropeOffset ?? .scalar(0)
             var keys = kProj(x).reshaped(batch, length, numKVHeads, headDim)
             var values =
                 if useKEqV {
@@ -696,7 +715,7 @@ final class Gemma4TextAttention: Module {
                 }
             keys = kNorm(keys).transposed(0, 2, 1, 3)
             values = vNorm(values).transposed(0, 2, 1, 3)
-            keys = rope(keys, offset: currentOffset)
+            keys = applyRotaryPosition(rope, to: keys, offset: currentOffset)
             if let quantizedCache = cache as? QuantizedKVCacheProtocol {
                 let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
                     keys: keys, values: values)
@@ -716,7 +735,7 @@ final class Gemma4TextAttention: Module {
         }
 
         queries = queries.transposed(0, 2, 1, 3)
-        queries = rope(queries, offset: currentOffset)
+        queries = applyRotaryPosition(rope, to: queries, offset: currentOffset)
 
         guard let kvState else {
             fatalError("Gemma4 attention expected a KV state")
@@ -822,8 +841,8 @@ final class Gemma4TextDecoderLayer: Module {
         cache: KVCache? = nil,
         perLayerInput: MLXArray? = nil,
         sharedKV: Gemma4SharedKVState? = nil,
-        offset: Int? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, Int) {
+        offset: RoPEOffset? = nil
+    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
         var residual = x
         var h = inputLayerNorm(x)
         let (attentionOutput, kvState, attentionOffset) = selfAttention(
@@ -1073,14 +1092,15 @@ final class Gemma4TextBackbone: Module {
                 && !hasAudioTokens
                 && h0.dim(1) > 1
 
+            let fullCache =
+                firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil
+            let slidingCache =
+                firstSlidingCacheIdx < localCache.count ? localCache[firstSlidingCacheIdx] : nil
             fullMask = createAttentionMask(
-                h: h0,
-                cache: firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil,
-                returnArray: useBidirectionalVision)
+                h: h0, cache: fullCache, returnArray: useBidirectionalVision)
             slidingMask = createAttentionMask(
                 h: h0,
-                cache: firstSlidingCacheIdx < localCache.count
-                    ? localCache[firstSlidingCacheIdx] : nil,
+                cache: slidingCache,
                 windowSize: config.slidingWindow,
                 returnArray: useBidirectionalVision
             )
@@ -1089,19 +1109,21 @@ final class Gemma4TextBackbone: Module {
                     fullMask,
                     tokenTypeIds: tokenTypeIds,
                     sequenceLength: h0.dim(1),
+                    cacheOffset: fullCache?.offset ?? 0,
                     windowSize: nil
                 )
                 slidingMask = gemma4ApplyBlockwiseBidirectionalOverlay(
                     slidingMask,
                     tokenTypeIds: tokenTypeIds,
                     sequenceLength: h0.dim(1),
+                    cacheOffset: slidingCache?.offset ?? 0,
                     windowSize: config.slidingWindow
                 )
             }
         }
 
         var h = h0
-        var intermediates = [(kv: Gemma4SharedKVState?, offset: Int?)](
+        var intermediates = [(kv: Gemma4SharedKVState?, offset: RoPEOffset?)](
             repeating: (nil, nil), count: config.hiddenLayers)
         for (idx, layer) in layers.enumerated() {
             let sourceIdx = layerIdxToCacheIdx[idx]
@@ -1540,6 +1562,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
             inputTensor: inputsEmbeds, mask: maskExpanded, source: features)
     }
 
+    /// A warm `cache` must not end inside an image's soft tokens: the cached tokens
+    /// of that image could not attend to the rest of it.
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws
@@ -2047,6 +2071,8 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
         return (inputsEmbeds, perLayerInputs)
     }
 
+    /// A warm `cache` must not end inside an image's soft tokens: the cached tokens
+    /// of that image could not attend to the rest of it.
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws
@@ -2123,6 +2149,130 @@ extension Gemma4: ModelComponentsProviding {
 extension Gemma4Unified: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         Gemma4Checkpoint.components
+    }
+}
+
+// MARK: - Prepared input splitting
+
+/// The suffix text of an image-only Gemma 4 `input` and the images it keeps, or `nil`
+/// when the cut cannot match a cold prefill.
+///
+/// Each image owns one run of `imageTokenId` placeholders, in order. A cut inside a
+/// run is refused: the cached half of the image could not attend to the other half.
+private func gemma4SplitImagePrompt(
+    _ input: LMInput,
+    droppingFirst prefixTokenCount: Int,
+    imageCount: Int,
+    imageTokenId: Int,
+    otherMediaTokenIds: [Int?]
+) -> (text: LMInput.Text, keptImages: Range<Int>)? {
+    guard input.video == nil, input.audio == nil, imageCount > 0 else { return nil }
+
+    let tokens = input.text.tokens
+    guard tokens.ndim == 2, tokens.dim(0) == 1 else { return nil }
+    let ids = tokens.asArray(Int.self)
+    guard prefixTokenCount > 0, prefixTokenCount < ids.count else { return nil }
+
+    // The processor pairs images with an all-ones mask; anything else is real padding.
+    if let mask = input.text.mask {
+        guard mask.size == ids.count,
+            mask.asType(.int32).asArray(Int32.self).allSatisfy({ $0 == 1 })
+        else { return nil }
+    }
+    // Placeholders for media this input carries no payload for.
+    for tokenId in otherMediaTokenIds.compactMap({ $0 }) where ids.contains(tokenId) {
+        return nil
+    }
+
+    var runs: [Range<Int>] = []
+    var index = 0
+    while index < ids.count {
+        guard ids[index] == imageTokenId else {
+            index += 1
+            continue
+        }
+        let start = index
+        while index < ids.count, ids[index] == imageTokenId { index += 1 }
+        runs.append(start ..< index)
+    }
+    guard runs.count == imageCount else { return nil }
+    let cutsAnImage = runs.contains {
+        $0.lowerBound < prefixTokenCount && prefixTokenCount < $0.upperBound
+    }
+    guard !cutsAnImage else { return nil }
+
+    let dropped = runs.prefix { $0.upperBound <= prefixTokenCount }.count
+    guard dropped < runs.count else { return nil }
+
+    let suffixIds = Array(ids[prefixTokenCount...])
+    let suffixTokens = MLXArray(suffixIds).expandedDimensions(axis: 0)
+    let suffixMask = input.text.mask.map { ones([1, suffixIds.count]).asType($0.dtype) }
+    return (LMInput.Text(tokens: suffixTokens, mask: suffixMask), dropped ..< imageCount)
+}
+
+extension Gemma4: PreparedInputSplitting {
+
+    /// Keep the images whose soft tokens fall in the suffix. Each image runs through
+    /// the vision tower on its own, so dropping cached images leaves the rest unchanged.
+    ///
+    /// Returns `nil` for video, for a cut inside an image, and for a payload that does
+    /// not hold one image per placeholder run.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard let image = input.image, image.positionIds == nil, image.pixels.ndim == 4
+        else { return nil }
+        let imageCount = image.pixels.dim(0)
+        if let frames = image.frames, frames.count != imageCount { return nil }
+
+        guard
+            let split = gemma4SplitImagePrompt(
+                input, droppingFirst: prefixTokenCount, imageCount: imageCount,
+                imageTokenId: config.imageTokenId,
+                otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
+        else { return nil }
+
+        let kept = split.keptImages
+        return LMInput(
+            text: split.text,
+            image: LMInput.ProcessedImage(
+                pixels: image.pixels[kept.lowerBound ..< kept.upperBound],
+                frames: image.frames.map { Array($0[kept]) }))
+    }
+}
+
+extension Gemma4Unified: PreparedInputSplitting {
+
+    /// Keep the images whose soft tokens fall in the suffix, with their rows of
+    /// position ids. The vision embedder works on each patch alone, so dropping
+    /// cached images leaves the rest unchanged.
+    ///
+    /// Returns `nil` for video or audio, for a cut inside an image, and for a payload
+    /// that does not hold one image per placeholder run.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard let image = input.image, let positionIds = image.positionIds,
+            image.pixels.ndim == 3, positionIds.ndim == 3
+        else { return nil }
+        let imageCount = image.pixels.dim(0)
+        guard positionIds.dim(0) == imageCount else { return nil }
+        if let frames = image.frames, frames.count != imageCount { return nil }
+
+        guard
+            let split = gemma4SplitImagePrompt(
+                input, droppingFirst: prefixTokenCount, imageCount: imageCount,
+                imageTokenId: config.imageTokenId,
+                otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
+        else { return nil }
+
+        let kept = split.keptImages
+        return LMInput(
+            text: split.text,
+            image: LMInput.ProcessedImage(
+                pixels: image.pixels[kept.lowerBound ..< kept.upperBound],
+                positionIds: positionIds[kept.lowerBound ..< kept.upperBound],
+                frames: image.frames.map { Array($0[kept]) }))
     }
 }
 

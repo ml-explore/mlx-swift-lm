@@ -4,6 +4,12 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Materializes a bounded state view. A contiguous slice can still pin its source's allocation.
+func materializedCacheState(_ array: MLXArray) -> MLXArray {
+    let input = array.ndim == 0 ? array.reshaped(1) : array
+    return take(input, MLXArray(0 ..< input.dim(0)), axis: 0).reshaped(array.shape)
+}
+
 /// Offset to use with ``applyRotaryPosition(_:to:offset:)``.
 ///
 /// See ``KVCache/ropeOffset``.
@@ -628,8 +634,53 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
     }
 }
 
+/// A full-precision KV cache that the model's own attention kernels read directly.
+///
+/// It can become an affine ``QuantizedKVCache``. TurboQuant and variance-normalized strategies
+/// leave it in full precision, because those caches compute attention themselves.
+public final class DirectAttentionKVCache: KVCacheSimple {
+    public override class var serializedClassName: String? { "DirectAttentionKVCache" }
+
+    public override class func restore(
+        state: [MLXArray], metaState: [String]
+    ) throws -> any KVCache {
+        try validatePromptCache(
+            className: "DirectAttentionKVCache", state: state, stateCounts: [0, 2],
+            metadata: metaState, metadataCounts: [1])
+        let cache = DirectAttentionKVCache()
+        if !state.isEmpty {
+            cache.state = state
+        }
+        return cache
+    }
+
+    public override func copy() -> any KVCache {
+        let new = DirectAttentionKVCache()
+        new.step = step
+        let s = state
+        if !s.isEmpty {
+            new.state = s.map { $0[.ellipsis] }
+        }
+        return new
+    }
+}
+
+/// The layout of the keys that a rotating cache gives from `update(keys:values:)`.
+///
+/// Models with relative position biases use it to find the distance of each key.
+package protocol RotatingKVCacheLayout: KVCache {
+    /// The pinned keys at the front, which the cache never evicts.
+    var preservedPrefixTokens: Int { get }
+
+    /// The slot after the newest key when the last update gave the ring out of temporal order,
+    /// or `nil` when it gave the keys oldest first. The ring holds the slots after the pinned keys.
+    var ringWriteIndex: Int? { get }
+}
+
+extension RotatingKVCache: RotatingKVCacheLayout {}
+
 /// Rotating KV cache for sliding window attention
-public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
+public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebugStringConvertible {
     public override class var serializedClassName: String? { "RotatingKVCache" }
 
     public override class func restore(
@@ -702,6 +753,70 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// Model-native sliding-window caches deliberately keep their architectural
     /// window and do not participate in requested-capacity validation.
     package var capacityOrigin = CapacityOrigin.modelNative
+
+    /// A checkpoint of this cache taken before it evicted anything.
+    ///
+    /// A trim restores it until the cache evicts. The write that first evicts copies the
+    /// checkpoint's prefix here first, so the checkpoint holds no copy unless it needs one.
+    package final class DeferredCheckpointCopy {
+        package let offset: Int
+        package fileprivate(set) var copy: RotatingKVCache?
+
+        fileprivate init(offset: Int) {
+            self.offset = offset
+        }
+    }
+
+    private struct PendingCheckpointCopy {
+        weak var checkpoint: DeferredCheckpointCopy?
+    }
+
+    /// Checkpoints whose prefix this cache still holds.
+    private var pendingCheckpointCopies = [PendingCheckpointCopy]()
+
+    /// Records a checkpoint at the current offset. The cache must not have evicted.
+    package func deferCheckpointCopy() -> DeferredCheckpointCopy {
+        precondition(evictedTokenCount == 0, "an evicting cache must copy its checkpoint now")
+        let checkpoint = DeferredCheckpointCopy(offset: offset)
+        pendingCheckpointCopies.removeAll { $0.checkpoint == nil }
+        pendingCheckpointCopies.append(PendingCheckpointCopy(checkpoint: checkpoint))
+        return checkpoint
+    }
+
+    /// Registers an independent checkpoint on a copy of this cache.
+    package static func copyCheckpoint(
+        _ checkpoint: DeferredCheckpointCopy, from source: RotatingKVCache?,
+        to destination: RotatingKVCache?
+    ) -> DeferredCheckpointCopy {
+        let independent = DeferredCheckpointCopy(offset: checkpoint.offset)
+        independent.copy = checkpoint.copy
+        if independent.copy == nil, let source, let destination,
+            source.pendingCheckpointCopies.contains(where: { $0.checkpoint === checkpoint })
+        {
+            destination.pendingCheckpointCopies.append(
+                PendingCheckpointCopy(checkpoint: independent))
+        }
+        return independent
+    }
+
+    /// Copies the prefix of each pending checkpoint, before a write evicts it.
+    private func copyPendingCheckpoints() {
+        let pending = pendingCheckpointCopies.compactMap(\.checkpoint)
+        pendingCheckpointCopies.removeAll()
+        guard evictedTokenCount == 0 else { return }
+        for checkpoint in pending where checkpoint.copy == nil {
+            let prefix = copy() as! RotatingKVCache
+            prefix.trim(offset - checkpoint.offset)
+            let copy = prefix.copyForCheckpoint() as! RotatingKVCache
+            asyncEval(copy.innerState())
+            checkpoint.copy = copy
+        }
+    }
+
+    /// A later write would replace rows that checkpoints past `offset` still describe.
+    private func dropPendingCheckpointCopies(above offset: Int) {
+        pendingCheckpointCopies.removeAll { ($0.checkpoint?.offset ?? .max) > offset }
+    }
 
     package var preservedPrefixTokens: Int { keep }
 
@@ -791,7 +906,17 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     }
 
     private func retainedView(tail: Int) -> (MLXArray, MLXArray)? {
-        guard let keys = self.keys, let values = self.values else { return nil }
+        guard let keys, let values, let ranges = retainedRanges(tail: tail) else { return nil }
+        func view(_ array: MLXArray) -> MLXArray {
+            let parts = ranges.map { array[.ellipsis, $0, 0...] }
+            return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+        }
+        return (view(keys), view(values))
+    }
+
+    /// Storage rows holding the trailing `tail` entries, in chronological order.
+    private func retainedRanges(tail: Int) -> [Range<Int>]? {
+        guard let keys else { return nil }
 
         let available = wrapped ? keys.dim(2) : idx
         let prefix = Swift.min(keep, available)
@@ -800,31 +925,45 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
         if !wrapped || idx == available {
             if prefix == 0 || bound == available {
-                return (
-                    keys[.ellipsis, (available - bound) ..< available, 0...],
-                    values[.ellipsis, (available - bound) ..< available, 0...]
-                )
+                return [(available - bound) ..< available]
             }
         } else if prefix == 0 && bound <= idx {
-            return (
-                keys[.ellipsis, (idx - bound) ..< idx, 0...],
-                values[.ellipsis, (idx - bound) ..< idx, 0...]
-            )
+            return [(idx - bound) ..< idx]
         }
 
         let recent = Swift.min(bound - prefix, idx - prefix)
         let older = bound - prefix - recent
-        let ranges = [0 ..< prefix, (available - older) ..< available, (idx - recent) ..< idx]
+        return [0 ..< prefix, (available - older) ..< available, (idx - recent) ..< idx]
             .filter { !$0.isEmpty }
-        func view(_ array: MLXArray) -> MLXArray {
-            let parts = ranges.map { array[.ellipsis, $0, 0...] }
-            return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+    }
+
+    /// Marks the storage rows inside the attention window, so a decode step can attend the
+    /// ring in place and leave the rewind reserve out.
+    private func attentionWindowMask(rows: Int) -> MLXArray? {
+        guard rows > maxCacheSize, let ranges = retainedRanges(tail: maxCacheSize) else {
+            return nil
         }
-        return (view(keys), view(values))
+        var inWindow = [Bool](repeating: false, count: rows)
+        for range in ranges {
+            inWindow.replaceSubrange(range, with: repeatElement(true, count: range.count))
+        }
+        return MLXArray(inWindow)
     }
 
     public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
         logicalView(tail: .max)
+    }
+
+    /// The slot after the newest key when the last ``update(keys:values:)`` returned the
+    /// whole ring out of temporal order, or `nil` when it returned the keys oldest first.
+    /// The ring holds the slots after the pinned `keep` prefix.
+    ///
+    /// Models with relative position biases use it to find the distance of each key.
+    package var ringWriteIndex: Int? {
+        guard rewindCapacity == 0, wrapped, let keys, idx < keys.dim(2) else {
+            return nil
+        }
+        return idx
     }
 
     private func updateConcat(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -917,6 +1056,10 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             return logicalView(tail: maxCacheSize) ?? (keys, values)
         }
         let live = wrapped ? (self.keys?.dim(2) ?? 0) : idx
+        // Every write from here on evicts.
+        if live >= storageCapacity, !pendingCheckpointCopies.isEmpty {
+            copyPendingCheckpoints()
+        }
         let result =
             if count == 1 {
                 updateInPlace(keys: keys, values: values)
@@ -928,6 +1071,32 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             return retainedView(tail: Swift.min(live, maxCacheSize - 1) + count)!
         }
         return result
+    }
+
+    /// Attends a single decode token to the ring in place when a rewind reserve is configured.
+    ///
+    /// ``update(keys:values:)`` returns a copy of the window without the reserve rows. This
+    /// masks the reserve rows instead, so a reserve costs no copy per token. Other writes and
+    /// caller-supplied masks take the ``update(keys:values:)`` path unchanged.
+    public func updateAndAttend(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        guard rewindCapacity > 0, keys.dim(2) == 1, case .none = mask else {
+            let (cachedKeys, cachedValues) = update(keys: keys, values: values)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                mask: mask)
+        }
+        wrappedFlag = wrapped
+        let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
+        let windowMask = attentionWindowMask(rows: ringKeys.dim(2))
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: ringKeys, values: ringValues, scale: scale,
+            mask: windowMask.map { .array($0) } ?? .none)
     }
 
     public override var state: [MLXArray] {
@@ -1017,6 +1186,7 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
                 // arrays are available, then freeze the layout before any mutation.
                 self.wrappedFlag = nil
             }
+            dropPendingCheckpointCopies(above: offsetVal)
         }
     }
 
@@ -1071,6 +1241,7 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         idx = bound
         offset -= trimmed
         wrappedFlag = false
+        dropPendingCheckpointCopies(above: offset)
         return trimmed
     }
 
@@ -1146,6 +1317,22 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             new.state = s.map { $0[.ellipsis] }
         }
         new.metaState = self.metaState
+        return new
+    }
+
+    /// Excludes a multi-token prefill's temporary rows beyond the configured history.
+    package func copyForCheckpoint() -> any KVCache {
+        let new = copy() as! RotatingKVCache
+        if (keys?.dim(2) ?? 0) > storageCapacity,
+            let (keys, values) = retainedView(tail: storageCapacity)
+        {
+            new.keys = keys
+            new.values = values
+            new.idx = keys.dim(2)
+            new.wrappedFlag = false
+        }
+        new.keys = new.keys.map(materializedCacheState)
+        new.values = new.values.map(materializedCacheState)
         return new
     }
 
@@ -1654,7 +1841,7 @@ public class ArraysCache: BaseKVCache {
     }
 
     public override func innerState() -> [MLXArray] {
-        cache.compactMap { $0 }
+        (cache + [leftPadding, lengths]).compactMap { $0 }
     }
 
     public subscript(index: Int) -> MLXArray? {
@@ -1682,6 +1869,14 @@ public class ArraysCache: BaseKVCache {
         new.offset = self.offset
         new.leftPadding = self.leftPadding
         new.lengths = self.lengths
+    }
+
+    package func copyForCheckpoint() -> any KVCache {
+        let new = copy() as! ArraysCache
+        new.cache = cache.map { $0.map(materializedCacheState) }
+        new.leftPadding = leftPadding.map(materializedCacheState)
+        new.lengths = lengths.map(materializedCacheState)
+        return new
     }
 
     internal var batchSize: Int {
@@ -2033,6 +2228,145 @@ public final class RewindableConvolutionCache: MambaCache {
     }
 }
 
+/// The states of several short convolutions, rewindable inside their last write.
+///
+/// Each slot holds the last `stateLength` inputs of one convolution. A write of at most
+/// ``maximumRewind`` positions passes the windows it convolved, so a rejected speculative suffix
+/// rewinds exactly. Decode and prefill writes pass only the next states and keep nothing else.
+///
+/// The windows are transient: a copy keeps them, a saved prompt cache restores without them, so
+/// the first write after a load is the first that can rewind.
+public final class ConvolutionStatesCache: ArraysCache {
+    public override class var serializedClassName: String? { "ConvolutionStatesCache" }
+
+    public override class func restore(
+        state: [MLXArray], metaState: [String]
+    ) throws -> any KVCache {
+        guard metaState.count == 5,
+            let offset = Int(metaState[0]),
+            let stateLength = Int(metaState[1]),
+            let maximumRewind = Int(metaState[2]),
+            let slotCount = Int(metaState[3]),
+            offset >= 0, stateLength > 0, maximumRewind > 0, slotCount > 0,
+            state.allSatisfy({ $0.ndim == 3 && $0.dim(1) == stateLength })
+        else {
+            throw KVCacheError(
+                message: "Corrupt prompt cache: invalid ConvolutionStatesCache state or metadata.")
+        }
+        let presentSlots =
+            metaState[4].isEmpty ? [] : metaState[4].split(separator: ",").compactMap { Int($0) }
+        guard presentSlots.count == state.count,
+            presentSlots.allSatisfy({ (0 ..< slotCount).contains($0) })
+        else {
+            throw KVCacheError(
+                message: "Corrupt prompt cache: invalid ConvolutionStatesCache slots.")
+        }
+        let cache = ConvolutionStatesCache(
+            slots: slotCount, stateLength: stateLength, maximumRewind: maximumRewind)
+        for (arrayIndex, slotIndex) in presentSlots.enumerated() {
+            cache[slotIndex] = state[arrayIndex]
+        }
+        cache.offset = offset
+        return cache
+    }
+
+    public let stateLength: Int
+    public let maximumRewind: Int
+
+    /// Per slot, the previous state followed by the inputs of the last write.
+    private var windows: [MLXArray]?
+    /// Positions of the last write that are still kept.
+    private var rewindable = 0
+
+    /// - Parameters:
+    ///   - slots: the number of convolutions, one state per slot.
+    ///   - stateLength: the inputs each slot keeps, the convolution's state width.
+    ///   - maximumRewind: the widest write that keeps its windows. Make it the widest
+    ///     speculative round the model takes part in: a wider round cannot open on this cache.
+    public init(slots: Int, stateLength: Int, maximumRewind: Int) {
+        precondition(stateLength > 0 && maximumRewind > 0)
+        self.stateLength = stateLength
+        self.maximumRewind = maximumRewind
+        super.init(size: slots)
+    }
+
+    /// Whether a write of `count` positions keeps its windows. Ragged batches never do.
+    public func keepsWindows(count: Int) -> Bool {
+        count <= maximumRewind && leftPadding == nil && lengths == nil
+    }
+
+    /// Commits a write of `count` positions.
+    ///
+    /// - Parameters:
+    ///   - states: the next state of each slot, `[B, stateLength, C]`.
+    ///   - windows: when ``keepsWindows(count:)``, each slot's previous state followed by the
+    ///     write's inputs, `[B, stateLength + count, C]`.
+    ///   - count: the positions the write adds.
+    public func commit(states: [MLXArray], windows: [MLXArray]?, count: Int) {
+        precondition(states.count == slotCount, "one state per convolution")
+        if let windows, keepsWindows(count: count) {
+            precondition(
+                windows.count == slotCount
+                    && windows.allSatisfy { $0.dim(1) == stateLength + count },
+                "each window holds the previous state and the write")
+            self.windows = windows
+            rewindable = count
+        } else {
+            self.windows = nil
+            rewindable = 0
+        }
+        for (slot, state) in states.enumerated() { self[slot] = state }
+        offset += count
+        advance(count)
+    }
+
+    public override var isTrimmable: Bool { true }
+
+    public override func isTrimmable(after positions: Int) -> Bool {
+        positions >= 0 && keepsWindows(count: positions)
+    }
+
+    public override var maxTrimCount: Int { rewindable }
+
+    @discardableResult
+    public override func trim(_ n: Int) -> Int {
+        guard n > 0, n <= rewindable, let windows else { return 0 }
+        rewindable -= n
+        for (slot, window) in windows.enumerated() {
+            self[slot] = contiguous(window[0..., rewindable ..< (rewindable + stateLength), 0...])
+        }
+        offset -= n
+        return n
+    }
+
+    public override func copy() -> any KVCache {
+        let copy = ConvolutionStatesCache(
+            slots: slotCount, stateLength: stateLength, maximumRewind: maximumRewind)
+        copyContents(to: copy)
+        copy.windows = windows
+        copy.rewindable = rewindable
+        return copy
+    }
+
+    /// Stable prompt-cache metadata. Transient batch lengths are finalized
+    /// before serialization and intentionally excluded.
+    public override var metaState: [String] {
+        get {
+            [
+                "\(offset)", "\(stateLength)", "\(maximumRewind)",
+                "\(slotCount)", presentSlotIndices.map(String.init).joined(separator: ","),
+            ]
+        }
+        set {
+            assertionFailure(
+                """
+                ConvolutionStatesCache.metaState cannot be set directly; \
+                restore through prompt-cache loading.
+                """)
+        }
+    }
+}
+
 /// Composite cache that manages multiple sub-caches
 public class CacheList: BaseKVCache {
     public override class var serializedClassName: String? { "CacheList" }
@@ -2110,15 +2444,17 @@ public class CacheList: BaseKVCache {
     /// Rewrite every non-composite child while preserving its stable tree path.
     func rewriteLeaves(
         path: [Int],
+        includingAuxiliary: Bool = false,
         using transform: (KVCacheLeaf) -> KVCache
     ) {
         caches = caches.enumerated().map { index, child in
             let childPath = path + [index]
             if let list = child as? CacheList {
-                list.rewriteLeaves(path: childPath, using: transform)
+                list.rewriteLeaves(
+                    path: childPath, includingAuxiliary: includingAuxiliary, using: transform)
                 return list
             }
-            if child is any AuxiliaryKVCache {
+            if !includingAuxiliary && child is any AuxiliaryKVCache {
                 return child
             }
             let leaf = KVCacheLeaf(path: childPath, cache: child)
@@ -2720,6 +3056,9 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
     if let cache = cache as? RewindableConvolutionCache {
         return cache.canRewind(positions)
     }
+    if let cache = cache as? ConvolutionStatesCache {
+        return positions <= cache.maxTrimCount
+    }
     if let cache = cache as? CacheList {
         return cache.children.allSatisfy { canRewindConvolutionCache($0, positions: positions) }
     }
@@ -2959,7 +3298,9 @@ func maybeVarianceNormalizeKVCache(
 ) -> Bool {
     var awaitsCompressionStart = false
     KVCacheTree.rewrite(&cache) { leaf in
-        guard case .simple(let simple) = leaf.kind else { return leaf.cache }
+        guard case .simple(let simple) = leaf.kind, !(simple is DirectAttentionKVCache) else {
+            return leaf.cache
+        }
         guard simple.offset > compressionStart else {
             awaitsCompressionStart = true
             return simple
