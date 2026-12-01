@@ -330,29 +330,78 @@ final class LFM3Tests: XCTestCase {
     }
 
     func testPartialRoPEMatchesReference() throws {
-        let attention = try XCTUnwrap(try tinyModel().model.layers[2].attention)
         let (headDim, base, offset) = (16, Float(1_000_000), 3)
         let x = withRandomState(MLXRandom.RandomState(seed: 1)) {
             MLXRandom.normal([1, 2, 5, headDim])
         }
+        let cases: [(fullRope: String, angles: Int, factor: Float)] = [
+            (
+                #"{"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5}"#,
+                4, 1
+            ),
+            // Neither the reference nor transformers reads factor for "default".
+            (
+                #"{"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5, "factor": 4.0}"#,
+                4, 1
+            ),
+            (
+                #"{"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5}"#,
+                4, 1
+            ),
+            (
+                #"{"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5, "factor": 4.0}"#,
+                4, 4
+            ),
+            (#"{"rope_type": "proportional", "rope_theta": 1000000.0, "factor": 4.0}"#, 8, 4),
+        ]
 
-        // The reference keeps the full-head frequencies for the first
-        // `partial_rotary_factor * headDim / 2` angles and zeroes the rest.
-        let angles = 4
-        let invFreq = MLXArray(
-            (0 ..< headDim / 2).map { j in
-                j < angles ? pow(base, -Float(2 * j) / Float(headDim)) : 0
-            })
-        let positions = MLXArray((offset ..< offset + 5).map(Float.init))
-        let freqs = positions.expandedDimensions(axis: -1) * invFreq
-        let emb = concatenated([freqs, freqs], axis: -1)
-        let halves = split(x, parts: 2, axis: -1)
-        let rotated = concatenated([-halves[1], halves[0]], axis: -1)
-        let expected = x * cos(emb) + rotated * sin(emb)
+        for (fullRope, angles, factor) in cases {
+            let model = try tinyModel(tinyConfiguration(fullRope: fullRope))
+            let attention = try XCTUnwrap(model.model.layers[2].attention)
 
-        let actual = applyRotaryPosition(attention.rope, to: x, offset: .scalar(offset))
+            // The reference keeps the full-head frequencies, divided by `factor`, for the
+            // first `partial_rotary_factor * headDim / 2` angles and zeroes the rest.
+            let invFreq = MLXArray(
+                (0 ..< headDim / 2).map { j in
+                    j < angles ? pow(base, -Float(2 * j) / Float(headDim)) / factor : 0
+                })
+            let positions = MLXArray((offset ..< offset + 5).map(Float.init))
+            let freqs = positions.expandedDimensions(axis: -1) * invFreq
+            let emb = concatenated([freqs, freqs], axis: -1)
+            let halves = split(x, parts: 2, axis: -1)
+            let rotated = concatenated([-halves[1], halves[0]], axis: -1)
+            let expected = x * cos(emb) + rotated * sin(emb)
 
-        XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 1e-4)
+            let actual = applyRotaryPosition(attention.rope, to: x, offset: .scalar(offset))
+
+            XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 1e-4, fullRope)
+        }
+    }
+
+    /// Hub configs say "default" + 0.5 for the rotation transformers' LFM3 config calls
+    /// "proportional" + 0.5, so both must give the same logits.
+    func testProportionalRopeTypeMatchesDefault() throws {
+        let json = realConfigJSON.replacingOccurrences(
+            of: #""rope_theta": 1000000.0, "rope_type": "default""#,
+            with: #""rope_theta": 1000000.0, "rope_type": "proportional""#)
+        let full = try XCTUnwrap(decode(json).ropeParameters["full_attention"])
+        XCTAssertEqual(full.ropeType, "proportional")
+        XCTAssertEqual(full.partialRotaryFactor, 0.5)
+        XCTAssertEqual(full.factor, 1)
+
+        let defaultModel = try tinyModel()
+        let proportionalModel = try tinyModel(
+            tinyConfiguration(
+                fullRope:
+                    #"{"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5}"#
+            ))
+        XCTAssertTrue(proportionalModel.model.layers[2].attention?.rope is ProportionalRoPE)
+        XCTAssertTrue(defaultModel.model.layers[2].attention?.rope is ProportionalRoPE)
+
+        let tokens = MLXArray((0 ..< 19).map { Int32(($0 * 7 + 3) % 64) }).reshaped(1, 19)
+        XCTAssertTrue(
+            arrayEqual(proportionalModel(tokens, cache: nil), defaultModel(tokens, cache: nil))
+                .item(Bool.self))
     }
 
     func testSanitizeLoadsMLXAndTransformersLayouts() throws {
@@ -615,6 +664,8 @@ final class LFM3Tests: XCTestCase {
             #"{"rope_theta": 0}"#, #"{"rope_theta": -10000}"#,
             #"{"rope_theta": 10000, "partial_rotary_factor": -0.1}"#,
             #"{"rope_theta": 10000, "partial_rotary_factor": 1.1}"#,
+            #"{"rope_type": "proportional", "rope_theta": 10000, "factor": 0}"#,
+            #"{"rope_type": "proportional", "rope_theta": 10000, "factor": -2}"#,
         ] {
             XCTAssertThrowsError(try tinyConfiguration(fullRope: rope))
         }
