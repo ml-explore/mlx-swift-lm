@@ -785,6 +785,10 @@ public final class LLMModelFactory: GenericModelFactory {
                 configurationURL.lastPathComponent, configuration.name, error)
         }
 
+        if let placement = PipelineLoadScope.placement {
+            try applyPipeline(placement, to: model, modelType: baseConfig.modelType)
+        }
+
         // Load EOS token IDs from config.json, with optional override from generation_config.json
         var eosTokenIds = baseConfig.effectiveEOSTokenIds
         let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
