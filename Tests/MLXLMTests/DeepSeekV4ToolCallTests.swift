@@ -139,6 +139,34 @@ struct DeepSeekV4ToolCallTests {
         #expect(parser.parseFrame(content: stray, tools: nil).isEmpty)
     }
 
+    @Test func `an invoke closes only between parameters`() throws {
+        let parser = DeepSeekV4ToolCallParser()
+        let content = """
+            <｜DSML｜tool_calls>
+            <｜DSML｜invoke name="search">
+            <｜DSML｜parameter name="query" string="true">a</｜DSML｜invoke>b</｜DSML｜parameter>
+            </｜DSML｜invoke>
+            </｜DSML｜tool_calls>
+            """
+        let calls = parser.parseFrame(content: content, tools: nil)
+        #expect(calls.count == 1)
+        #expect(calls.first?.function.arguments["query"] == .string("a</｜DSML｜invoke>b"))
+    }
+
+    @Test func `a truncated invoke rejects the whole block`() {
+        let parser = DeepSeekV4ToolCallParser()
+        let truncated = """
+            <｜DSML｜tool_calls>
+            <｜DSML｜invoke name="get_weather">
+            <｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter>
+            </｜DSML｜invoke>
+            <｜DSML｜invoke name="search">
+            <｜DSML｜parameter name="query" string="true">museums</｜DSML｜parameter>
+            </｜DSML｜tool_calls>
+            """
+        #expect(parser.parseFrame(content: truncated, tools: nil).isEmpty)
+    }
+
     // MARK: - Processor
 
     @Test func `a complete call is extracted and nothing leaks`() throws {

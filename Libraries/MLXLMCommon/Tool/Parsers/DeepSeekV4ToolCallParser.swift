@@ -45,6 +45,11 @@ public struct DeepSeekV4ToolCallParser: ToolCallParser, Sendable {
     /// opening block marker the model left out parses too. Text other than
     /// whitespace between elements makes the block malformed: executing some
     /// calls of a block that is not well formed would act on half an intent.
+    ///
+    /// As in DeepSeek's `parse_tool_calls`, an `invoke` closes only where its next
+    /// parameter would start, so a string value may contain the closing tag. A
+    /// truncated `invoke`, one that ends before its closing tag, rejects the whole
+    /// block, as the reference raises on it.
     public func parseFrame(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         var body = content[...]
         if let startTag, let start = body.range(of: startTag) {
@@ -60,16 +65,13 @@ public struct DeepSeekV4ToolCallParser: ToolCallParser, Sendable {
         while let start = structuralTag(Self.invokeOpen, in: body) {
             guard body[..<start.lowerBound].allSatisfy(\.isWhitespace),
                 let tagEnd = body[start.lowerBound...].firstIndex(of: ">"),
-                let close = body.range(
-                    of: Self.invokeClose, range: body.index(after: tagEnd) ..< body.endIndex),
                 let name = quotedAttribute("name", in: body[start.lowerBound ... tagEnd]),
                 !name.isEmpty,
-                let arguments = parseParameters(
-                    body[body.index(after: tagEnd) ..< close.lowerBound], functionName: name,
-                    tools: tools)
+                let invoke = parseParameters(
+                    body[body.index(after: tagEnd)...], functionName: name, tools: tools)
             else { return [] }
-            calls.append(ToolCall(function: .init(name: name, arguments: arguments)))
-            body = body[close.upperBound...]
+            calls.append(ToolCall(function: .init(name: name, arguments: invoke.arguments)))
+            body = invoke.rest
         }
         guard body.allSatisfy(\.isWhitespace) else { return [] }
         return calls
@@ -84,14 +86,21 @@ public struct DeepSeekV4ToolCallParser: ToolCallParser, Sendable {
 
     // MARK: - Parameters
 
+    /// The parameters of one `invoke` and the text after its closing tag, or `nil`
+    /// when the `invoke` is malformed or ends before its closing tag.
     private func parseParameters(
         _ section: Substring, functionName: String, tools: [[String: any Sendable]]?
-    ) -> [String: any Sendable]? {
+    ) -> (arguments: [String: any Sendable], rest: Substring)? {
         let schema = getParameterConfig(funcName: functionName, tools: tools)
         var arguments: [String: any Sendable] = [:]
         var remaining = section
-        while let start = structuralTag(Self.parameterOpen, in: remaining) {
-            guard remaining[..<start.lowerBound].allSatisfy(\.isWhitespace),
+        while true {
+            remaining = remaining.drop(while: \.isWhitespace)
+            if remaining.hasPrefix(Self.invokeClose) {
+                return (arguments, remaining.dropFirst(Self.invokeClose.count))
+            }
+            guard let start = structuralTag(Self.parameterOpen, in: remaining),
+                start.lowerBound == remaining.startIndex,
                 let tagEnd = remaining[start.lowerBound...].firstIndex(of: ">"),
                 let close = remaining.range(
                     of: Self.parameterClose,
@@ -110,8 +119,6 @@ public struct DeepSeekV4ToolCallParser: ToolCallParser, Sendable {
                 schema: schema[name] as? [String: any Sendable])
             remaining = remaining[close.upperBound...]
         }
-        guard remaining.allSatisfy(\.isWhitespace) else { return nil }
-        return arguments
     }
 
     private func value(
