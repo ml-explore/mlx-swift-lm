@@ -82,7 +82,7 @@ extension GenericModelFactory {
     /// the reading of the weights -- to `progress.weights`.
     ///
     /// Collect progress around the whole load, including checkpoint reads and evaluation.
-    func _load(
+    package func _load(
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader,
         progress: LoadProgressHandlers

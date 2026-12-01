@@ -253,7 +253,7 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
     return try state.result()
 }
 
-private struct SafetensorsIndex: Decodable {
+struct SafetensorsIndex: Decodable {
     let weightMap: [String: String]
 
     enum CodingKeys: String, CodingKey {
