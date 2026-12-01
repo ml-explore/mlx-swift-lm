@@ -246,7 +246,8 @@ public final class ChatSession {
                             cache: source.copyCheckpoint(checkpoint.prefill.cache, to: destination),
                             state: checkpoint.prefill.state))
                 }
-                return Checkpoints(turn: turn.map(copy), step: step.map(copy))
+                return Checkpoints(
+                    preamble: preamble.map(copy), turn: turn.map(copy), step: step.map(copy))
             }
 
             /// The longest checkpoint that `tokens` starts with.
