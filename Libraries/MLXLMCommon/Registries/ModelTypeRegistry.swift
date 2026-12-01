@@ -75,13 +75,18 @@ extension ModelTypeRegistry where T == any LanguageModel {
     /// Estimate what generation will need with the model a `config.json` describes,
     /// before its weights are downloaded.
     ///
+    /// The estimate covers the caches. The weights are the caller's to count, as in
+    /// ``GenerationEstimator/Decode/bytes(tokens:weightBytes:)``.
+    ///
     /// The model is built from `configuration` without weights and traced as
     /// ``LanguageModel/estimator(parameters:)`` traces a loaded model, so both give the
     /// same estimate. Nothing is evaluated, so the weights are never allocated.
     ///
-    /// The caches hold keys and values in the precision of the weights. The
-    /// configuration declares it as `torch_dtype` or `dtype`, at its top level or in
-    /// its `text_config`. A configuration that declares none is taken as `bfloat16`.
+    /// The caches hold keys and values in the precision of the weights, or of their
+    /// scales when they are quantized. The configuration declares it as `torch_dtype`
+    /// or `dtype`, at its top level or in its `text_config`. A configuration that
+    /// declares none is taken as `bfloat16`. Some repositories store another precision
+    /// than they declare: pass the stored one as `precision`.
     ///
     /// ```swift
     /// // A config.json from a model repository, a few kilobytes.
@@ -90,20 +95,32 @@ extension ModelTypeRegistry where T == any LanguageModel {
     /// let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
     /// ```
     ///
+    /// - Parameters:
+    ///   - configuration: The contents of a `config.json`.
+    ///   - precision: The precision the weights are stored in, when it differs from the
+    ///     one the configuration declares.
+    ///   - parameters: The parameters generation will use.
     /// - Throws: `DecodingError` when the configuration has no `model_type` or declares
-    ///   a precision other than `float16`, `bfloat16`, or `float32`, and
-    ///   ``ModelFactoryError/unsupportedModelType(_:)`` when no creator accepts it.
+    ///   a precision other than `float16`, `bfloat16`, or `float32`,
+    ///   ``ModelFactoryError/invalidConfiguration(_:)`` when `precision` is not one of
+    ///   them, and ``ModelFactoryError/unsupportedModelType(_:)`` when no creator
+    ///   accepts the configuration.
     public nonisolated func estimator(
-        configuration: Data, parameters: GenerateParameters? = nil
+        configuration: Data, precision: DType? = nil, parameters: GenerateParameters? = nil
     ) async throws -> GenerationEstimator {
         let declaration = try JSONDecoder.json5().decode(
             ModelDeclaration.self, from: configuration)
+        let precision = precision ?? declaration.precision
+        guard [.float16, .bfloat16, .float32].contains(precision) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "A model in \(precision) cannot be estimated.")
+        }
         let model = try await createModel(
             configuration: configuration, modelType: declaration.modelType)
         // A model built without weights holds float32 placeholders.
         model.update(
             parameters: model.parameters().mapValues {
-                $0.dtype.isFloatingPoint ? $0.asType(declaration.precision) : $0
+                $0.dtype.isFloatingPoint ? $0.asType(precision) : $0
             })
         return try model.estimator(parameters: parameters)
     }

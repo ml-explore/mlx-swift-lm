@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLLM
+import MLXNN
 import Testing
 
 @testable import MLXLMCommon
@@ -436,8 +437,15 @@ import Testing
     // MARK: - Estimating from a configuration
 
     /// `model` with its weights in `precision`, evaluated as a loaded model's are.
-    private func loaded<M: LanguageModel>(_ model: M, in precision: DType) -> M {
+    private func loaded<M: LanguageModel>(
+        _ model: M, in precision: DType, quantizedAs mode: QuantizationMode? = nil
+    ) -> M {
         model.update(parameters: model.parameters().mapValues { $0.asType(precision) })
+        if let mode {
+            MLXNN.quantize(model: model) { _, module in
+                module is Linear || module is Embedding ? (32, 4, mode) : nil
+            }
+        }
         eval(model)
         return model
     }
@@ -465,6 +473,20 @@ import Testing
         #expect(estimate.cache == generated)
     }
 
+    @Test func configurationMatchesAQuantizedModelInItsStoredPrecision() async throws {
+        // Declared in float32, stored in float16, as some converted repositories are.
+        let configuration = Data(qwen3Configuration(#""torch_dtype": "float32","#).utf8)
+
+        let declared = try await LLMTypeRegistry.shared.estimator(configuration: configuration)
+        let stored = try await LLMTypeRegistry.shared.estimator(
+            configuration: configuration, precision: .float16)
+        let generated = try expectEstimateMatchesGeneration(
+            loaded(qwen3(), in: .float16, quantizedAs: .affine), parameters: .init())
+
+        #expect(stored.cache == generated)
+        #expect(declared.cache.bytesPerToken == 2 * generated.bytesPerToken)
+    }
+
     @Test(arguments: [
         (#""torch_dtype": "float32","#, 4),
         (#""torch_dtype": "float16","#, 2),
@@ -489,6 +511,10 @@ import Testing
         }
         await #expect(throws: ModelFactoryError.self) {
             try await LLMTypeRegistry.shared.estimator(configuration: unknownType)
+        }
+        await #expect(throws: ModelFactoryError.self) {
+            try await LLMTypeRegistry.shared.estimator(
+                configuration: Data(qwen3Configuration().utf8), precision: .int8)
         }
     }
 }

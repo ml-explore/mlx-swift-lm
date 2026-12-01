@@ -163,9 +163,14 @@ for layer in estimator.cache.layers {
 Before the weights are downloaded, estimate from the `config.json` alone. The
 model is built without weights and nothing is evaluated. The cache takes the
 precision the configuration declares (`torch_dtype` or `dtype`, else `bfloat16`).
+For quantized weights that is the precision of their scales. Pass `precision:`
+when a repository stores another precision than it declares.
 
 ```swift
 let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configData)
+// Weights stored in float16 under a config that declares float32.
+let stored = try await LLMTypeRegistry.shared.estimator(
+    configuration: configData, precision: .float16)
 // A vision-language model: VLMTypeRegistry.shared.estimator(configuration:)
 ```
 

@@ -117,9 +117,10 @@ The estimate covers the cache, not the activations of a prefill step, which grow
 with ``PrefillParameters/stepSize``.
 
 To choose a model before its weights are downloaded, estimate it from its
-`config.json`. ``ModelTypeRegistry/estimator(configuration:parameters:)`` builds
-the model without weights and traces it as a loaded model is traced, so both give
-the same estimate. Nothing is evaluated, so the weights are never allocated:
+`config.json`.
+``ModelTypeRegistry/estimator(configuration:precision:parameters:)`` builds the
+model without weights and traces it as a loaded model is traced, so both give the
+same estimate. Nothing is evaluated, so the weights are never allocated:
 
 ```swift
 let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configData)
@@ -128,7 +129,9 @@ let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
 
 The caches hold keys and values in the precision of the weights, which the
 configuration declares as `torch_dtype` or `dtype`, at its top level or in its
-`text_config`. A configuration that declares none is taken as `bfloat16`. Use
+`text_config`. A configuration that declares none is taken as `bfloat16`. For
+quantized weights it is the precision of their scales. Some repositories store
+another precision than they declare; pass the stored one as `precision`. Use
 `VLMTypeRegistry.shared` for a vision-language model.
 
 ``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
