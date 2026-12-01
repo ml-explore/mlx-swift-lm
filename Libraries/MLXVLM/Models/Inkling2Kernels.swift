@@ -1245,7 +1245,7 @@ private let attentionPrologueSource = """
         const int unit = threadgroup_position_in_grid.x;
         const int row = threadgroup_position_in_grid.y;
         const uint lane = thread_position_in_threadgroup.x;
-        const float tau = FULL ? tau_in[0] : 1.0f;
+        const float tau = FULL ? tau_in[TAU_ROWS ? row : 0] : 1.0f;
         const float qk_threshold = params[0];
         const float rel_threshold = params[1];
         const float divisor = params[2];
@@ -1341,7 +1341,7 @@ private let attentionPrologueSource = """
 ///   - projections: `q`, `r`, `k` and `v` as `[B, 1, n]` with a contiguous last axis.
 ///   - taps: the dynamic convolution taps `[B, 1, Hkv * 4]` of full layers.
 ///   - weights: the key and value convolution weights, `[C, 4, 1]` or, with taps, `[4, C]`.
-///   - tau: float32 `[1]`, the log-length scaling of full layers.
+///   - tau: float32 `[1]`, the log-length scaling of full layers, or `[B]` with one per row.
 /// - Returns: queries `[B, Hq, DH]`, relative states `[B, Hq, DR]`, keys and values
 ///   `[B, Hkv, 1, DH]` and the next key and value convolution states.
 func inkling2AttentionPrologue(
@@ -1364,7 +1364,7 @@ func inkling2AttentionPrologue(
         ],
         template: [
             ("T", q.dtype), ("DH", headDim), ("HQ", heads), ("HKV", kvHeads),
-            ("DR", relativeDim), ("FULL", full),
+            ("DR", relativeDim), ("FULL", full), ("TAU_ROWS", (tau?.size ?? 1) > 1),
         ],
         grid: ((2 * heads + 2 * kvHeads) * 32, rows, 1), threadGroup: (32, 1, 1),
         outputShapes: [
