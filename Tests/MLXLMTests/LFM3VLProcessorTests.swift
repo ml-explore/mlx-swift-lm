@@ -146,12 +146,48 @@ final class LFM3VLProcessorTests: XCTestCase {
     }
 
     func testVideoWithInvalidExtentIsRejected() async throws {
-        let frames = [VideoFrame(image: .ciImage(CIImage(color: .red)), timeStamp: .zero)]
-        do {
-            _ = try await processor([11]).prepare(
-                input: UserInput(prompt: "describe", videos: [.frames(frames)]))
-            XCTFail("Expected invalid video dimensions")
-        } catch { XCTAssertTrue(error is VLMError) }
+        for invalid in [CIImage(color: .red), CIImage.empty()] {
+            for images in [[invalid], [image, invalid]] {
+                let frames = images.enumerated().map { index, image in
+                    VideoFrame(
+                        image: .ciImage(image),
+                        timeStamp: CMTime(seconds: Double(index), preferredTimescale: 600))
+                }
+                var input = UserInput(prompt: "describe", videos: [.frames(frames)])
+                input.processing.video = .init(targetFrames: frames.count)
+                do {
+                    _ = try await processor([11]).prepare(input: input)
+                    XCTFail("Expected invalid video dimensions")
+                } catch {
+                    XCTAssertEqual(
+                        error as? VLMError,
+                        .processing("LFM3-VL video must have finite positive dimensions"))
+                }
+            }
+        }
+    }
+
+    func testEachVideoKeepsItsOwnTargetSizeWhenFrameDimensionsChange() async throws {
+        let wide = image.cropped(to: CGRect(x: 0, y: 0, width: 32, height: 16))
+        func frames(_ images: [CIImage]) -> UserInput.Video {
+            .frames(
+                images.enumerated().map { index, image in
+                    VideoFrame(
+                        image: .ciImage(image),
+                        timeStamp: CMTime(seconds: Double(index), preferredTimescale: 600))
+                })
+        }
+        var input = UserInput(
+            prompt: "describe", videos: [frames([image, wide]), frames([wide, image])])
+        input.processing.video = .init(targetFrames: 2)
+        input.processing.minPixels = 4096
+        input.processing.maxPixels = 4096
+        let prepared = try await processor([11, 11]).prepare(input: input)
+        let grids = try XCTUnwrap(prepared.video?.frames)
+        XCTAssertEqual(grids.count, 2)
+        XCTAssertEqual(grids.map(\.h), [4, 2])
+        XCTAssertEqual(grids.map(\.w), [4, 4])
+        XCTAssertEqual(prepared.video?.pixels.shape, [24, 1536])
     }
 
     func testResizeMatchesReferenceRoundingAndSmallImages() throws {

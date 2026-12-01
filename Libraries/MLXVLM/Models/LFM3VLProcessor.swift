@@ -261,17 +261,17 @@ struct LFM3VLProcessor: UserInputProcessor {
 
         func process(_ frame: VideoFrame, count: Int) throws -> VideoFrame {
             let image = try frame.image.asCIImage()
+            let source = image.extent.size
+            guard source.width.isFinite, source.height.isFinite,
+                source.width > 0, source.height > 0,
+                source.width < CGFloat(Int.max), source.height < CGFloat(Int.max)
+            else {
+                throw VLMError.processing("LFM3-VL video must have finite positive dimensions")
+            }
             let target: CGSize
             if let size {
                 target = size
             } else {
-                let source = image.extent.size
-                guard source.width.isFinite, source.height.isFinite,
-                    source.width > 0, source.height > 0,
-                    source.width < CGFloat(Int.max), source.height < CGFloat(Int.max)
-                else {
-                    throw VLMError.processing("LFM3-VL video must have finite positive dimensions")
-                }
                 let c = config.image
                 let (height, width) = try LFM3VLProcessor.targetSize(
                     height: Int(source.height), width: Int(source.width),
