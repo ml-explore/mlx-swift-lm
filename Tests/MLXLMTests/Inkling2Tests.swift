@@ -1673,7 +1673,7 @@ struct Inkling2CheckpointTests {
             ModelCheckpoint(
                 weights: tensors,
                 perLayerQuantization: try #require(
-                    Self.oqQuantization(config.textConfiguration))))
+                    try Self.oqQuantization(config.textConfiguration))))
         // Strict: every parameter is set, none is left over and every shape matches.
         try applyCheckpoint(checkpoint, to: model)
 
