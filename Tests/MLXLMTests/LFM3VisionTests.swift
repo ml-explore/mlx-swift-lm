@@ -22,8 +22,8 @@ final class LFM3VisionTests: XCTestCase {
             from: JSONSerialization.data(withJSONObject: values))
     }
 
-    private func model() throws -> LFM3VisionModel {
-        let model = LFM3VisionModel(try configuration())
+    private func model(_ overrides: [String: Any] = [:]) throws -> LFM3VisionModel {
+        let model = LFM3VisionModel(try configuration(overrides))
         let weights = model.parameters().flattened().sorted { $0.0 < $1.0 }.enumerated().map {
             index, entry in
             let (key, value) = entry
@@ -33,6 +33,41 @@ final class LFM3VisionTests: XCTestCase {
         }
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
         return model
+    }
+
+    func testQuantizedEncoderMatchesDequantizedWeights() throws {
+        let config: [String: Any] = [
+            "hidden_size": 64, "intermediate_size": 128, "patch_size": 4,
+        ]
+        for bits in [4, 8] {
+            let quantized = try model(config)
+            let reference = try model(config)
+            let paths = quantized.leafModules().flattened().compactMap { path, module in
+                module is Linear ? path : nil
+            }
+            XCTAssertTrue(paths.contains("patchifier"))
+            for layer in 0 ..< 2 {
+                for projection in ["w1", "w2", "w3"] {
+                    XCTAssertTrue(paths.contains("layers.\(layer).feed_forward.\(projection)"))
+                }
+            }
+            quantize(model: quantized, groupSize: 32, bits: bits)
+            let modules = Dictionary(uniqueKeysWithValues: quantized.leafModules().flattened())
+            var weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened())
+            for path in paths {
+                let linear = try XCTUnwrap(modules[path] as? QuantizedLinear, path)
+                XCTAssertEqual(linear.bits, bits)
+                weights["\(path).weight"] = dequantized(
+                    linear.weight, scales: linear.scales, biases: linear.biases,
+                    groupSize: linear.groupSize, bits: linear.bits)
+            }
+            try reference.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+            let pixels = sin(MLXArray(0 ..< 768).asType(.float32)).reshaped(8, 96)
+            let actual = try quantized(pixels, frames: [THW(2, 2, 2)])
+            let expected = try reference(pixels, frames: [THW(2, 2, 2)])
+            XCTAssertEqual(actual.shape, [8, 64])
+            XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 2e-5)
+        }
     }
 
     func testFrameIsolationAndRectangularGrids() throws {
