@@ -1,22 +1,45 @@
 #!/usr/bin/env python3
-"""Render DeepSeek-V4 conversations with Python's Jinja for the Swift comparison.
+"""Check the DeepSeek-V4 chat template against DeepSeek's encoder and write the Swift fixture.
 
-Requires jinja2. Run from the repository root:
-    python3 tools/deepseek-v4-chat-template.py
+Requires jinja2 and huggingface_hub. Run from the repository root:
+    python3 tools/deepseek-v4-chat-template.py [--encoding-dir <local copy of encoding/>]
 
 Reads the template from Libraries/MLXLLM/Models/DeepseekV4ChatTemplate.swift and
-writes tools/deepseek-v4-chat-template.json, which
+renders every case with Python's Jinja in the environment Hugging Face transformers
+uses (trim_blocks, lstrip_blocks). Each rendering must equal what DeepSeek's own
+`encode_messages` from encoding/encoding_dsv4.py (deepseek-ai/DeepSeek-V4-Flash,
+pinned below by revision and sha256) returns for the same conversation. The encoder
+is downloaded to a temporary directory, not vendored.
+
+It then writes tools/deepseek-v4-chat-template.json, which
 IntegrationTesting/IntegrationTestingTests/DeepseekV4ChatTemplateTests.swift renders
-again with swift-jinja. The environment matches the one Hugging Face transformers
-renders chat templates with: trim_blocks, lstrip_blocks, and a `tojson` that is
-`json.dumps(ensure_ascii=False)`. Dictionary keys are sorted because swift-jinja
-sorts them when it reads a context, so the comparison checks the template, not
-key order.
+again through swift-transformers. The fixture's contexts and expected strings use
+sorted dictionary keys: Swift dictionaries have no order, and swift-jinja sorts keys
+when it reads a context, so a Swift caller always renders JSON with sorted keys. The
+encoder comparison uses the contexts as written, so key order is checked there.
+
+Known divergences from the encoder, which the cases avoid:
+- developer messages render as user turns and are merged with adjacent user turns;
+  the encoder renders each as its own `<｜User｜>` turn and drops earlier ones in
+  thinking mode;
+- system messages after the first are hoisted into the leading system prompt;
+  the encoder renders them in place;
+- tool results stay in message order; the encoder re-sorts them by
+  `tool_call_id` to match the preceding call order;
+- any `tool` message keeps earlier reasoning in thinking mode (`has_tool_calls`);
+  the encoder keeps it only when tools are declared;
+- Swift callers render object keys in alphabetical order (see above); the encoder
+  keeps insertion order.
 """
 
+import argparse
+import copy
+import hashlib
+import importlib.util
 import json
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -24,6 +47,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "Libraries/MLXLLM/Models/DeepseekV4ChatTemplate.swift"
 OUTPUT = ROOT / "tools/deepseek-v4-chat-template.json"
 BOS = "<｜begin▁of▁sentence｜>"
+REPO = "deepseek-ai/DeepSeek-V4-Flash"
+REVISION = "60d8d70770c6776ff598c94bb586a859a38244f1"
+ENCODER_SHA256 = "bdbd57c132a1b3725042323d02b98b9d1df28e5f388f134399555d041f5055e0"
 
 TOOLS = [
     {
@@ -160,19 +186,77 @@ def sorted_keys(value):
     return value
 
 
+def load_encoder(directory):
+    path = directory / "encoding_dsv4.py"
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    if sha != ENCODER_SHA256:
+        raise SystemExit(f"{path} has sha256 {sha}, expected {ENCODER_SHA256}")
+    spec = importlib.util.spec_from_file_location("encoding_dsv4", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def thinking_mode(context):
+    """The encoder's mode for the flags the template reads, in the template's order."""
+    if "thinking" in context:
+        return "thinking" if context["thinking"] else "chat"
+    if "thinking_mode" in context:
+        return context["thinking_mode"]
+    return "thinking" if context.get("enable_thinking") else "chat"
+
+
+def encode(encoder, context):
+    """The conversation in the encoder's input format.
+
+    The encoder takes tools on the system message and tool-call arguments as a
+    JSON string; the template takes `tools` in the context and arguments as an object.
+    """
+    messages = copy.deepcopy(context["messages"])
+    if context.get("tools"):
+        assert messages[0]["role"] == "system", "the encoder renders tools on a system message"
+        messages[0]["tools"] = context["tools"]
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            call["function"]["arguments"] = json.dumps(
+                call["function"]["arguments"], ensure_ascii=False)
+    return encoder.encode_messages(
+        messages, thinking_mode=thinking_mode(context),
+        reasoning_effort=context.get("reasoning_effort"))
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--encoding-dir", type=Path, help="local copy of encoding/ to use")
+    directory = parser.parse_args().encoding_dir
+    with TemporaryDirectory(prefix="deepseek-v4-encoding-") as download:
+        if directory is None:
+            from huggingface_hub import snapshot_download
+            snapshot_download(REPO, revision=REVISION, allow_patterns=["encoding/*"],
+                              local_dir=download)
+            directory = Path(download) / "encoding"
+        encoder = load_encoder(directory.resolve())
+
     source = template_source()
     environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    environment.filters["tojson"] = lambda value: json.dumps(value, ensure_ascii=False)
     template = environment.from_string(source)
 
     cases = []
     for case in CASES:
-        context = sorted_keys(case["context"])
-        context.update(bos_token=BOS, add_generation_prompt=True)
-        cases.append(
-            {"name": case["name"], "context": context, "expected": template.render(**context)}
-        )
+        context = dict(case["context"], bos_token=BOS, add_generation_prompt=True)
+        rendered = template.render(**context)
+        expected = encode(encoder, case["context"])
+        if rendered != expected:
+            raise SystemExit(
+                f"{case['name']}: the template renders\n{rendered!r}\n"
+                f"but DeepSeek's encoder returns\n{expected!r}")
+
+        swift_context = sorted_keys(context)
+        cases.append({
+            "name": case["name"],
+            "context": swift_context,
+            "expected": template.render(**swift_context),
+        })
 
     fixture = {"template": source, "cases": cases}
     OUTPUT.write_text(json.dumps(fixture, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

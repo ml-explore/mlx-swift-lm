@@ -4,6 +4,8 @@
     {
       "name": "chat by default",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "messages": [
           {
             "content": "Be brief.",
@@ -21,15 +23,15 @@
             "content": "How are you?",
             "role": "user"
           }
-        ],
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        ]
       },
       "expected": "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>How are you?<｜Assistant｜></think>"
     },
     {
       "name": "thinking_mode thinking drops earlier reasoning",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "messages": [
           {
             "content": "What is 2 + 2?",
@@ -45,15 +47,15 @@
             "role": "user"
           }
         ],
-        "thinking_mode": "thinking",
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        "thinking_mode": "thinking"
       },
       "expected": "<｜begin▁of▁sentence｜><｜User｜>What is 2 + 2?<｜Assistant｜></think>4<｜end▁of▁sentence｜><｜User｜>And 3 + 3?<｜Assistant｜><think>"
     },
     {
       "name": "tool calls with thinking",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "messages": [
           {
             "content": "You are a weather assistant.",
@@ -140,15 +142,15 @@
             },
             "type": "function"
           }
-        ],
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        ]
       },
       "expected": "<｜begin▁of▁sentence｜>You are a weather assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"description\": \"Weather for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"units\": {\"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}\n{\"description\": \"Active weather alerts.\", \"name\": \"list_alerts\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Zürich for 3 days?<｜Assistant｜><think>The user wants a forecast; call get_weather.</think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Zürich</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"units\" string=\"false\">{\"temperature\": \"celsius\", \"wind\": [\"km/h\", \"m/s\"]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"list_alerts\">\n\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>{\"high\": 21, \"low\": 12}</tool_result>\n\n<tool_result>[]</tool_result><｜Assistant｜><think>"
     },
     {
       "name": "tool calls in chat mode",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "enable_thinking": true,
         "messages": [
           {
@@ -236,15 +238,15 @@
             },
             "type": "function"
           }
-        ],
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        ]
       },
       "expected": "<｜begin▁of▁sentence｜>You are a weather assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"description\": \"Weather for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"units\": {\"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}\n{\"description\": \"Active weather alerts.\", \"name\": \"list_alerts\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Zürich for 3 days?<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Zürich</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"units\" string=\"false\">{\"temperature\": \"celsius\", \"wind\": [\"km/h\", \"m/s\"]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"list_alerts\">\n\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>{\"high\": 21, \"low\": 12}</tool_result>\n\n<tool_result>[]</tool_result><｜Assistant｜></think>"
     },
     {
       "name": "llama.cpp thinking flag wins",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "messages": [
           {
             "content": "Plan a trip.",
@@ -253,24 +255,22 @@
         ],
         "reasoning_effort": "max",
         "thinking": true,
-        "thinking_mode": "chat",
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        "thinking_mode": "chat"
       },
       "expected": "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n<｜User｜>Plan a trip.<｜Assistant｜><think>"
     },
     {
       "name": "enable_thinking false",
       "context": {
+        "add_generation_prompt": true,
+        "bos_token": "<｜begin▁of▁sentence｜>",
         "enable_thinking": false,
         "messages": [
           {
             "content": "Plan a trip.",
             "role": "user"
           }
-        ],
-        "bos_token": "<｜begin▁of▁sentence｜>",
-        "add_generation_prompt": true
+        ]
       },
       "expected": "<｜begin▁of▁sentence｜><｜User｜>Plan a trip.<｜Assistant｜></think>"
     }
