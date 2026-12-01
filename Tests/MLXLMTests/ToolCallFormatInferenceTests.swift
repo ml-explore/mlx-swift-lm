@@ -55,6 +55,11 @@ struct ToolCallFormatInferenceTests {
         #expect(ToolCallFormat.inferred(fromChatTemplate: "") == nil)
     }
 
+    @Test("The DSML marker alone does not select DeepSeek-V4")
+    func dsmlMarkerWithoutToolCallsBlockInfersNothing() {
+        #expect(ToolCallFormat.inferred(fromChatTemplate: "{{ '｜DSML｜' }}") == nil)
+    }
+
     // MARK: - Declared parser names
 
     @Test(
@@ -69,7 +74,6 @@ struct ToolCallFormatInferenceTests {
             ("kimi_k2", .kimiK2),
             ("mistral", .mistral),
             ("minimax_m2", .minimaxM2),
-            ("deepseek_v4", .deepseekV4),
             ("minicpm5", .miniCPM5),
             ("json_tools", .json),
         ] as [(String, ToolCallFormat)]
@@ -81,6 +85,8 @@ struct ToolCallFormatInferenceTests {
     @Test("An unknown parser name maps to nothing")
     func unknownParserNameMapsToNothing() {
         #expect(ToolCallFormat(toolParserType: "not_a_parser") == nil)
+        // mlx-lm publishes no DeepSeek-V4 tool parser.
+        #expect(ToolCallFormat(toolParserType: "deepseek_v4") == nil)
     }
 
     // MARK: - Reading a checkpoint

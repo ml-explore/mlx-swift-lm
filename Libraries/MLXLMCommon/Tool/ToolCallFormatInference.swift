@@ -38,8 +38,9 @@ extension ToolCallFormat {
     /// would reroute the whole response protocol rather than one payload shape.
     private static let signatures: [Signature] = [
         Signature(.minimaxM2, allOf: "<minimax:tool_call>"),
-        // DeepSeek-V4 templates spell the marker once and build the tags from it.
-        Signature(.deepseekV4, allOf: "｜DSML｜"),
+        // DeepSeek-V4 templates spell the marker once and build the tags from it,
+        // so the marker and the block name are matched apart.
+        Signature(.deepseekV4, allOf: "｜DSML｜", "tool_calls>"),
         Signature(.miniCPM5, allOf: "<function name=\"", "<param name=\""),
         Signature(.gemma4, allOf: "<|tool_call>", "<tool_call|>"),
         Signature(.gemma, allOf: "<start_function_call>"),
@@ -67,7 +68,6 @@ extension ToolCallFormat {
     public init?(toolParserType name: String) {
         switch name.lowercased() {
         case "minimax_m2": self = .minimaxM2
-        case "deepseek_v4": self = .deepseekV4
         case "minicpm5": self = .miniCPM5
         case "gemma4": self = .gemma4
         case "function_gemma", "gemma": self = .gemma
