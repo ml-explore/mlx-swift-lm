@@ -2092,18 +2092,18 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         var checkpoint = try Inkling2Checkpoint.convertingOQLayout(
             checkpoint, configuration: config.textConfiguration)
         checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
+        func stripModelPrefix(_ key: String) -> String {
+            key.hasPrefix("model.") ? String(key.dropFirst("model.".count)) : key
+        }
         var weights = [String: MLXArray](minimumCapacity: checkpoint.weights.count)
         for (key, value) in checkpoint.weights {
-            var key = key
-            if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
-            weights[key] = value
+            weights[stripModelPrefix(key)] = value
         }
         if let quantization = checkpoint.perLayerQuantization {
-            var settings = [String: BaseConfiguration.QuantizationOption]()
+            var settings = [String: BaseConfiguration.QuantizationOption](
+                minimumCapacity: quantization.perLayerQuantization.count)
             for (key, option) in quantization.perLayerQuantization {
-                var key = key
-                if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
-                settings[key] = option
+                settings[stripModelPrefix(key)] = option
             }
             checkpoint.perLayerQuantization = .init(
                 quantization: quantization.quantization, perLayerQuantization: settings)

@@ -1705,11 +1705,12 @@ struct Inkling2CheckpointTests {
         let loopGainForget = stacked(
             zip(gain, forget).map { concatenated([$0.transposed(), $1.transposed()], axis: 1) })
 
+        let biases = try #require(biases)
         let weights = try Inkling2Checkpoint.convertingOQLayout(
             ModelCheckpoint(weights: [
                 "model.layers.0.attn.in_proj.weight": weight,
                 "model.layers.0.attn.in_proj.scales": scales,
-                "model.layers.0.attn.in_proj.biases": try #require(biases),
+                "model.layers.0.attn.in_proj.biases": biases,
                 "model.layers.6.loop_down": loopDown,
                 "model.layers.6.loop_gain_forget": loopGainForget,
             ]), configuration: c
@@ -1719,7 +1720,7 @@ struct Inkling2CheckpointTests {
         let parts = ["q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj"]
         #expect(weights["\(attention)q_proj.weight"]?.shape == [64, 16])
         #expect(weights["\(attention)sink_proj.scales"]?.shape == [2, 1])
-        for (name, fused) in [("weight", weight), ("scales", scales), ("biases", biases!)] {
+        for (name, fused) in [("weight", weight), ("scales", scales), ("biases", biases)] {
             let split = try parts.map { try #require(weights["\(attention)\($0).\(name)"]) }
             #expect(arrayEqual(concatenated(split), fused).item(Bool.self), "\(name)")
         }

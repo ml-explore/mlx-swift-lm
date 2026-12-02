@@ -11,7 +11,7 @@ import MLXLMCommon
 /// with separate global-scale factors. The oQ quantizations keep the same names in another tree
 /// and fuse some projections. A converted checkpoint passes through unchanged.
 enum Inkling2Checkpoint {
-    /// The vision tower, in either layout.
+    /// The vision tower, in any supported layout.
     static let components: [ModelComponent: [CheckpointComponent]] = [
         .vision: [
             CheckpointComponent(
@@ -194,7 +194,7 @@ enum Inkling2Checkpoint {
     ])
 
     /// The converted name of a tensor or layer of the oQ layout that is not split.
-    static func oqConvertedName(_ name: String) -> String {
+    private static func oqConvertedName(_ name: String) -> String {
         let vision = "vision_tower."
         if name.hasPrefix(vision) {
             return names.mapName("model.visual." + String(name.dropFirst(vision.count))) ?? name
@@ -206,7 +206,7 @@ enum Inkling2Checkpoint {
     /// when `path` is not fused. Sliding layers fuse q, k, v, r, gate and sink into `in_proj`;
     /// full layers fuse q, r, gate and sink into `q_proj`, and the convolution taps into `k_proj`
     /// and `v_proj`.
-    static func oqSplits(_ path: String, configuration c: Inkling2TextConfiguration)
+    private static func oqSplits(_ path: String, configuration c: Inkling2TextConfiguration)
         -> [(name: String, rows: Int)]?
     {
         let parts = path.split(separator: ".")
@@ -266,7 +266,7 @@ enum Inkling2Checkpoint {
                 }
                 guard row == value.dim(0) else {
                     throw ModelFactoryError.invalidConfiguration(
-                        "\(name) has \(value.dim(0)) rows, not \(row).")
+                        "Inkling 2: \(name) has \(value.dim(0)) rows, not \(row).")
                 }
             } else if name.hasSuffix(".loop_message.query"), let layer = oqLayer(name) {
                 messageQueries[layer] = value
@@ -298,7 +298,7 @@ enum Inkling2Checkpoint {
             }
         }
         if !messageQueries.isEmpty {
-            let core = Array(c.loop?.core ?? 0 ..< 0)
+            let core = Array(c.loop?.core ?? (0 ..< 0))
             guard messageQueries.keys.sorted() == core else {
                 throw ModelFactoryError.invalidConfiguration(
                     "Inkling 2 oQ loop message queries are not the loop core's layers.")
