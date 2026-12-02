@@ -983,6 +983,50 @@ struct Inkling2SpeculativeDecodingTests {
         #expect(iterator.proposedCount > 0)
     }
 
+    @Test("DSpark prompt prefill keeps the caller's chunking schedule")
+    func draftPreservesChunkedPrefill() throws {
+        final class ProgressLog: @unchecked Sendable {
+            var processed = [Int]()
+        }
+
+        let model = try Inkling2ModelTests.makeModel()
+        #expect(model.supportsChunkedPromptPrefill)
+        let configuration = try JSONDecoder().decode(
+            Inkling2DSparkConfiguration.self, from: Data(Self.draftJSON.utf8))
+        try configuration.validateModelConfiguration()
+        let drafter = Inkling2DSparkDraftModel(configuration)
+        MLXRandom.seed(12)
+        var parameters = [String: MLXArray]()
+        for (key, value) in drafter.parameters().flattened() {
+            parameters[key] = MLXRandom.normal(value.shape) * 0.3
+        }
+        try drafter.update(
+            parameters: ModuleParameters.unflattened(parameters), verify: .noUnusedKeys)
+        try drafter.validateCompatibility(with: model)
+
+        let prompt = LMInput(tokens: MLXArray((0 ..< 10).map { Int32(($0 * 7 + 3) % 48) }))
+        let progressLog = ProgressLog()
+        var generateParameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        generateParameters.prefill = PrefillParameters(
+            stepSize: 4, chunking: .balanced,
+            progress: { processed, _ in progressLog.processed.append(processed) })
+
+        var plainIterator = try TokenIterator(
+            input: prompt, model: model, parameters: generateParameters)
+        let expected = Array(AnyIterator { plainIterator.next() })
+
+        progressLog.processed.removeAll()
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: model, drafter: drafter,
+            parameters: generateParameters, blockSize: 4)
+        let output = Array(AnyIterator { iterator.next() })
+
+        #expect(progressLog.processed == [3, 6, 9, 10])
+        #expect(output == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount > 0)
+    }
+
     @Test("The DSpark draft speculates at temperature 1")
     func draftSamples() throws {
         let model = try Inkling2ModelTests.makeModel()
