@@ -100,6 +100,7 @@ private final class MockDrafter: Module, StatefulMTPDrafterModel {
 /// `mtpEmitFlagKey` is true. Returns shaped logits and a trimmable KV cache.
 private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
     let reportedCapabilities: LMModelCapabilities
     var capabilities: LMModelCapabilities { reportedCapabilities }
     /// Sequence of token values returned in increasing position order. Length
@@ -1189,6 +1190,8 @@ private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDim
     }
 
     var kvHeads: [Int] { Array(repeating: 1, count: wideSlidingWindow == nil ? 2 : 3) }
+
+    var kvCacheStart: KVCacheStart { .deferred }
     let script: [Int32]
     let slidingWindow: Int
     let wideSlidingWindow: Int?

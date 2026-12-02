@@ -158,6 +158,7 @@ public class MiMoModelInner: Module {
 public class MiMoModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: MiMoModelInner
     let configuration: MiMoConfiguration

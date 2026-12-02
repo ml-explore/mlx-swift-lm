@@ -254,6 +254,7 @@ public class NemotronLabsDiffusionEncoder: Module {
 public class NemotronLabsDiffusionModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let args: NemotronLabsDiffusionConfiguration
     public let encoder: NemotronLabsDiffusionEncoder

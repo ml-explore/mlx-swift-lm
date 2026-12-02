@@ -216,7 +216,7 @@ public class NanbeigeModel: Module, LLMModel {
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         let count = model.cacheSlotCount
         return try (0 ..< count).map { _ in
-            try makeAttentionKVCache(parameters: parameters)
+            try makeAttentionKVCache(parameters: parameters, start: .deferred)
         }
     }
 

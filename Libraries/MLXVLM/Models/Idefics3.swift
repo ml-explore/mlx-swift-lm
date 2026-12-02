@@ -313,6 +313,7 @@ private enum Language {
         var kvHeads: [Int] {
             (0 ..< config.numHiddenLayers).map { _ in config.numKeyValueHeads }
         }
+        var kvCacheStart: KVCacheStart { .deferred }
         var headDim: MLX.IntOrPair {
             .init(config.hiddenSize / config.numAttentionHeads)
         }
@@ -636,6 +637,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var headDim: MLX.IntOrPair { languageModel.headDim }
 
     public var loraLayers: [Module] {

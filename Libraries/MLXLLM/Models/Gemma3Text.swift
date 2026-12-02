@@ -488,7 +488,7 @@ public class Gemma3TextModel: Module, LLMModel {
                 // Global (full-attention) layers honor maxKVSize. When unbounded,
                 // use a larger allocation step for long-context efficiency.
                 let cache = try makeAttentionKVCache(
-                    parameters: parameters, headDim: config.headDim)
+                    parameters: parameters, start: .compressed(headDim: config.headDim))
                 if let simple = cache as? StandardKVCache {
                     simple.step = 1024
                 }

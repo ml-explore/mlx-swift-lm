@@ -332,6 +332,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: GlmOcrConfiguration.TextConfiguration) {
             self.model = GlmOcrTextModel(args)
@@ -884,6 +885,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

@@ -15,6 +15,7 @@ private final class SuppressingMockModel: Module, LanguageModel, KVCacheDimensio
     SuppressedTokensProviding
 {
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
     var suppressedTokenIds: Set<Int>
 
     let vocabularySize = 16
@@ -51,6 +52,7 @@ private final class SuppressingMockModel: Module, LanguageModel, KVCacheDimensio
 /// `generation_config.json` is honored for models without the conformance.
 private final class PlainMockModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     let vocabularySize = 16
     let peakToken: Int

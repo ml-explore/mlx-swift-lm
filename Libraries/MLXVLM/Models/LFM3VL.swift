@@ -105,6 +105,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
 
     var vocabularySize: Int { config.text.vocabularySize }
     var kvHeads: [Int] { config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads } }
+    var kvCacheStart: KVCacheStart { .deferred }
     var loraLayers: [Module] { languageModel.model.layers }
     var toolCallFormat: ToolCallFormat? { .xmlFunction }
     var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }

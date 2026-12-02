@@ -36,14 +36,14 @@ starts.
 The standalone legacy ``maybeQuantizeKVCache(cache:kvBits:kvGroupSize:quantizedKVStart:kvScheme:)``
 hook leaves custom schemes unchanged; generation APIs reject them.
 
-When the model declares its head dimension (``KVCacheDimensionProvider/kvHeadDim``)
+When the model starts its caches compressed (``KVCacheStart/compressed(headDim:)``)
 and the strategy compresses from token 0, the cache starts compressed and
 encodes every prefill chunk as it lands, so the full-precision cache never
 exists. This moves compression earlier, not only allocation: each prefill chunk
 after the first attends over already-compressed history, where the dynamic path
 ran the whole first prompt at full precision before converting. Expect small
 logit differences between the two, growing with chunk count and shrinking with
-more bits. Models without the declaration, deferred compression starts, and
+more bits. Models that start ``KVCacheStart/deferred``, deferred compression starts, and
 TurboQuant keep the dynamic path: raw fp16 during prompt processing, one
 conversion on the first decode step, then incremental encoding. Compressed
 caches round-trip through prompt-cache save/restore either way.

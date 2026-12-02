@@ -170,6 +170,7 @@ public class SmolLM3ModelInner: Module {
 public class SmolLM3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: SmolLM3ModelInner
     let configuration: SmolLM3Configuration

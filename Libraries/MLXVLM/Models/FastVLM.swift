@@ -263,6 +263,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: Qwen2VLConfiguration.TextConfiguration) {
             self.model = Qwen2Model(args)
@@ -1067,6 +1068,7 @@ public class FastVLM: Module, VLMModel, KVCacheDimensionProvider {
     public let config: FastVLMConfiguration
 
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: FastVLMConfiguration) {
         self.config = config

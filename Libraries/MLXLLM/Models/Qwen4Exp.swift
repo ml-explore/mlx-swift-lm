@@ -1119,6 +1119,7 @@ private final class Qwen4ExpModelInner: Module {
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     let configuration: Qwen4ExpTextConfiguration
     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner

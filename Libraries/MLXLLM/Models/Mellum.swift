@@ -201,6 +201,7 @@ public final class MellumModelInner: Module {
 public final class MellumModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: MellumModelInner
     let configuration: MellumConfiguration
@@ -237,7 +238,7 @@ public final class MellumModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: kind == .sliding)
+                usesSlidingWindow: kind == .sliding, start: .deferred)
         }
     }
 

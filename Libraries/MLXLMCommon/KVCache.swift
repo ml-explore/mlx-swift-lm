@@ -3019,7 +3019,7 @@ public func makePromptCacheWithLayerCount(
 ) throws -> [KVCache] {
     let parameters = maxKVSize.map { GenerateParameters(maxKVSize: $0) }
     return try (0 ..< numLayers).map { _ in
-        try makeAttentionKVCache(parameters: parameters)
+        try makeAttentionKVCache(parameters: parameters, start: .deferred)
     }
 }
 

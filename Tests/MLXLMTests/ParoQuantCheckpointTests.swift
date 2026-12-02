@@ -112,6 +112,7 @@ struct ParoQuantCheckpointTests {
     private final class CheckpointModel: Module, LanguageModel, KVCacheDimensionProvider {
         @ModuleInfo var layer: Linear
         let kvHeads: [Int] = []
+        var kvCacheStart: KVCacheStart { .deferred }
 
         private let rejectTokenizer: Bool
 

@@ -15,6 +15,7 @@ import MLXNN
 public class LFM3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: LFM3ModelInner
     let configuration: LFM3Configuration

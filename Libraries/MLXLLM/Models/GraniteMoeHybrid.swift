@@ -495,6 +495,7 @@ public class GraniteMoeHybridModelInner: Module {
 public class GraniteMoeHybridModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let logitsScaling: Float
 
     public let model: GraniteMoeHybridModelInner
@@ -530,7 +531,7 @@ public class GraniteMoeHybridModel: Module, LLMModel, KVCacheDimensionProvider {
             if layerType == "mamba" {
                 return MambaCache()
             } else {
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
     }

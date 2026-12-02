@@ -839,12 +839,12 @@ public class FalconH1Model: Module, LLMModel, KVCacheDimensionProvider {
         return sanitizedWeights
     }
 
-    public var kvHeadDim: Int? { configuration.headDim }
+    public var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.headDim) }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         // Only the attention cache is bounded or compressed. The Mamba recurrent
         // state keeps its full history because it cannot be safely windowed.
-        let attentionCache = try makeAttentionKVCache(parameters: parameters, headDim: kvHeadDim)
+        let attentionCache = try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         return model.layers.map { _ in CacheList(MambaCache(), attentionCache.copy()) }
     }
 }
