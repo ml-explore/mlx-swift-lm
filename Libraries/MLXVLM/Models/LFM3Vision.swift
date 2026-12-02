@@ -163,14 +163,14 @@ private final class LFM3VisionConvolution: Module {
 }
 
 private final class LFM3VisionMLP: Module {
-    let w1: Linear
-    let w2: Linear
-    let w3: Linear
+    @ModuleInfo var w1: Linear
+    @ModuleInfo var w2: Linear
+    @ModuleInfo var w3: Linear
 
     init(_ c: LFM3VisionConfiguration) {
-        w1 = Linear(c.hiddenSize, c.intermediateSize, bias: false)
-        w2 = Linear(c.intermediateSize, c.hiddenSize, bias: false)
-        w3 = Linear(c.hiddenSize, c.intermediateSize, bias: false)
+        _w1.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
+        _w2.wrappedValue = Linear(c.intermediateSize, c.hiddenSize, bias: false)
+        _w3.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -213,14 +213,14 @@ private final class LFM3VisionLayer: Module {
 }
 
 final class LFM3VisionModel: Module {
-    let patchifier: Linear
+    @ModuleInfo var patchifier: Linear
     @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
     private let layers: [LFM3VisionLayer]
     let configuration: LFM3VisionConfiguration
 
     init(_ c: LFM3VisionConfiguration) {
         configuration = c
-        patchifier = Linear(
+        _patchifier.wrappedValue = Linear(
             c.patchDimension,
             c.hiddenSize, bias: false)
         _embeddingNorm.wrappedValue = RMSNorm(dimensions: c.hiddenSize, eps: c.normEps)

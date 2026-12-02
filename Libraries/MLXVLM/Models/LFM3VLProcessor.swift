@@ -135,11 +135,11 @@ struct LFM3VLProcessor: UserInputProcessor {
         default: break
         }
         for (videoIndex, video) in input.videos.enumerated() {
-            var images = [CIImage]()
             let v = config.video
             guard v.fps.isFinite, v.fps > 0, v.minFrames > 0, v.maxFrames >= v.minFrames else {
                 throw VLMError.processing("Invalid LFM3-VL video sampling configuration")
             }
+            let frameProcessor = VideoFrameProcessor(config: config, processing: input.processing)
             let sampled = try await MediaProcessing.asProcessedSequence(
                 video,
                 processing: input.processing.video,
@@ -147,20 +147,12 @@ struct LFM3VLProcessor: UserInputProcessor {
                     let seconds = max(duration.seconds, 0.001)
                     return Double(max(Int(seconds * v.fps), v.minFrames)) / seconds
                 }, maxFrames: v.maxFrames,
-                frameProcessing: { frame in
-                    images.append(try frame.image.asCIImage())
-                    return frame
+                frameProcessing: { frame, count in
+                    try await frameProcessor.process(frame, count: count)
                 })
-            guard let first = images.first else { throw VLMError.processing("Empty LFM3-VL video") }
-            let count = max(images.count, c.temporalPatchSize)
-            let (height, width) = try Self.targetSize(
-                height: Int(first.extent.height), width: Int(first.extent.width),
-                factor: c.patchSize * c.mergeSize,
-                frames: count, temporalFactor: c.temporalPatchSize,
-                minPixels: input.processing.minPixels ?? v.size.shortest,
-                maxPixels: input.processing.maxPixels ?? v.size.longest)
-
-            let (pixels, grid) = try patchify(images, height: height, width: width)
+            let (pixels, grid) = try QwenVL.patchify(
+                images: sampled.frames, mergeSize: c.mergeSize,
+                patchSize: c.patchSize, temporalPatchSize: c.temporalPatchSize)
             videoPatches.append(pixels)
             videoGrids.append(grid)
             var groups = [LFM3VideoFrameGroup]()
@@ -256,17 +248,61 @@ struct LFM3VLProcessor: UserInputProcessor {
     private func patchify(_ images: [CIImage], height: Int, width: Int) throws -> (MLXArray, THW) {
         let c = config.image
         let pixels = images.map { image in
-            let resized = MediaProcessing.resampleBicubic(
-                MediaProcessing.inSRGBToneCurveSpace(image),
-                to: CGSize(width: width, height: height))
             return MediaProcessing.asMLXArray(
-                MediaProcessing.normalize(
-                    resized,
-                    mean: (c.mean[0], c.mean[1], c.mean[2]), std: (c.std[0], c.std[1], c.std[2])))
+                Self.normalized(image, size: CGSize(width: width, height: height), config: c))
         }
         return try QwenVL.patchify(
             images: pixels, mergeSize: c.mergeSize,
             patchSize: c.patchSize, temporalPatchSize: c.temporalPatchSize)
     }
 
+    private static func normalized(
+        _ image: CIImage, size: CGSize, config c: LFM3VLProcessorConfiguration.Image
+    ) -> CIImage {
+        let resized = MediaProcessing.resampleBicubic(
+            MediaProcessing.inSRGBToneCurveSpace(image), to: size)
+        return MediaProcessing.normalize(
+            resized, mean: (c.mean[0], c.mean[1], c.mean[2]),
+            std: (c.std[0], c.std[1], c.std[2]))
+    }
+
+    private actor VideoFrameProcessor {
+        let config: LFM3VLProcessorConfiguration
+        let processing: UserInput.Processing
+        var size: CGSize?
+
+        init(config: LFM3VLProcessorConfiguration, processing: UserInput.Processing) {
+            self.config = config
+            self.processing = processing
+        }
+
+        func process(_ frame: VideoFrame, count: Int) throws -> VideoFrame {
+            let image = try frame.image.asCIImage()
+            let source = image.extent.size
+            guard source.width.isFinite, source.height.isFinite,
+                source.width > 0, source.height > 0,
+                source.width < CGFloat(Int.max), source.height < CGFloat(Int.max)
+            else {
+                throw VLMError.processing("LFM3-VL video must have finite positive dimensions")
+            }
+            let target: CGSize
+            if let size {
+                target = size
+            } else {
+                let c = config.image
+                let (height, width) = try LFM3VLProcessor.targetSize(
+                    height: Int(source.height), width: Int(source.width),
+                    factor: c.patchSize * c.mergeSize,
+                    frames: max(count, c.temporalPatchSize), temporalFactor: c.temporalPatchSize,
+                    minPixels: processing.minPixels ?? config.video.size.shortest,
+                    maxPixels: processing.maxPixels ?? config.video.size.longest)
+                target = CGSize(width: width, height: height)
+                size = target
+            }
+            return VideoFrame(
+                image: .ciImage(
+                    LFM3VLProcessor.normalized(image, size: target, config: config.image)),
+                timeStamp: frame.timeStamp)
+        }
+    }
 }
