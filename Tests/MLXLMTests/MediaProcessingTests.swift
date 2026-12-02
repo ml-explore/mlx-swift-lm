@@ -130,6 +130,46 @@ public class MediaProcesingTests: XCTestCase {
 
     // MARK: - VideoProcessing Option Tests
 
+    func testAsyncFrameProcessingRendersReducedFramesWithSamplingBudget() async throws {
+        actor FrameProcessor {
+            var budgets = [Int]()
+
+            func process(_ frame: VideoFrame, count: Int) throws -> VideoFrame {
+                budgets.append(count)
+                return VideoFrame(
+                    image: .ciImage(
+                        MediaProcessing.resampleBicubic(
+                            try frame.image.asCIImage(), to: CGSize(width: 32, height: 32))),
+                    timeStamp: frame.timeStamp)
+            }
+        }
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "1080p_30", withExtension: "mov"))
+        let image = CIImage(color: .red).cropped(
+            to: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let frames = (0 ..< 3).map {
+            VideoFrame(
+                image: .ciImage(image),
+                timeStamp: CMTime(seconds: Double($0), preferredTimescale: 600))
+        }
+        for (video, count): (UserInput.Video, Int) in [
+            (.frames(frames), 3), (.url(url), 3), (.avAsset(AVURLAsset(url: url)), 3),
+            (.frames([frames[0], frames[0], frames[2]]), 2),
+        ] {
+            let processor = FrameProcessor()
+            let sampled = try await MediaProcessing.asProcessedSequence(
+                video, processing: .init(targetFrames: 3),
+                frameProcessing: { frame, count in
+                    try await processor.process(frame, count: count)
+                })
+            let budgets = await processor.budgets
+            XCTAssertEqual(budgets, Array(repeating: count, count: count))
+            XCTAssertEqual(sampled.frames.count, count)
+            XCTAssertEqual(sampled.timestamps.count, count)
+            XCTAssertEqual(sampled.timestamps.first, .zero)
+            XCTAssertTrue(sampled.frames.allSatisfy { $0.shape == [1, 3, 32, 32] })
+        }
+    }
+
     func testVideoFileAsProcessedSequenceWithTargetFrames() async throws {
         guard let fileURL = Bundle.module.url(forResource: "1080p_30", withExtension: "mov") else {
             XCTFail("Missing file: 1080p_30.mov")
