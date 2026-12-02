@@ -41,7 +41,7 @@ struct TranscriptKVCacheTests {
     @Test func `capacity validation skips the transcript`() throws {
         let parameters = GenerateParameters(maxKVSize: 16)
         let plan = try parameters.kvCachePlan()
-        let attention = try makeAttentionKVCache(parameters: parameters)
+        let attention = try makeAttentionKVCache(parameters: parameters, start: .deferred)
 
         _ = try plan.validated([attention, TranscriptKVCache()])
         #expect(throws: (any Error).self) {

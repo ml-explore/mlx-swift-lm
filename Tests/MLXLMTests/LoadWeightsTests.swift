@@ -29,6 +29,7 @@ private final class PreparedSidecarDeclaringModel: TwoLayerModel,
 {
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
     private(set) var preparationCount = 0
     private(set) var projectorValuesAtPreparation: [Float] = []
 
@@ -54,6 +55,7 @@ private final class FailingInferenceStateModel: Module, LanguageModel,
     enum ExpectedFailure: Error { case preparation }
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare() throws {
         throw ExpectedFailure.preparation
@@ -89,6 +91,7 @@ private final class ReplacingModel: Module, LanguageModel, KVCacheDimensionProvi
     static let size = 2048
     @ModuleInfo(key: "layer") var layer = Linear(size, size, bias: false)
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         weights.filter { $0.key != "unused" }

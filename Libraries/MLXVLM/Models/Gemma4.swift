@@ -1218,6 +1218,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             }
         }
     }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma4TextConfiguration) {
         self.config = config
@@ -1237,7 +1238,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 
@@ -1389,6 +1390,7 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
 
     /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the
@@ -1866,6 +1868,7 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
 
     /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the

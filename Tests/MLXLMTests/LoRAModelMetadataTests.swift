@@ -167,6 +167,7 @@ final class LoRAModelMetadataTests: XCTestCase {
 
 private class PlainTestModel: Module, LanguageModel, KVCacheDimensionProvider {
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters

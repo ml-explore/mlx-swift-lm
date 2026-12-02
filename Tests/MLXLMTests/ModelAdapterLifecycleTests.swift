@@ -11,6 +11,7 @@ private final class AdapterLifecycleModel: Module, LanguageModel, KVCacheDimensi
     @ModuleInfo(key: "projection") var projection: Linear
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
     private(set) var preparationCount = 0
 
     override init() {

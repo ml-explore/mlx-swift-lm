@@ -470,6 +470,7 @@ private final class ScriptedModel: Module, LanguageModel, KVCacheDimensionProvid
     private var pass = -1
     private var index = 0
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(scripts: [[Int]], log: EventLog?) {
         self.scripts = scripts

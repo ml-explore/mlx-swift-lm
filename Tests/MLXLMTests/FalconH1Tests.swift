@@ -129,7 +129,7 @@ final class FalconH1Tests: XCTestCase {
         // head_dim 8 divides no supported group size: the first update of an eager
         // QuantizedKVCache would trap, so the attention cache stays simple and converts
         // dynamically (which skips it as unsupported).
-        XCTAssertEqual(model.kvHeadDim, 8)
+        XCTAssertEqual(model.kvCacheStart, .compressed(headDim: 8))
         for entry in try model.newCache(parameters: params) {
             let list = try XCTUnwrap(entry as? CacheList)
             XCTAssertTrue(list[1] is KVCacheSimple, "unsupported head dim should stay simple")

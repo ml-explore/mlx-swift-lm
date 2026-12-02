@@ -417,7 +417,7 @@ public final class RicursiveModel: Module, LLMModel {
                 return try makeSlidingWindowKVCache(
                     parameters: parameters, window: configuration.slidingWindow)
             }
-            let cache = try makeAttentionKVCache(parameters: parameters)
+            let cache = try makeAttentionKVCache(parameters: parameters, start: .deferred)
             if let simple = cache as? StandardKVCache {
                 simple.step = 1024
             }

@@ -112,6 +112,20 @@ final class LFM3OmniComponentTests: XCTestCase {
         return result
     }
 
+    func testCacheDefersCompressionUntilAfterPrefill() throws {
+        let model = try model()
+        XCTAssertEqual(model.kvCacheStart, .deferred)
+        let parameters = GenerateParameters(kvBits: 4, kvGroupSize: 32, quantizedKVStart: 0)
+        let cache = try model.newCache(parameters: parameters)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertTrue(cache[0] is MambaCache)
+        XCTAssertTrue(cache[1] is KVCacheSimple)
+        let logits = model(MLXArray([1, 2, 3]).expandedDimensions(axis: 0), cache: cache)
+        XCTAssertEqual(logits.shape, [1, 3, 32])
+        XCTAssertFalse(any(isNaN(logits)).item(Bool.self))
+        XCTAssertFalse(model.onDemandComponents.contains { $0.isLoaded })
+    }
+
     func testComponentsLoadIndependentlyAndMatchImmediateLoading() throws {
         let directory = try checkpoint()
         defer { try? FileManager.default.removeItem(at: directory) }

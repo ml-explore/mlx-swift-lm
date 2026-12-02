@@ -557,7 +557,7 @@ private func lfm3Cache(_ args: LFM3Configuration, parameters: GenerateParameters
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: args.slidingWindow,
-                usesSlidingWindow: layerType == .slidingAttention)
+                usesSlidingWindow: layerType == .slidingAttention, start: .deferred)
         }
     }
 }

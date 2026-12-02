@@ -426,6 +426,7 @@ private final class DropoutInferenceModel: Module, LanguageModel, LoRAModel,
     @ModuleInfo(key: "projection") var projection: Linear
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     var loraLayers: [Module] { [self] }
     var loraDefaultKeys: [String] { ["projection"] }

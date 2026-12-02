@@ -181,6 +181,7 @@ public class OpenELMModelInner: Module {
 public class OpenELMModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let transformer: OpenELMModelInner
 

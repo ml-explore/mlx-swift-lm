@@ -455,7 +455,7 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// Implementations must honor ``GenerateParameters/maxKVSize`` for any
     /// attention layer that can be token-windowed. Hybrid attention / state-space
     /// models apply the limit to attention caches only (see
-    /// ``makeAttentionKVCache(parameters:headDim:)``).
+    /// ``makeAttentionKVCache(parameters:start:)``).
     ///
     /// - Throws: ``KVCacheConfigurationError`` when the request or a model-defined
     ///   cache size is invalid.
@@ -599,7 +599,20 @@ extension LanguageModel {
 
     public func estimator(parameters: GenerateParameters?) throws -> GenerationEstimator {
         let configuration = try parameters?.resolvedKVCacheConfiguration()
-        let cache = try newCache(parameters: parameters)
+        // Probe full-precision caches: a cache that starts compressed hides the
+        // key/value shapes the compression measurement needs.
+        var probeParameters = parameters
+        if let configuration {
+            probeParameters?.kvCache = KVCacheConfiguration(
+                capacity: configuration.capacity, compatibility: configuration.compatibility,
+                rewind: configuration.rewind)
+            probeParameters?.maxKVSize = nil
+            probeParameters?.kvBits = nil
+            probeParameters?.kvScheme = nil
+            probeParameters?.kvGroupSize = 64
+            probeParameters?.quantizedKVStart = 0
+        }
+        let cache = try newCache(parameters: probeParameters)
         // Two tokens take the prefill path, so compiled decode traces stay untouched.
         let probe = MLXArray([Int32](repeating: 0, count: 2)).reshaped(1, 2)
         _ = callAsFunction(LMInput.Text(tokens: probe), cache: cache, state: nil)
@@ -618,24 +631,21 @@ extension LanguageModel {
 public protocol KVCacheDimensionProvider {
     var kvHeads: [Int] { get }
 
-    /// Key and value head dimension shared by every attention layer, or `nil` when the
-    /// model does not declare it.
+    /// How every attention cache ``LanguageModel/newCache(parameters:)`` builds starts.
     ///
-    /// A declared dimension lets a cache strategy that compresses from token 0 start
-    /// compressed, so the first prefill never holds the full-precision cache.
-    ///
-    /// Declaring it is a promise about every layer these caches serve: each attends
-    /// through a compressed-cache-aware route such as
+    /// ``KVCacheStart/compressed(headDim:)`` is a promise about every layer these caches
+    /// serve: each attends through a compressed-cache-aware route such as
     /// ``attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``
     /// from its first forward call, including prefill. Compressed caches reject plain
     /// `KVCache.update` with a fatal error. Dynamic conversion already installs these
-    /// caches after the first prefill, so a model that cannot consume them must leave
-    /// this `nil` and must not enable compression at all.
-    var kvHeadDim: Int? { get }
+    /// caches after the first prefill, so a model that cannot consume them must return
+    /// ``KVCacheStart/deferred`` and must not enable compression at all.
+    var kvCacheStart: KVCacheStart { get }
 }
 
 extension KVCacheDimensionProvider {
-    public var kvHeadDim: Int? { nil }
+    @available(*, deprecated, message: "Declare kvCacheStart explicitly")
+    public var kvCacheStart: KVCacheStart { .deferred }
 }
 
 extension LanguageModel where Self: KVCacheDimensionProvider {
@@ -644,7 +654,7 @@ extension LanguageModel where Self: KVCacheDimensionProvider {
         // The number of heads per layer (kvHeads[i]) is not used for cache creation
         let numLayers = kvHeads.count
         return try (0 ..< numLayers).map { _ in
-            try makeAttentionKVCache(parameters: parameters, headDim: kvHeadDim)
+            try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         }
     }
 

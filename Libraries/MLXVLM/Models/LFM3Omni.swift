@@ -47,6 +47,7 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
     private let onDemandSpeech: OnDemandComponent<LFM3OmniSpeech>
 
     var vocabularySize: Int { config.visionLanguage.text.vocabularySize }
+    var kvCacheStart: KVCacheStart { .deferred }
     var kvHeads: [Int] {
         config.visionLanguage.text.layerTypes.map {
             $0 == .conv ? 0 : config.visionLanguage.text.kvHeads

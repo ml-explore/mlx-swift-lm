@@ -745,6 +745,7 @@ public class Qwen3NextModelInner: Module {
 public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Qwen3NextModelInner
     let configuration: Qwen3NextConfiguration
@@ -787,7 +788,7 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider {
             if layer.isLinear {
                 return MambaCache()
             }
-            return try makeAttentionKVCache(parameters: parameters)
+            return try makeAttentionKVCache(parameters: parameters, start: .deferred)
         }
     }
 

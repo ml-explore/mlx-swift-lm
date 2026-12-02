@@ -219,6 +219,7 @@ public final class NanoChatModelInner: Module {
 public final class NanoChatModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let modelType: String
 
     let config: NanoChatConfiguration
