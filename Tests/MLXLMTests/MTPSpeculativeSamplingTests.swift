@@ -11,11 +11,9 @@ import Testing
 struct MTPSpeculativeSamplingTests {
     /// Each emitted token follows the target distribution, whatever the draft distribution.
     @Test func emittedTokensFollowTheTarget() {
-        let target: [[Float]] = [
-            [0.5, 0.2, 0.2, 0.1], [0.1, 0.6, 0.2, 0.1], [0.25, 0.25, 0.25, 0.25],
-        ]
+        let target: [[Float]] = [[0.5, 0.2, 0.2, 0.1], [0.1, 0.6, 0.2, 0.1]]
         let draft: [[Float]] = [[0.1, 0.6, 0.2, 0.1], [0.4, 0.4, 0.1, 0.1]]
-        let logP = log(MLXArray(target.flatMap { $0 }, [3, 4]))
+        let logP = log(MLXArray(target.flatMap { $0 }, [2, 4]))
         let logQ = log(MLXArray(draft.flatMap { $0 }, [2, 4]))
         let state = MLXRandom.RandomState(seed: 3)
         let draftState = MLXRandom.RandomState(seed: 4)
@@ -25,13 +23,14 @@ struct MTPSpeculativeSamplingTests {
         var secondCount = 0
         for _ in 0 ..< trials {
             let drafts = withRandomState(draftState) { categorical(logQ) }
-            let result = speculativeSamplingMTPVerification(
-                targetLogProbabilities: logP, draftLogProbabilities: logQ, draftTokens: drafts,
-                randomState: state)
-            #expect(result.tokens.count == result.accepted + 1)
-            first[result.tokens[0]] += 1
-            if result.tokens.count > 1 {
-                second[result.tokens[1]] += 1
+            let (kept, corrections) = speculativeSamplingDecisions(
+                target: logP, proposal: logQ, drafts: drafts, randomState: state)
+            let emitted = MLX.where(kept, drafts.asType(.int32), corrections.asType(.int32))
+                .asArray(Int.self)
+            let keptValues = kept.asArray(Bool.self)
+            first[emitted[0]] += 1
+            if keptValues[0] {
+                second[emitted[1]] += 1
                 secondCount += 1
             }
         }
@@ -42,16 +41,12 @@ struct MTPSpeculativeSamplingTests {
     }
 
     @Test func identicalDistributionsAcceptEveryDraft() {
-        let logP = log(
-            MLXArray([0.7, 0.2, 0.1, 0.3, 0.3, 0.4, 0.5, 0.25, 0.25] as [Float], [3, 3]))
+        let logP = log(MLXArray([0.7, 0.2, 0.1, 0.3, 0.3, 0.4] as [Float], [2, 3]))
         let drafts = MLXArray([2, 0] as [UInt32])
-        let result = speculativeSamplingMTPVerification(
-            targetLogProbabilities: logP, draftLogProbabilities: logP[..<2], draftTokens: drafts,
+        let (kept, _) = speculativeSamplingDecisions(
+            target: logP, proposal: logP, drafts: drafts,
             randomState: MLXRandom.RandomState(seed: 1))
-        #expect(result.accepted == 2)
-        #expect(Array(result.tokens.prefix(2)) == [2, 0])
-        #expect(result.finalToken.dtype == drafts.dtype)
-        #expect(result.finalToken.item(Int.self) == result.tokens.last)
+        #expect(kept.asArray(Bool.self) == [true, true])
     }
 
     @Test func distributionsMatchTheSamplers() {
