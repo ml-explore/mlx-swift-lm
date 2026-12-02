@@ -599,7 +599,20 @@ extension LanguageModel {
 
     public func estimator(parameters: GenerateParameters?) throws -> GenerationEstimator {
         let configuration = try parameters?.resolvedKVCacheConfiguration()
-        let cache = try newCache(parameters: parameters)
+        // Probe full-precision caches: a cache that starts compressed hides the
+        // key/value shapes the compression measurement needs.
+        var probeParameters = parameters
+        if let configuration {
+            probeParameters?.kvCache = KVCacheConfiguration(
+                capacity: configuration.capacity, compatibility: configuration.compatibility,
+                rewind: configuration.rewind)
+            probeParameters?.maxKVSize = nil
+            probeParameters?.kvBits = nil
+            probeParameters?.kvScheme = nil
+            probeParameters?.kvGroupSize = 64
+            probeParameters?.quantizedKVStart = 0
+        }
+        let cache = try newCache(parameters: probeParameters)
         // Two tokens take the prefill path, so compiled decode traces stay untouched.
         let probe = MLXArray([Int32](repeating: 0, count: 2)).reshaped(1, 2)
         _ = callAsFunction(LMInput.Text(tokens: probe), cache: cache, state: nil)

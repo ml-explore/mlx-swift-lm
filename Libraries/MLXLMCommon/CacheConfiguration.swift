@@ -375,16 +375,19 @@ public func hybridAttentionCacheKind(
 /// Full-attention cache if the layer is not sliding-window; otherwise the
 /// architecture sliding window capped by legacy `maxKVSize`.
 ///
+/// `headDim` applies to full-attention layers as in ``makeAttentionKVCache(parameters:headDim:)``.
+///
 /// - Throws: ``KVCacheConfigurationError`` when the request or window is invalid.
 public func makeHybridAttentionKVCache(
     parameters: GenerateParameters?,
     slidingWindow: Int?,
-    usesSlidingWindow: Bool
+    usesSlidingWindow: Bool,
+    headDim: Int? = nil
 ) throws -> KVCache {
     if usesSlidingWindow, let slidingWindow {
         return try makeSlidingWindowKVCache(parameters: parameters, window: slidingWindow)
     }
-    return try makeAttentionKVCache(parameters: parameters)
+    return try makeAttentionKVCache(parameters: parameters, headDim: headDim)
 }
 
 /// The smaller of the architecture window and legacy `maxKVSize`.

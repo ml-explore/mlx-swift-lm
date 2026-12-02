@@ -991,8 +991,9 @@ struct RerankerTests {
 
         #expect(chunked.documents.shape == [2, 512])
         #expect(chunked.query.shape == [1, 512])
-        #expect(abs(chunked.documents - reference.documents).max().item(Float.self) < 1e-4)
-        #expect(abs(chunked.query - reference.query).max().item(Float.self) < 1e-4)
+        // TF32 matmuls (neural accelerators) leave ~1.2e-3 at step size 1; see MatmulPrecision.
+        expectClose(chunked.documents, reference.documents, atol: 1e-4, reducedAtol: 5e-3)
+        expectClose(chunked.query, reference.query, atol: 1e-4, reducedAtol: 5e-3)
     }
 
     @Test func qwenSlidingAttentionMatchesAnIndependentBandedMask() throws {
@@ -1034,7 +1035,9 @@ struct RerankerTests {
         #expect(cache[1] is KVCacheSimple)
         for range in [0 ..< 3, 3 ..< 8, 8 ..< 11, 11 ..< 12, 12 ..< 13] {
             let actual = model(tokens[0..., range], cache: cache)
-            #expect(abs(actual - expected[0..., range]).max().item(Float.self) < 1e-4)
+            // TF32 matmuls (neural accelerators) leave ~3.4e-3 on single-token chunks; see
+            // MatmulPrecision.
+            expectClose(actual, expected[0..., range], atol: 1e-4, reducedAtol: 1e-2)
         }
     }
 

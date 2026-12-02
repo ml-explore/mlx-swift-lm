@@ -335,7 +335,7 @@ public struct Qwen3Configuration: Codable, Sendable {
         try layerTypes.map {
             try makeHybridAttentionKVCache(
                 parameters: parameters, slidingWindow: slidingWindow,
-                usesSlidingWindow: $0 == .slidingAttention)
+                usesSlidingWindow: $0 == .slidingAttention, headDim: headDim)
         }
     }
 }
