@@ -612,7 +612,8 @@ struct TurboQuantKVCacheTests {
 
         let error = sqrt(square(fused - chunked).mean()) / sqrt(square(chunked).mean())
         #expect(fused.shape == [1, kvHeads * 2, length, headDim])
-        #expect(error.item(Float.self) < 1e-4)
+        #expect(
+            error.item(Float.self) < MatmulPrecision.tolerance(float32: 1e-4, reduced: 5e-3))
     }
 }
 
