@@ -89,7 +89,7 @@ extension GenerationEstimator {
             public let uncompressedBytesPerToken: Int
 
             /// The layer compresses once it holds more than this many tokens. `nil`
-            /// when the layer does not compress.
+            /// when the layer does not compress or starts compressed.
             public let compressionStart: Int?
 
             /// Bytes that do not grow with the context, such as recurrent state.
@@ -317,7 +317,7 @@ extension GenerationEstimator.Cache {
         let strategy: KVCacheStrategyIdentifier?
         let bytesPerToken: Int
         let fixedBytes: Int
-        let compressionStart: Int
+        let compressionStart: Int?
     }
 
     private struct Geometry: Hashable {
@@ -385,15 +385,22 @@ extension GenerationEstimator.Cache {
             let bytes: Int
         }
 
+        // Layers that start compressed never hold a full-precision copy.
+        var startsCompressed = Set<[Int]>()
+
         func sample(tokens: Int) throws -> [[Int]: Sample] {
             var cache = try makeCache()
             for leaf in KVCacheTree.leaves(in: cache) {
                 guard let geometry = geometries[leaf.path],
                     representatives[geometry] == leaf.path
                 else { continue }
-                _ = leaf.cache.update(
+                let isFullPrecision = if case .simple = leaf.kind { true } else { false }
+                if !isFullPrecision {
+                    startsCompressed.insert(leaf.path)
+                }
+                _ = AttentionKVState.update(
                     keys: geometry.keys(tokens: tokens - 1),
-                    values: geometry.values(tokens: tokens - 1))
+                    values: geometry.values(tokens: tokens - 1), cache: leaf.cache)
             }
             applyKVCacheConfigurationFast(
                 cache: &cache, configuration: configuration, compressionStart: 0)
@@ -404,8 +411,11 @@ extension GenerationEstimator.Cache {
                     representatives[geometry] == leaf.path
                 else { continue }
                 var sampledTokens = tokens - 1
-                // These caches compress on their first decode write.
-                if leaf.cache is any SharedAttentionKVCache {
+                // These caches compress on their first decode write. A cache that started
+                // compressed takes it too, so its step-sized allocation is exactly full.
+                if leaf.cache is any SharedAttentionKVCache
+                    || startsCompressed.contains(leaf.path)
+                {
                     _ = AttentionKVState.update(
                         keys: geometry.keys(tokens: 1), values: geometry.values(tokens: 1),
                         cache: leaf.cache)
@@ -434,7 +444,8 @@ extension GenerationEstimator.Cache {
                 strategy: short.strategy,
                 bytesPerToken: bytesPerToken,
                 fixedBytes: max(0, short.bytes - bytesPerToken * short.tokens),
-                compressionStart: configuration.strategy.compressionStart)
+                compressionStart: startsCompressed.contains(representative)
+                    ? nil : configuration.strategy.compressionStart)
         }
         return measurements
     }
@@ -476,7 +487,8 @@ extension KVCacheLeaf {
             return .init(
                 path: path, kind: kind, strategy: compressed.strategy,
                 bytesPerToken: compressed.bytesPerToken, fixedBytes: compressed.fixedBytes,
-                capacity: capacity, uncompressedBytesPerToken: bytesPerToken,
+                capacity: capacity,
+                uncompressedBytesPerToken: compressed.compressionStart == nil ? nil : bytesPerToken,
                 compressionStart: compressed.compressionStart)
         }
         return .init(
