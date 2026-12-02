@@ -634,6 +634,16 @@ public final class ChatSession {
     public var processing: UserInput.Processing
     public var generateParameters: GenerateParameters
 
+    /// Optional per-step output cap evaluated after cache reconciliation and before model prefill.
+    /// Receives the committed cache position and the number of input tokens to prefill.
+    /// Return a positive output allowance or throw to reject the step before prefill.
+    /// The allowance can reduce, but never increase, `generateParameters.maxTokens`.
+    public var outputTokenBudget: (@Sendable (_ cached: Int, _ prefill: Int) throws -> Int)?
+
+    private struct InvalidOutputTokenBudget: LocalizedError {
+        var errorDescription: String? { "The output token budget must be positive." }
+    }
+
     /// Optional behavioral components (e.g. a custom ``LogitProcessor``) applied
     /// on each generation. The `logitProcessorFactory` is invoked fresh for
     /// every ``respond(to:role:images:videos:audios:)`` so stateful processors
@@ -1054,6 +1064,7 @@ public final class ChatSession {
         self.loadedDraftModel = source.loadedDraftModel
         self.processing = source.processing
         self.generateParameters = source.generateParameters
+        self.outputTokenBudget = source.outputTokenBudget
         self.components = source.components
         self.tools = source.tools
         self.toolDispatch = source.toolDispatch
@@ -1382,7 +1393,8 @@ public final class ChatSession {
             [
                 model,
                 instructions, processing, tools, toolDispatch,
-                additionalContext, cache, loadedDraftModel, generateParameters = parameters,
+                additionalContext, cache, loadedDraftModel, outputTokenBudget,
+                generateParameters = parameters,
                 components, speculativeDecoding, steeringRequests
             ] in
             defer {
@@ -2082,13 +2094,23 @@ public final class ChatSession {
                                 handler: transformer.makeHandler(wrapping: base))
                         }
 
+                        func budgetedParameters() throws -> GenerateParameters {
+                            guard let outputTokenBudget else { return generateParameters }
+                            let limit = try outputTokenBudget(
+                                kvCache.processedTokenCount, input.text.tokens.size)
+                            guard limit > 0 else { throw InvalidOutputTokenBudget() }
+                            var parameters = generateParameters
+                            parameters.maxTokens = min(parameters.maxTokens ?? limit, limit)
+                            return parameters
+                        }
+
                         func defaultGeneration() throws -> GenerationRun {
                             // Seed the carried state and read back the post-prefill state so the
                             // next turn, or the next tool restart, anchors correctly.
                             let iterator = try TokenIterator(
                                 input: input, model: model, cacheStorage: kvCache,
                                 state: lmState,
-                                parameters: generateParameters, components: components,
+                                parameters: try budgetedParameters(), components: components,
                                 checkpointsAt: [preambleCheckpointPosition, checkpointPosition]
                                     .compactMap { $0 })
                             lmState = iterator.state
@@ -2145,7 +2167,7 @@ public final class ChatSession {
                             }
                             let iterator = try BlockDiffusionTokenIterator(
                                 input: input, model: diffusionModel, cacheStorage: kvCache,
-                                parameters: generateParameters, components: components)
+                                parameters: budgetedParameters(), components: components)
                             generation = startGeneration(iterator)
                         } else if !speculationIsEligibleForParameters
                             || requiresMainOnlyContinuation
@@ -2173,7 +2195,7 @@ public final class ChatSession {
                                     mainCacheStorage: kvCache,
                                     mainState: lmState,
                                     mtpContinuation: mtpDrafterContinuation,
-                                    parameters: generateParameters,
+                                    parameters: budgetedParameters(),
                                     blockSize: blockSize,
                                     components: components
                                 )
@@ -2273,7 +2295,7 @@ public final class ChatSession {
                                         mainCacheStorage: kvCache,
                                         draftCacheStorage: draftKVCache!,
                                         mainState: lmState,
-                                        parameters: generateParameters,
+                                        parameters: budgetedParameters(),
                                         numDraftTokens: speculativeDecoding.numDraftTokens,
                                         components: components
                                     )
