@@ -26,7 +26,7 @@ public protocol ChatConventionsProviding {
     /// does not prompt ``toolCallFormat``; `nil` to always use the checkpoint's.
     ///
     /// A checkpoint template that prompts the model's tool-call format is kept
-    /// (see ``chatTemplate(replacingTemplateIn:)``), and
+    /// (see `chatTemplate(replacingTemplateIn:)`), and
     /// ``ModelConfiguration/chatTemplate`` overrides both.
     var chatTemplate: String? { get }
 }
