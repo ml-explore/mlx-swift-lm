@@ -1247,7 +1247,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.processor = components.logitProcessor(parameters: parameters, model: model)
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
-        self.maxTokens = parameters.maxTokens
+        self.maxTokens = try parameters.prefill.begin(
+            cached: cacheStorage.processedTokenCount, input: input.text,
+            maxTokens: parameters.maxTokens)
 
         self.promptPrefillTime = try measure {
             try prepare(
@@ -1283,7 +1285,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.processor = processor
         self.sampler = sampler
         self.logProbabilityTopK = nil
-        self.maxTokens = maxTokens
+        self.maxTokens = try prefill.begin(
+            cached: cacheStorage.processedTokenCount, input: input.text, maxTokens: maxTokens)
 
         self.promptPrefillTime = try measure {
             try prepare(input: input, prefill: prefill)
@@ -1315,7 +1318,6 @@ public struct TokenIterator: TokenIteratorProtocol {
         checkpointsAt checkpointPositions: [Int] = []
     ) throws {
         processor?.prompt(input.text.tokens)
-        prefill.prefix?(cacheStorage.processedTokenCount)
         var input = input
         var prefill = prefill
         if !checkpointPositions.isEmpty, prefill.chunking == .balanced {
@@ -1700,7 +1702,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
 
-        self.maxTokens = parameters.maxTokens
+        self.maxTokens = try parameters.prefill.begin(
+            cached: mainCacheStorage.processedTokenCount, input: input.text,
+            maxTokens: parameters.maxTokens)
         self.numDraftTokens = numDraftTokens
 
         self.promptPrefillTime = try measure {
@@ -1711,7 +1715,6 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// Prefill both main and draft models with the prompt, priming caches for generation
     mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
         processor?.prompt(input.text.tokens)
-        prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
 
         // Prefill main model
@@ -1749,6 +1752,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         // already reported the prompt, and a second pass would double-count it.
         var draftPrefill = prefill
         draftPrefill.progress = nil
+        draftPrefill.prefix = nil
+        draftPrefill.outputLimit = nil
         switch try draftModel.prepare(input, cache: draftCache, state: nil, prefill: draftPrefill)
         {
         case .tokens(let tokens):
