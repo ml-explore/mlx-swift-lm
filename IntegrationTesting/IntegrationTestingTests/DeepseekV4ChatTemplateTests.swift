@@ -79,7 +79,8 @@ struct DeepseekV4ChatTemplateTests {
     @Test func swiftTransformersRendersWhatPythonJinjaRenders() async throws {
         let cases = try Self.fixture().cases
         #expect(cases.count >= 5)
-        let tokenizer = try await Self.tokenizer()
+        let tokenizer = try #require(
+            try await Self.tokenizer() as? any MLXLMCommon.ChatTemplateRendering)
         for testCase in cases {
             var context = testCase.context
             let messages = try #require(
