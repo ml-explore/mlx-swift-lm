@@ -108,6 +108,7 @@ public final class DiffusionGemma: Module, VLMModel, BlockDiffusionLanguageModel
         diffusionCore.diffusionPrefersLogitsSelfConditioning
     }
     public var kvHeads: [Int] { diffusionCore.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { diffusionCore.loraLayers }
 
     public init(_ config: DiffusionGemmaVLMConfiguration) {

@@ -282,6 +282,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
         /// Decode uses the fused `RoPE` layer, which matches `mropeCosSin` only when it
         /// rotates halves. Traditional RoPE stays on the position-id path.
         private let fusedRopeDecode: Bool
@@ -946,6 +947,7 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

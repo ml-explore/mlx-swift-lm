@@ -365,6 +365,7 @@ public class DeepseekV2ModelInner: Module {
 
 public class DeepseekV2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
     public var kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let config: DeepseekV2Configuration
     public let model: DeepseekV2ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear

@@ -177,7 +177,7 @@ public class Qwen3ModelInner: Module {
 public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
-    public var kvHeadDim: Int? { configuration.headDim }
+    public var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.headDim) }
 
     public let model: Qwen3ModelInner
     let configuration: Qwen3Configuration
@@ -335,7 +335,7 @@ public struct Qwen3Configuration: Codable, Sendable {
         try layerTypes.map {
             try makeHybridAttentionKVCache(
                 parameters: parameters, slidingWindow: slidingWindow,
-                usesSlidingWindow: $0 == .slidingAttention, headDim: headDim)
+                usesSlidingWindow: $0 == .slidingAttention, start: .compressed(headDim: headDim))
         }
     }
 }

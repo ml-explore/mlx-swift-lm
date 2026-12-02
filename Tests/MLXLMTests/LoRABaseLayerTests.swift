@@ -126,6 +126,7 @@ private final class TwoBlockModel: Module, LanguageModel, LoRAModel, KVCacheDime
     @ModuleInfo var second: Block
 
     let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
 
     var loraLayers: [Module] { [first, second] }
     var loraDefaultKeys: [String] { ["projection"] }

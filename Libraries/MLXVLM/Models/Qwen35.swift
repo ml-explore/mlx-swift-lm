@@ -1576,7 +1576,7 @@ public enum Qwen35Language {
                 if layer.isLinear {
                     return MambaCache()
                 }
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
 

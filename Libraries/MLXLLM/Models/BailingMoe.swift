@@ -334,6 +334,7 @@ public class BailingMoeModelInner: Module {
 public class BailingMoeModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let model: BailingMoeModelInner
     let configuration: BailingMoeConfiguration
     @ModuleInfo(key: "lm_head") var lmHead: Linear?

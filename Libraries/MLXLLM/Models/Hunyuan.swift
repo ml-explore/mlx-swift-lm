@@ -166,6 +166,7 @@ public class HunyuanModelInner: Module {
 public class HunyuanModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: HunyuanModelInner
     let configuration: HunyuanConfiguration

@@ -162,6 +162,7 @@ final class HarmonyChatSessionRoundTripTests: XCTestCase {
         @unchecked Sendable
     {
         let kvHeads: [Int] = [1]
+        var kvCacheStart: KVCacheStart { .deferred }
         let vocabularySize: Int
         private let scripts: [[Int]]
         private var pass = 0
@@ -222,6 +223,7 @@ final class HarmonyChatSessionRoundTripTests: XCTestCase {
         }
 
         let kvHeads: [Int] = [1]
+        var kvCacheStart: KVCacheStart { .deferred }
         let vocabularySize: Int
         private let timeline: [Int]
         private(set) var calls: [Call] = []

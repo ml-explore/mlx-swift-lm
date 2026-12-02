@@ -892,6 +892,7 @@ public final class DiffusionGemmaLanguageCore: Module, BlockDiffusionLanguageMod
         model.decoder.prefersLogitsSelfConditioning
     }
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     let config: DiffusionGemmaConfiguration
     @ModuleInfo fileprivate var model: DiffusionGemmaCore
@@ -1135,7 +1136,7 @@ public final class DiffusionGemmaLanguageCore: Module, BlockDiffusionLanguageMod
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.textConfig.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention")
+                usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
         }
     }
 

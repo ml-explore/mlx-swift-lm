@@ -191,14 +191,15 @@ windows unchanged. `KVCacheStatus` normalizes both entry points into one
 requested configuration while preserving `.legacy` / `.typed` request source,
 per-layer capacity provenance, and planned / realized phase.
 
-Prefer `makeAttentionKVCache(parameters:)` / `makeHybridAttentionKVCache(...)`
-inside model `newCache` overrides so the limit cannot be silently dropped.
-Declare `kvHeadDim` on a `KVCacheDimensionProvider` model (or pass `headDim:`
-to `makeAttentionKVCache`) so a strategy that compresses from token 0 starts
-compressed instead of holding the full fp16 cache through the first prefill.
-Only declare it when every attention layer goes through
-`attentionWithCacheUpdate` (or another compressed-cache-aware route) on every
-call, including prefill: a compressed cache traps on plain `KVCache.update`.
+Prefer `makeAttentionKVCache(parameters:start:)` /
+`makeHybridAttentionKVCache(...start:)` inside model `newCache` overrides so the
+limit cannot be silently dropped. `start` is required: pass
+`.compressed(headDim:)` (or return it from `KVCacheDimensionProvider.kvCacheStart`)
+so a strategy that compresses from token 0 starts compressed instead of holding
+the full fp16 cache through the first prefill. Only do so when every attention
+layer goes through `attentionWithCacheUpdate` (or another compressed-cache-aware
+route) on every call, including prefill: a compressed cache traps on plain
+`KVCache.update`. Otherwise pass `.deferred`.
 
 ### Via Utility Functions
 

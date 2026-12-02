@@ -1926,6 +1926,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         let text = config.textConfiguration
         return text.layerVisits.map { text.isSliding($0) ? text.slidingKVHeads : text.kvHeads }
     }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: Inkling2Configuration) {
         self.config = config
@@ -1955,7 +1956,8 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
             let attention: KVCache =
                 text.isSliding(layer)
                 ? try makeSlidingWindowKVCache(parameters: parameters, window: text.slidingWindow)
-                : try makeAttentionKVCache(parameters: parameters) as? RotatingKVCache
+                : try makeAttentionKVCache(parameters: parameters, start: .deferred)
+                    as? RotatingKVCache
                     ?? DirectAttentionKVCache()
             return CacheList(
                 attention,

@@ -476,6 +476,7 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider,
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: LFM2ModelInner
     let configuration: LFM2Configuration

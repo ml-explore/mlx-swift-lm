@@ -392,6 +392,7 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
     public let modelType: String
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: MiMoV2FlashModelInner
     let configuration: MiMoV2FlashConfiguration
@@ -470,7 +471,7 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindowSize,
-                usesSlidingWindow: layer.isSlidingWindow)
+                usesSlidingWindow: layer.isSlidingWindow, start: .deferred)
         }
     }
 }

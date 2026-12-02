@@ -154,7 +154,9 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
-    public var kvHeadDim: Int? { configuration.resolvedHeadDimensions }
+    public var kvCacheStart: KVCacheStart {
+        .compressed(headDim: configuration.resolvedHeadDimensions)
+    }
 
     public let model: LlamaModelInner
 

@@ -517,6 +517,7 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider,
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let configuration: LFM2MoEConfiguration
     public let maximumNativeTargetCacheRewind =
         LFM2RuntimeSupport.speculativeRollbackCapacity

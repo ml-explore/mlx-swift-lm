@@ -529,7 +529,7 @@ public class LFM3ModelInner: Module {
                 try makeHybridAttentionKVCache(
                     parameters: parameters,
                     slidingWindow: args.slidingWindow,
-                    usesSlidingWindow: layerType == .slidingAttention)
+                    usesSlidingWindow: layerType == .slidingAttention, start: .deferred)
             }
         }
     }
