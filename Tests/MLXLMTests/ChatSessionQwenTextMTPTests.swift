@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 import Testing
+import os
 
 @testable import MLXLMCommon
 
@@ -87,6 +88,59 @@ struct ChatSessionQwenTextMTPTests {
         #expect(result.info.passthroughReason == nil)
         #expect(result.info.speculativeDecodingFallbackReason == nil)
         #expect(greedyResult.info.speculativeDecodingFallbackReason == nil)
+    }
+
+    @Test func outputBudgetCanRejectWarmMTPBeforeGeneration() async throws {
+        enum Rejected: Error, Equatable { case budget }
+        let session = ChatSession(
+            makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
+            generateParameters: .init(maxTokens: 3, temperature: 0))
+        let first = try await collect(session.streamDetails(to: "a"))
+        #expect((first.info.proposedDraftTokens ?? 0) > 0)
+        let measured = OSAllocatedUnfairLock(initialState: [Int]())
+        session.outputTokenBudget = { cached, prefill in
+            measured.withLock { $0 = [cached, prefill] }
+            throw Rejected.budget
+        }
+        await #expect(throws: Rejected.budget) {
+            for try await _ in session.streamDetails(to: "b") {
+                Issue.record("The rejected prompt emitted a generation event")
+            }
+        }
+        let counts = measured.withLock { $0 }
+        try #require(counts.count == 2)
+        #expect(counts[0] > 0)
+        #expect(counts[1] > 0)
+    }
+
+    @Test(arguments: [Float(0), Float(0.1)])
+    func outputBudgetCapsNativeMTPAndSamplingFallback(temperature: Float) async throws {
+        let session = ChatSession(
+            makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
+            generateParameters: .init(maxTokens: 10, temperature: temperature))
+        let measured = OSAllocatedUnfairLock(initialState: [Int]())
+        session.outputTokenBudget = { cached, prefill in
+            measured.withLock { $0 = [cached, prefill] }
+            return 3
+        }
+        let cold = try await collect(session.streamDetails(to: "a"))
+        #expect(measured.withLock { $0 } == [0, cold.info.promptTokenCount])
+        #expect(cold.info.generationTokenCount == 3)
+        #expect(cold.info.stopReason == .length)
+        if temperature == 0 {
+            let warm = try await collect(session.streamDetails(to: "b"))
+            #expect(warm.info.cachedPromptTokenCount > 0)
+            #expect(warm.info.speculativeDecodingFallbackReason == nil)
+            #expect((warm.info.proposedDraftTokens ?? 0) > 0)
+            #expect(warm.info.generationTokenCount == 3)
+            #expect(warm.info.stopReason == .length)
+            #expect(
+                measured.withLock { $0 } == [
+                    warm.info.cachedPromptTokenCount, warm.info.promptTokenCount,
+                ])
+        } else {
+            #expect(cold.info.speculativeDecodingFallbackReason == .unsupportedSampling)
+        }
     }
 
     @Test(
