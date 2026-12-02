@@ -367,7 +367,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
-        if drafter.requiresPromptPrefill || continuationToResume != nil {
+        let preservesChunking =
+            (mainModel as? any MTPExactVerifyLimitModel)?.supportsChunkedPromptPrefill ?? false
+        if (drafter.requiresPromptPrefill || continuationToResume != nil) && !preservesChunking {
             // The target must expose one hidden row per prompt token so a
             // private MTP cache can be filled or resumed over the suffix.
             // Until model-specific chunk aggregation is available, use the

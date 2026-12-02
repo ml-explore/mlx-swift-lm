@@ -150,6 +150,14 @@ public protocol MTPExactVerifyLimitModel {
     /// The most positions the next verify can write into `cache` with every row exact, or `nil`
     /// for no limit.
     func exactVerifyPositions(remainingIn cache: [KVCache]) -> Int?
+
+    /// Whether the target's `prepare(_:cache:state:prefill:)` already aggregates per-token drafter
+    /// features across prefill chunks so the iterator can keep the caller's chunking schedule.
+    var supportsChunkedPromptPrefill: Bool { get }
+}
+
+extension MTPExactVerifyLimitModel {
+    public var supportsChunkedPromptPrefill: Bool { false }
 }
 
 /// Per-stream state for MTP drafters that need their own transient storage.

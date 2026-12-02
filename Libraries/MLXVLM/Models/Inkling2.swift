@@ -2452,6 +2452,8 @@ extension Inkling2: LoRAModel {
 /// the ring as stored. So a verify spans at most ``inkling2SharedExpertRows`` positions and ends
 /// where the narrowest window does, and decoding goes on one token at a time after it.
 extension Inkling2: MTPExactVerifyLimitModel {
+    public var supportsChunkedPromptPrefill: Bool { true }
+
     public func exactVerifyPositions(remainingIn cache: [KVCache]) -> Int? {
         // Off the GPU or in float32 a verify runs the chunk path, whose rows were never exact.
         guard Device.defaultDevice().deviceType == .gpu,
