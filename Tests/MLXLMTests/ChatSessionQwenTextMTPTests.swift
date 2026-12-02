@@ -90,7 +90,36 @@ struct ChatSessionQwenTextMTPTests {
         #expect(greedyResult.info.speculativeDecodingFallbackReason == nil)
     }
 
-    @Test func outputBudgetCanRejectWarmMTPBeforeGeneration() async throws {
+    @Test func modelContainerHonorsPrefillLimitWithoutChatSession() async throws {
+        enum Rejected: Error, Equatable { case limit }
+        let container = ModelContainer(context: makeModelContext())
+        let calls = OSAllocatedUnfairLock(initialState: [[Int]]())
+        var parameters = GenerateParameters(maxTokens: 4, temperature: 0)
+        parameters.prefill.outputLimit = { cached, incoming in
+            calls.withLock { $0.append([cached, incoming]) }
+            throw Rejected.limit
+        }
+        await #expect(throws: Rejected.limit) {
+            try await container.generate(
+                input: LMInput(tokens: MLXArray([Int32(7)])),
+                parameters: parameters)
+        }
+        #expect(calls.withLock { $0 } == [[0, 1]])
+
+        parameters.prefill.outputLimit = { _, _ in 2 }
+        let stream = try await container.generate(
+            input: LMInput(tokens: MLXArray([Int32(7)])),
+            parameters: parameters)
+        var completion: GenerateCompletionInfo?
+        for await event in stream {
+            if let info = event.info { completion = info }
+        }
+        let info = try #require(completion)
+        #expect(info.generationTokenCount == 2)
+        #expect(info.stopReason == .length)
+    }
+
+    @Test func prefillLimitCanRejectWarmMTPBeforeGeneration() async throws {
         enum Rejected: Error, Equatable { case budget }
         let session = ChatSession(
             makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
@@ -98,7 +127,7 @@ struct ChatSessionQwenTextMTPTests {
         let first = try await collect(session.streamDetails(to: "a"))
         #expect((first.info.proposedDraftTokens ?? 0) > 0)
         let measured = OSAllocatedUnfairLock(initialState: [Int]())
-        session.outputTokenBudget = { cached, prefill in
+        session.generateParameters.prefill.outputLimit = { cached, prefill in
             measured.withLock { $0 = [cached, prefill] }
             throw Rejected.budget
         }
@@ -114,12 +143,12 @@ struct ChatSessionQwenTextMTPTests {
     }
 
     @Test(arguments: [Float(0), Float(0.1)])
-    func outputBudgetCapsNativeMTPAndSamplingFallback(temperature: Float) async throws {
+    func prefillLimitCapsNativeMTPAndSamplingFallback(temperature: Float) async throws {
         let session = ChatSession(
             makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
             generateParameters: .init(maxTokens: 10, temperature: temperature))
         let measured = OSAllocatedUnfairLock(initialState: [Int]())
-        session.outputTokenBudget = { cached, prefill in
+        session.generateParameters.prefill.outputLimit = { cached, prefill in
             measured.withLock { $0 = [cached, prefill] }
             return 3
         }
@@ -202,10 +231,17 @@ struct ChatSessionQwenTextMTPTests {
             speculativeDecoding: try makeMTPConfiguration(model: QwenStyleMTPDrafter(probe: probe)),
             generateParameters: parameters
         )
+        let calls = OSAllocatedUnfairLock(initialState: [[Int]]())
+        session.generateParameters.prefill.outputLimit = { cached, incoming in
+            calls.withLock { $0.append([cached, incoming]) }
+            return 10
+        }
         let baseline = ChatSession(makeModelContext(), generateParameters: parameters)
 
         let result = try await collect(session.streamDetails(to: "a"))
         let expected = try await collect(baseline.streamDetails(to: "a"))
+        #expect(calls.withLock { $0 } == [[0, result.info.promptTokenCount]])
+        #expect(result.info.generationTokenCount == 4)
         let preparation = try #require(probe.preparations.first)
         let status = try await session.cacheStatus()
 
