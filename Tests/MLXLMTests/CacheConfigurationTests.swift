@@ -280,6 +280,39 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
     #expect(status.layers.allSatisfy { $0.state == .active && $0.resolvedStrategy == .affine })
 }
 
+/// Released callers keep the behaviour they had before `start:` existed.
+@available(*, deprecated)
+private struct LegacyCacheCalls {
+    final class Model: Module, LanguageModel, KVCacheDimensionProvider {
+        let kvHeads = [1, 1]
+
+        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+            inputs
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .tokens(input.text)
+        }
+    }
+
+    static func caches(parameters: GenerateParameters) throws -> [KVCache] {
+        [
+            try makeAttentionKVCache(parameters: parameters),
+            try makeHybridAttentionKVCache(
+                parameters: parameters, slidingWindow: 16, usesSlidingWindow: false),
+        ] + (try Model().newCache(parameters: parameters))
+    }
+}
+
+@available(*, deprecated)
+@Test func deprecatedCacheFactoriesStartDeferred() throws {
+    let caches = try LegacyCacheCalls.caches(parameters: GenerateParameters(kvBits: 4))
+    #expect(caches.count == 4)
+    #expect(caches.allSatisfy { $0 is KVCacheSimple })
+}
+
 @Test func cacheConstructionRejectsInvalidLegacyCapacity() {
     let parameters = GenerateParameters(maxKVSize: 0)
     #expect(throws: KVCacheConfigurationError.invalidCapacity(0)) {
