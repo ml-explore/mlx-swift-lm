@@ -40,6 +40,7 @@ More advanced APIs are available for those that need them, see <doc:using-model>
 - <doc:evaluation>
 - <doc:adding-model>
 - <doc:using-model>
+- <doc:pipeline-parallelism>
 
 ### Models
 

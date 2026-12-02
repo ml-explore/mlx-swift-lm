@@ -286,11 +286,24 @@ public func resolve(
     useLatest: Bool,
     progressHandler: @Sendable @escaping (Progress) -> Void
 ) async throws -> ResolvedModelConfiguration {
+    try await resolve(
+        configuration: configuration, from: downloader, matching: modelDownloadPatterns,
+        useLatest: useLatest, progressHandler: progressHandler)
+}
+
+/// Resolves `configuration`, downloading only the model files that match `modelPatterns`.
+package func resolve(
+    configuration: ModelConfiguration,
+    from downloader: any Downloader,
+    matching modelPatterns: [String],
+    useLatest: Bool,
+    progressHandler: @Sendable @escaping (Progress) -> Void
+) async throws -> ResolvedModelConfiguration {
     let modelDirectory: URL
     switch configuration.id {
     case .id(let id, let revision):
         let subdirectory = try configuration.normalizedModelSubdirectory
-        let patterns = modelDownloadPatterns.map { pattern in
+        let patterns = modelPatterns.map { pattern in
             subdirectory.map { "\($0)/\(pattern)" } ?? pattern
         }
         let repositoryDirectory = try await downloader.download(
