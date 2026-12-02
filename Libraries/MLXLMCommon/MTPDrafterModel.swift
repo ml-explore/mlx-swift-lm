@@ -58,9 +58,9 @@ public protocol MTPDrafterModel: BaseLanguageModel {
 
     /// Whether this drafter is supported only for greedy decoding.
     ///
-    /// Return `false` only when `draftBlock` samples every draft through its `sampler`, one call
-    /// per draft in order, with that draft's `[B, V]` logits. The iterator then verifies sampled
-    /// drafts by speculative sampling against the distributions that call reports.
+    /// A drafter that draws every proposal through the `sampler` it receives,
+    /// or that drafts without drawing, supports sampled decoding: the verifier
+    /// keeps its drafts with the probability-ratio rule.
     var requiresGreedySampling: Bool { get }
 
     /// Validate that `target` provides the architecture-specific state and
