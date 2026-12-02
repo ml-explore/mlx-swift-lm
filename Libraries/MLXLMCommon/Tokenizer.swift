@@ -22,12 +22,11 @@ public protocol Tokenizer: Sendable {
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int]
+}
 
+/// A tokenizer that can render a caller-supplied Jinja chat template in place of its own.
+public protocol ChatTemplateRendering: Tokenizer {
     /// Renders `chatTemplate`, a Jinja chat template, in place of the tokenizer's own.
-    ///
-    /// The default throws ``TokenizerError/missingChatTemplate``: a tokenizer
-    /// without a template engine cannot render a template it is given, and
-    /// rendering its own instead would silently drop the one asked for.
     func applyChatTemplate(
         messages: [[String: any Sendable]],
         chatTemplate: String,
@@ -72,16 +71,10 @@ extension Tokenizer {
         try applyChatTemplate(messages: messages, tools: tools, additionalContext: nil)
     }
 
-    public func applyChatTemplate(
-        messages: [[String: any Sendable]],
-        chatTemplate: String,
-        tools: [[String: any Sendable]]?,
-        additionalContext: [String: any Sendable]?
-    ) throws -> [Int] {
-        throw TokenizerError.missingChatTemplate
-    }
-
     /// Renders `chatTemplate` when it is set, otherwise the tokenizer's own template.
+    ///
+    /// Throws ``TokenizerError/missingChatTemplate`` when `chatTemplate` is set on a tokenizer
+    /// that does not conform to ``ChatTemplateRendering``.
     package func applyChatTemplate(
         messages: [[String: any Sendable]],
         overridingTemplate chatTemplate: String?,
@@ -89,7 +82,10 @@ extension Tokenizer {
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
         if let chatTemplate {
-            return try applyChatTemplate(
+            guard let renderer = self as? any ChatTemplateRendering else {
+                throw TokenizerError.missingChatTemplate
+            }
+            return try renderer.applyChatTemplate(
                 messages: messages, chatTemplate: chatTemplate, tools: tools,
                 additionalContext: additionalContext)
         }

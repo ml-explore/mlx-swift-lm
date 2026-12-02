@@ -165,8 +165,8 @@ public struct ModelConfiguration: Sendable {
     /// `nil` uses the model's own template where it replaces the checkpoint's
     /// (`ChatConventionsProviding.chatTemplate(replacingTemplateIn:)`), then
     /// the checkpoint's. Models loaded by `LLMModelFactory` honor it. The
-    /// tokenizer must be able to render a template it is given, as the
-    /// swift-transformers integration does; one that cannot throws
+    /// tokenizer must conform to ``ChatTemplateRendering``, as the
+    /// swift-transformers integration does; one that does not throws
     /// ``TokenizerError/missingChatTemplate``.
     public var chatTemplate: String? = nil
 

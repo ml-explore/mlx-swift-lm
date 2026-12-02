@@ -13,7 +13,7 @@ struct ChatTemplateOverrideTests {
     private static let dir = URL(fileURLWithPath: "/tmp/chat-template-tests-fixture")
 
     /// Returns `[0]` for its own template and `[1]` for a template it is given.
-    private struct RecordingTokenizer: Tokenizer {
+    private struct RecordingTokenizer: ChatTemplateRendering {
         let rendersGivenTemplates: Bool
 
         func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
