@@ -573,23 +573,16 @@ public final class Raon1DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     }
 }
 
-/// Registers the DFlash2 drafter that Raon-1 mini checkpoints carry in `dflash2/`.
-public enum Raon1DFlash2Registration {
-    public static func register() async {
-        await MTPDrafterTypeRegistry.shared.registerModelType(
-            "qwen3",
-            matches: { data in
-                guard
-                    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                    let architectures = object["architectures"] as? [String]
-                else { return false }
-                return architectures.contains("DFlash2DraftModel")
-            },
-            creator: { data in
-                let configuration = try JSONDecoder.json5().decode(
-                    Raon1DFlash2Configuration.self, from: data)
-                try configuration.validateModelConfiguration()
-                return Raon1DFlash2DraftModel(configuration)
-            })
+extension Raon1DFlash2DraftModel: MTPDrafterArchitecture {
+    /// The DFlash2 checkpoint in a Raon-1 mini's `dflash2/` declares the `model_type` of Qwen3
+    /// language models.
+    public static let modelTypes = ["qwen3"]
+    public static let architecture: String? = "DFlash2DraftModel"
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        let configuration = try JSONDecoder.json5().decode(
+            Raon1DFlash2Configuration.self, from: configuration)
+        try configuration.validateModelConfiguration()
+        self.init(configuration)
     }
 }
