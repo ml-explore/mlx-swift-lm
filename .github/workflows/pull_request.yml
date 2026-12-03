@@ -137,13 +137,54 @@ jobs:
           xcodebuild build-for-testing -skipPackagePluginValidation -scheme mlx-swift-lm-Package -destination 'platform=macOS'
 
       - name: Run Tests (Xcode, macOS)
-        shell: sh
+        shell: bash
+        env:
+          TEST_TIMEOUT_SECONDS: 1200
         run: |
           # Keep the result bundle outside the package root. xcodebuild re-resolves
           # the package graph when files there change, and the resolve can crash it.
           rm -rf "$RUNNER_TEMP/MLXSwiftLMTests.xcresult"
+          SAMPLES="$RUNNER_TEMP/hang-samples"
+          rm -rf "$SAMPLES" && mkdir -p "$SAMPLES"
+
           xcodebuild test -skipPackagePluginValidation -scheme mlx-swift-lm-Package \
-            -destination 'platform=macOS' -resultBundlePath "$RUNNER_TEMP/MLXSwiftLMTests.xcresult"
+            -destination 'platform=macOS' -resultBundlePath "$RUNNER_TEMP/MLXSwiftLMTests.xcresult" &
+          XB=$!
+
+          elapsed=0
+          while kill -0 "$XB" 2>/dev/null; do
+            if [ "$elapsed" -ge "$TEST_TIMEOUT_SECONDS" ]; then
+              echo "::error::Tests ran longer than ${TEST_TIMEOUT_SECONDS}s. Sampling, then killing."
+              ps -axo pid,ppid,stat,etime,%cpu,rss,command > "$SAMPLES/ps.txt"
+              cat "$SAMPLES/ps.txt"
+
+              # The test host is xctest (or a test helper); also sample xcodebuild.
+              pids=$( (pgrep -f 'xctest|swiftpm-testing-helper|MLXLMTests'; echo "$XB") | sort -u)
+              for pid in $pids; do
+                [ "$pid" = "$$" ] && continue
+                name=$(basename "$(ps -o comm= -p "$pid")" 2>/dev/null || echo proc)
+                echo "Sampling $pid ($name)"
+                sample "$pid" 10 -file "$SAMPLES/sample-$name-$pid.txt" || true
+              done
+
+              for f in "$SAMPLES"/sample-*.txt; do
+                [ -f "$f" ] || continue
+                echo "::group::$(basename "$f")"
+                cat "$f"
+                echo "::endgroup::"
+              done
+
+              kill -TERM "$XB" 2>/dev/null
+              sleep 30
+              kill -KILL "$XB" 2>/dev/null
+              pkill -KILL -f 'xctest|swiftpm-testing-helper' 2>/dev/null
+              wait "$XB" 2>/dev/null
+              exit 1
+            fi
+            sleep 10
+            elapsed=$((elapsed + 10))
+          done
+          wait "$XB"
 
       - name: Upload test results
         if: failure()
@@ -152,5 +193,6 @@ jobs:
           name: test-results
           path: |
             ${{ runner.temp }}/MLXSwiftLMTests.xcresult
+            ${{ runner.temp }}/hang-samples
             ~/Library/Logs/DiagnosticReports/*
           retention-days: 7
