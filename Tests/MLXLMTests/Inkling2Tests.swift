@@ -956,6 +956,15 @@ struct Inkling2SpeculativeDecodingTests {
         #expect(maxDifference(next, model(tokens[0..., 5...], cache: cache)) < 1e-2)
     }
 
+    @Test("The vision-language drafter registry creates the DSpark draft without registration")
+    func registryCreatesDraft() async throws {
+        let drafter = try await MTPDrafterTypeRegistry.visionLanguage.createModel(
+            configuration: Data(Self.draftJSON.utf8), modelType: "inkling2_loop")
+        #expect(drafter is Inkling2DSparkDraftModel)
+        #expect(await MTPDrafterTypeRegistry.visionLanguage.contains("inkling2"))
+        #expect(await !MTPDrafterTypeRegistry.shared.contains("inkling2_loop"))
+    }
+
     @Test("The DSpark draft runs on the target's features and keeps greedy decoding")
     func draftKeepsGreedy() throws {
         let model = try Inkling2ModelTests.makeModel()
