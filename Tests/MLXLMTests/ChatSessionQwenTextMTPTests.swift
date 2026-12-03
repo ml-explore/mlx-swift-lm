@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 import Testing
+import os
 
 @testable import MLXLMCommon
 
@@ -89,6 +90,88 @@ struct ChatSessionQwenTextMTPTests {
         #expect(greedyResult.info.speculativeDecodingFallbackReason == nil)
     }
 
+    @Test func modelContainerHonorsPrefillLimitWithoutChatSession() async throws {
+        enum Rejected: Error, Equatable { case limit }
+        let container = ModelContainer(context: makeModelContext())
+        let calls = OSAllocatedUnfairLock(initialState: [[Int]]())
+        var parameters = GenerateParameters(maxTokens: 4, temperature: 0)
+        parameters.prefill.outputLimit = { cached, incoming in
+            calls.withLock { $0.append([cached, incoming]) }
+            throw Rejected.limit
+        }
+        await #expect(throws: Rejected.limit) {
+            try await container.generate(
+                input: LMInput(tokens: MLXArray([Int32(7)])),
+                parameters: parameters)
+        }
+        #expect(calls.withLock { $0 } == [[0, 1]])
+
+        parameters.prefill.outputLimit = { _, _ in 2 }
+        let stream = try await container.generate(
+            input: LMInput(tokens: MLXArray([Int32(7)])),
+            parameters: parameters)
+        var completion: GenerateCompletionInfo?
+        for await event in stream {
+            if let info = event.info { completion = info }
+        }
+        let info = try #require(completion)
+        #expect(info.generationTokenCount == 2)
+        #expect(info.stopReason == .length)
+    }
+
+    @Test func prefillLimitCanRejectWarmMTPBeforeGeneration() async throws {
+        enum Rejected: Error, Equatable { case budget }
+        let session = ChatSession(
+            makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
+            generateParameters: .init(maxTokens: 3, temperature: 0))
+        let first = try await collect(session.streamDetails(to: "a"))
+        #expect((first.info.proposedDraftTokens ?? 0) > 0)
+        let measured = OSAllocatedUnfairLock(initialState: [Int]())
+        session.generateParameters.prefill.outputLimit = { cached, prefill in
+            measured.withLock { $0 = [cached, prefill] }
+            throw Rejected.budget
+        }
+        await #expect(throws: Rejected.budget) {
+            for try await _ in session.streamDetails(to: "b") {
+                Issue.record("The rejected prompt emitted a generation event")
+            }
+        }
+        let counts = measured.withLock { $0 }
+        try #require(counts.count == 2)
+        #expect(counts[0] > 0)
+        #expect(counts[1] > 0)
+    }
+
+    @Test(arguments: [Float(0), Float(0.1)])
+    func prefillLimitCapsNativeMTPAndSamplingFallback(temperature: Float) async throws {
+        let session = ChatSession(
+            makeModelContext(), speculativeDecoding: try makeMTPConfiguration(),
+            generateParameters: .init(maxTokens: 10, temperature: temperature))
+        let measured = OSAllocatedUnfairLock(initialState: [Int]())
+        session.generateParameters.prefill.outputLimit = { cached, prefill in
+            measured.withLock { $0 = [cached, prefill] }
+            return 3
+        }
+        let cold = try await collect(session.streamDetails(to: "a"))
+        #expect(measured.withLock { $0 } == [0, cold.info.promptTokenCount])
+        #expect(cold.info.generationTokenCount == 3)
+        #expect(cold.info.stopReason == .length)
+        if temperature == 0 {
+            let warm = try await collect(session.streamDetails(to: "b"))
+            #expect(warm.info.cachedPromptTokenCount > 0)
+            #expect(warm.info.speculativeDecodingFallbackReason == nil)
+            #expect((warm.info.proposedDraftTokens ?? 0) > 0)
+            #expect(warm.info.generationTokenCount == 3)
+            #expect(warm.info.stopReason == .length)
+            #expect(
+                measured.withLock { $0 } == [
+                    warm.info.cachedPromptTokenCount, warm.info.promptTokenCount,
+                ])
+        } else {
+            #expect(cold.info.speculativeDecodingFallbackReason == .unsupportedSampling)
+        }
+    }
+
     @Test(
         "MTP observations report every token with active speculation and staging fallback",
         arguments: [false, true])
@@ -148,10 +231,17 @@ struct ChatSessionQwenTextMTPTests {
             speculativeDecoding: try makeMTPConfiguration(model: QwenStyleMTPDrafter(probe: probe)),
             generateParameters: parameters
         )
+        let calls = OSAllocatedUnfairLock(initialState: [[Int]]())
+        session.generateParameters.prefill.outputLimit = { cached, incoming in
+            calls.withLock { $0.append([cached, incoming]) }
+            return 10
+        }
         let baseline = ChatSession(makeModelContext(), generateParameters: parameters)
 
         let result = try await collect(session.streamDetails(to: "a"))
         let expected = try await collect(baseline.streamDetails(to: "a"))
+        #expect(calls.withLock { $0 } == [[0, result.info.promptTokenCount]])
+        #expect(result.info.generationTokenCount == 4)
         let preparation = try #require(probe.preparations.first)
         let status = try await session.cacheStatus()
 

@@ -75,7 +75,9 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         self.model = model
         self.cacheStorage = cacheStorage
         self.prefillStepSize = parameters.prefill.stepSize
-        self.maxTokens = parameters.maxTokens ?? model.diffusionDefaultMaxTokens
+        self.maxTokens = try parameters.prefill.begin(
+            cached: cacheStorage.processedTokenCount, input: input.text,
+            maxTokens: parameters.maxTokens ?? model.diffusionDefaultMaxTokens)
         let resolvedCanvasBounds: (minimum: Int, maximum: Int) =
             switch parameters.diffusion.canvas {
             case .full:
