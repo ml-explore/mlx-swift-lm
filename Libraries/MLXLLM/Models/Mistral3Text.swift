@@ -129,7 +129,7 @@ class Mistral3MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return down(silu(gate(x)) * up(x))
+        return down(swiGLU(gate(x), up(x)))
     }
 }
 

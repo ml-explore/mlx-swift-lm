@@ -88,4 +88,52 @@ final class SwiGLUFusionTests: XCTestCase {
                 "\(gateType)/\(upType): \(mismatch(fused, unfused))")
         }
     }
+
+    func testQwen2MLPIsBitEqualToUnfused() {
+        MLXRandom.seed(2373)
+        for dtype in dtypes {
+            let mlp = Qwen2MLP(dimensions: 64, hiddenDimensions: 128)
+            mlp.update(parameters: mlp.parameters().mapValues { $0.asType(dtype) })
+            quantize(model: mlp, groupSize: 64, bits: 4)
+            let x = MLXRandom.normal([1, 3, 64]).asType(dtype)
+            let fused = mlp(x)
+            let unfused = mlp.down(silu(mlp.gate(x)) * mlp.up(x))
+            eval(fused, unfused)
+            XCTAssertTrue(
+                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+        }
+    }
+
+    func testPhi3SplitGateUpMLPIsBitEqualToUnfused() {
+        MLXRandom.seed(2373)
+        for dtype in dtypes {
+            let mlp = Phi3MLP(dimensions: 64, hiddenDimensions: 128)
+            mlp.update(parameters: mlp.parameters().mapValues { $0.asType(dtype) })
+            quantize(model: mlp, groupSize: 64, bits: 4)
+            let x = MLXRandom.normal([1, 3, 64]).asType(dtype)
+            let fused = mlp(x)
+            let gu = split(mlp.gate_up(x), parts: 2, axis: -1)
+            let unfused = mlp.down(silu(gu[0]) * gu[1])
+            eval(fused, unfused)
+            XCTAssertTrue(
+                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+        }
+    }
+
+    func testSwiGLUInsideOuterCompileIsBitEqual() {
+        MLXRandom.seed(2373)
+        let outer: ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { inputs in
+            [swiGLU(inputs[0], inputs[1])]
+        }
+        for dtype in dtypes {
+            let gate = (MLXRandom.normal([1, 5, 256]) * 6).asType(dtype)
+            let up = (MLXRandom.normal([1, 5, 256]) * 3).asType(dtype)
+            let fused = outer([gate, up])[0]
+            let unfused = silu(gate) * up
+            eval(fused, unfused)
+            XCTAssertEqual(fused.dtype, unfused.dtype)
+            XCTAssertTrue(
+                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+        }
+    }
 }

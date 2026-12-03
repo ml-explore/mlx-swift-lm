@@ -225,7 +225,7 @@ class DeepseekV2MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
