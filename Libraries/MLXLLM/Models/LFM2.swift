@@ -329,7 +329,7 @@ class LFM2MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(compiledSiluProduct(w1(x), w3(x)))
+        w2(swiGLU(w1(x), w3(x)))
     }
 }
 

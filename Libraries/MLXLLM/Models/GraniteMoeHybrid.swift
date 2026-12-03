@@ -347,7 +347,7 @@ class GraniteMoeHybridSharedMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let splits = inputLinear(x).split(parts: 2, axis: -1)
-        return outputLinear(silu(splits[0]) * splits[1])
+        return outputLinear(swiGLU(splits[0], splits[1]))
     }
 }
 
@@ -364,7 +364,7 @@ class GraniteMoeHybridMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 

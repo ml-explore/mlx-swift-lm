@@ -140,7 +140,8 @@ public struct LMInput {
     /// Representation of tokenized input text.
     public struct Text {
 
-        /// input token array
+        /// Input token array. LLM processors produce `[L]`, which LLM models expect. Most VLM
+        /// processors produce `[1, L]`. Slice along the last axis to keep the rank a model expects.
         public let tokens: MLXArray
 
         /// optional mask array

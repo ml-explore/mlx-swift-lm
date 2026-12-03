@@ -565,7 +565,7 @@ public enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -2068,6 +2068,22 @@ extension Qwen35: ModelComponentsProviding {
 
 extension Qwen35: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+extension Qwen35: PreparedInputSplitting {
+
+    /// The vision tower is the Qwen3-VL one, which keeps each image to itself, so the
+    /// split is the Qwen VL one over the placeholders the feature merge replaces.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
+    }
 }
 
 extension Array where Element == THW {
