@@ -1694,7 +1694,7 @@ struct Inkling2CheckpointTests {
         let c = try Self.oqConfiguration().textConfiguration
         let d = c.hiddenSize
         let rows = 2 * 64 + 2 * 32 + 16 + 2
-        let (weight, scales, biases) = MLX.quantized(
+        let (weight, scales, optionalBiases) = MLX.quantized(
             MLXRandom.normal([rows, d]), groupSize: 64, bits: 8)
         let rank = 8
         let down = (0 ..< 4).map { _ in MLXRandom.normal([rank, 2 * d]) }
@@ -1705,7 +1705,7 @@ struct Inkling2CheckpointTests {
         let loopGainForget = stacked(
             zip(gain, forget).map { concatenated([$0.transposed(), $1.transposed()], axis: 1) })
 
-        let biases = try #require(biases)
+        let biases = try #require(optionalBiases)
         let weights = try Inkling2Checkpoint.convertingOQLayout(
             ModelCheckpoint(weights: [
                 "model.layers.0.attn.in_proj.weight": weight,
