@@ -121,7 +121,7 @@ class JambaMLP: Module {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return downProj(silu(gateProj(x)) * upProj(x))
+        return downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 

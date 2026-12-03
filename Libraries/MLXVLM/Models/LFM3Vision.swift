@@ -174,7 +174,7 @@ private final class LFM3VisionMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(silu(w1(x)) * w3(x))
+        w2(swiGLU(w1(x), w3(x)))
     }
 }
 
