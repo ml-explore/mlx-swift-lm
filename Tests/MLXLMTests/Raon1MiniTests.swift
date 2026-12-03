@@ -245,22 +245,25 @@ struct Raon1MiniTests {
         #expect(Self.relativeDrift(actual, expected) < 1e-2)
     }
 
+    @Test("The shared drafter registry creates DFlash2 only for its own qwen3 checkpoints")
+    func dflashRegistersItself() async throws {
+        let configuration = try JSONEncoder().encode(Self.draftConfiguration(streams: 4))
+        let drafter = try await MTPDrafterTypeRegistry.shared.createModel(
+            configuration: configuration, modelType: "qwen3")
+        #expect(drafter is Raon1DFlash2DraftModel)
+
+        let qwen3 = Data(#"{"architectures": ["Qwen3ForCausalLM"]}"#.utf8)
+        #expect(await !MTPDrafterTypeRegistry.shared.contains("qwen3", configuration: qwen3))
+    }
+
     @Test(
         "DFlash2 rejects a suffix and drops undelivered tokens before the next turn",
         arguments: [2, 512]
     )
     func dflashRewindsAfterEarlyStop(prefillStepSize: Int) throws {
         let model = try Self.preparedModel()
-        let draftConfiguration = Raon1DFlash2Configuration(
-            architectures: ["DFlash2DraftModel"], hiddenSize: 256, hiddenLayers: 1,
-            attentionHeads: 2, kvHeads: 1, headDimension: 128, intermediateSize: 128,
-            rmsNormEps: 1e-5, vocabularySize: 64, targetLayerCount: 4,
-            rope: .init(theta: 10_000),
-            dflash: .init(
-                blockSize: 8, maskTokenID: 0, convolutionTaps: 2, convolutionGroupSize: 64,
-                selectorRank: 8, selectorTopK: 1, window: 32,
-                targetLayerIDs: [3], targetStreamsPerLayer: model.configuration.mhcStreams))
-        let drafter = Raon1DFlash2DraftModel(draftConfiguration)
+        let drafter = Raon1DFlash2DraftModel(
+            Self.draftConfiguration(streams: model.configuration.mhcStreams))
         let proposal = Linear(
             weight: MLXArray.zeros([64, 256]),
             bias: (MLXArray(0 ..< 64) .== 7).asType(.float32))
@@ -672,6 +675,18 @@ struct Raon1MiniTests {
     }
 
     /// A tiny bfloat16 model with random parameters, prepared for inference as the factory does.
+    private static func draftConfiguration(streams: Int) -> Raon1DFlash2Configuration {
+        Raon1DFlash2Configuration(
+            architectures: ["DFlash2DraftModel"], hiddenSize: 256, hiddenLayers: 1,
+            attentionHeads: 2, kvHeads: 1, headDimension: 128, intermediateSize: 128,
+            rmsNormEps: 1e-5, vocabularySize: 64, targetLayerCount: 4,
+            rope: .init(theta: 10_000),
+            dflash: .init(
+                blockSize: 8, maskTokenID: 0, convolutionTaps: 2, convolutionGroupSize: 64,
+                selectorRank: 8, selectorTopK: 1, window: 32,
+                targetLayerIDs: [3], targetStreamsPerLayer: streams))
+    }
+
     private static func preparedModel(vocabulary: Int = 64) throws -> Raon1MiniModel {
         let model = Raon1MiniModel(try configuration(vocabulary: vocabulary))
         model.train(false)

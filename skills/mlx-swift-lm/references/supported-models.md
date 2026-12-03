@@ -89,8 +89,8 @@ Set `GenerateParameters.reasoningEffort` to use a native steering level reported
 To turn thinking off, set `enable_thinking: false` in the template context and use `.off`
 for native steering. Changing the effort does not recompute the cached prefix.
 
-The optional `dflash2/` checkpoint supports greedy speculative decoding. Register it with
-`Raon1DFlash2Registration.register()` and load it through `MTPDrafterModelFactory`.
+The optional `dflash2/` checkpoint supports greedy speculative decoding. Load it through
+`MTPDrafterModelFactory`.
 Measure against plain decoding: the speed gain depends on draft acceptance.
 
 Generation uses the full output head by default. Set
