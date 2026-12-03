@@ -419,6 +419,7 @@ final class QwenReasoningHistoryTests: XCTestCase {
         let output: [Int]
         private var index = 0
         var kvHeads: [Int] { [1] }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(output: [Int]) {
             self.output = output

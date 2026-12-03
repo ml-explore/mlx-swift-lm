@@ -14,12 +14,14 @@ public protocol LogitSampler {
     func sample(logits: MLXArray) -> MLXArray
 }
 
-/// A ``LogitSampler`` that can report the distribution it samples from.
+/// A ``LogitSampler`` that reports the distribution it draws from.
 ///
-/// Speculative sampling needs the target and draft distributions, not only their samples, to
-/// accept a draft with probability `min(1, p / q)`.
+/// Speculative decoding needs the distribution, not only the draw, to keep draft tokens with the
+/// probability-ratio rule and to keep the target's output distribution unchanged.
 public protocol LogitDistributionSampler: LogitSampler {
-    /// The float32 log probabilities that ``LogitSampler/sample(logits:)`` draws from.
+    /// The float32 log probabilities `[..., V]` of the tokens
+    /// ``LogitSampler/sample(logits:)`` draws for `logits`, and `-inf` for the tokens it never
+    /// draws.
     func logProbabilities(logits: MLXArray) -> MLXArray
 }
 
@@ -111,7 +113,8 @@ public struct GenerateTokenLogProbability: Sendable, Equatable {
     /// The vocabulary token ID.
     public let token: Int
 
-    /// The token's log probability after logit processing and before sampling.
+    /// The token's log probability before temperature and sampler filters, from the
+    /// logits that ``GenerateParameters/logProbabilitySource`` selects.
     public let logProbability: Float
 
     public init(token: Int, logProbability: Float) {
@@ -122,9 +125,9 @@ public struct GenerateTokenLogProbability: Sendable, Equatable {
 
 /// Log-probability details for one generated token.
 ///
-/// These values match Python MLX-LM's `GenerationResponse.logprobs`: they
-/// normalize the post-processor logits before temperature or sampler filters
-/// are applied.
+/// These values normalize the logits that ``GenerateParameters/logProbabilitySource``
+/// selects, before temperature or sampler filters are applied. The default,
+/// ``LogProbabilitySource/processed``, matches Python MLX-LM's `GenerationResponse.logprobs`.
 public struct GenerateTokenLogProbabilities: Sendable, Equatable {
     /// The token selected by the sampler and its log probability.
     public let chosen: GenerateTokenLogProbability
@@ -150,6 +153,21 @@ public struct GenerateTokenLogProbabilities: Sendable, Equatable {
         self.chosen = chosen
         self.topLogProbabilities = topLogProbabilities
         self.entropy = entropy
+    }
+}
+
+/// The logits that reported log probabilities normalize.
+public enum LogProbabilitySource: Sendable, Hashable {
+    /// The logits after the logit processors, such as penalties and suppressed tokens.
+    case processed
+
+    /// The model's logits, before any logit processor. Penalties change what is
+    /// sampled, not what is reported, so the values show the model's own confidence.
+    case model
+
+    /// The logits to report, of the logits before and after the processors.
+    func logits<Logits>(model: Logits, processed: Logits) -> Logits {
+        self == .model ? model : processed
     }
 }
 
@@ -251,6 +269,9 @@ public struct GenerateParameters: Sendable {
     /// Speculative iterators report the verifier's values for each emitted token.
     public var logProbabilities: Int?
 
+    /// The logits that ``logProbabilities`` reports. See ``LogProbabilitySource``.
+    public var logProbabilitySource: LogProbabilitySource = .processed
+
     /// Optional seed for reproducible sampling. When set, the sampler's RNG
     /// (`TopPSampler` / `CategoricalSampler`) is seeded deterministically, so
     /// the same `(seed, prompt, parameters)` produces the same sampled
@@ -296,6 +317,7 @@ public struct GenerateParameters: Sendable {
         topK: Int = 0,
         minP: Float = 0.0,
         logProbabilities: Int? = nil,
+        logProbabilitySource: LogProbabilitySource = .processed,
         repetitionPenalty: Float? = nil,
         repetitionContextSize: Int = 20,
         presencePenalty: Float? = nil,
@@ -318,6 +340,7 @@ public struct GenerateParameters: Sendable {
         self.topK = topK
         self.minP = minP
         self.logProbabilities = logProbabilities
+        self.logProbabilitySource = logProbabilitySource
         self.repetitionPenalty = repetitionPenalty
         self.repetitionContextSize = repetitionContextSize
         self.presencePenalty = presencePenalty
@@ -557,25 +580,19 @@ public struct TopPSampler: LogitDistributionSampler {
 
     fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
         withRandomState(randomState) {
-            var logprobs = logProbabilities
-
-            // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
-            if let topP {
-                logprobs = applyTopP(logprobs, topP: topP)
-            }
-            if let minP {
-                logprobs = applyMinP(logprobs, minP: minP)
-            }
-            if let topK {
-                logprobs = applyTopK(logprobs, topK: topK)
-            }
-
-            return categorical(logprobs * (1 / temp))
+            categorical(filtered(logProbabilities) * (1 / temp))
         }
     }
 
     public func logProbabilities(logits: MLXArray) -> MLXArray {
-        var logprobs = logSoftmax(logits.asType(.float32))
+        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * (1 / temp))
+    }
+
+    /// The log probabilities with the filtered tokens at `-inf`.
+    private func filtered(_ logProbabilities: MLXArray) -> MLXArray {
+        var logprobs = logProbabilities
+
+        // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
         if let topP {
             logprobs = applyTopP(logprobs, topP: topP)
         }
@@ -585,7 +602,7 @@ public struct TopPSampler: LogitDistributionSampler {
         if let topK {
             logprobs = applyTopK(logprobs, topK: topK)
         }
-        return logSoftmax(logprobs * (1 / temp))
+        return logprobs
     }
 
     /// Keep tokens whose cumulative probability exceeds `1 - topP` (nucleus sampling).
@@ -1014,18 +1031,18 @@ public struct DeferredTokenLogProbabilities {
         return -terms.sum(axis: -1)
     }
 
-    /// Records the log probabilities of tokens sampled from the rows of processed logits.
+    /// Records the log probabilities of tokens, one row of logits per token.
     ///
     /// One batch serves every row and evaluates in the background, so a speculative round
     /// pays one normalization for the tokens it emits, outside its accept loop.
     ///
     /// - Parameters:
     ///   - tokens: The sampled tokens, in emission order, one or more per array.
-    ///   - logits: The processed logits each token was sampled from, one row per token.
+    ///   - logits: The logits to report for each token, one row per token.
     ///   - topK: The candidates to report per token; `nil` records nothing.
     /// - Returns: One value per token, or none when `topK` is `nil`.
     static func recording(
-        _ tokens: [MLXArray], sampledFrom logits: [MLXArray], topK: Int?
+        _ tokens: [MLXArray], from logits: [MLXArray], topK: Int?
     ) -> [DeferredTokenLogProbabilities] {
         guard let topK, !tokens.isEmpty else { return [] }
         let tokens = concatenated(tokens.map { $0.flattened() })
@@ -1153,6 +1170,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
+    let logProbabilitySource: LogProbabilitySource
     private var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
@@ -1247,6 +1265,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.processor = components.logitProcessor(parameters: parameters, model: model)
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+        self.logProbabilitySource = parameters.logProbabilitySource
         self.maxTokens = parameters.maxTokens
 
         self.promptPrefillTime = try measure {
@@ -1283,6 +1302,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.processor = processor
         self.sampler = sampler
         self.logProbabilityTopK = nil
+        self.logProbabilitySource = .processed
         self.maxTokens = maxTokens
 
         self.promptPrefillTime = try measure {
@@ -1397,8 +1417,8 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     mutating func convertToToken(logits: MLXArray) -> MLXArray {
         // process the logits (one hot array of possible tokens)
-        var logits = logits[0..., -1, 0...]
-        logits = processor?.process(logits: logits) ?? logits
+        let modelLogits = logits[0..., -1, 0...]
+        let logits = processor?.process(logits: modelLogits) ?? modelLogits
 
         // Filtered sampling already normalizes logits, so reuse that distribution.
         let y: MLXArray
@@ -1409,7 +1429,10 @@ public struct TokenIterator: TokenIteratorProtocol {
             } else {
                 y = sampler.sample(logits: logits)
             }
-            self.deferredLogProbabilities = distribution.recording(
+            let reported =
+                processor == nil || logProbabilitySource == .processed
+                ? distribution : LogProbabilityDistribution(logits: modelLogits)
+            self.deferredLogProbabilities = reported.recording(
                 token: y, topK: logProbabilityTopK)
         } else {
             self.deferredLogProbabilities = nil
@@ -1461,21 +1484,20 @@ public struct TokenIterator: TokenIteratorProtocol {
             // compute the next state and async eval the next token
             let token = step(previous: previousY)
             y = .init(tokens: token)
-            // Evaluate the cache state together with the token: caches update
-            // through functional ops (concatenation, slice assignment), and an
-            // unevaluated chain of those updates keeps every prior step's
-            // intermediates alive. Python mlx-lm settles cache state the same
-            // way in its generation loop.
-            if let deferredLogProbabilities {
-                asyncEval([token] + cache.flatMap { $0.state } + deferredLogProbabilities.arrays)
-            } else {
-                asyncEval([token] + cache.flatMap { $0.state })
-            }
+            // A step's cache update feeds the next token, so evaluating the token
+            // settles it. Caches can also hold state outside that graph, so the
+            // whole cache state is evaluated with the token on settling steps.
+            // Evaluating it on every step costs up to 3% of decode throughput.
+            let settles = tokenCount % 256 == 0
+            var arrays = [token]
+            if settles { arrays += cache.flatMap { $0.state } }
+            if let deferredLogProbabilities { arrays += deferredLogProbabilities.arrays }
+            asyncEval(arrays)
 
             // Periodically return freed buffers that cannot be reused (odd or
             // monotonically growing sizes accumulate in the pool otherwise).
             // Matches mlx-lm, which also clears on the first token, after prefill.
-            if tokenCount % 256 == 0 {
+            if settles {
                 MLX.Memory.clearCache()
             }
 
@@ -1555,6 +1577,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
+    let logProbabilitySource: LogProbabilitySource
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
@@ -1698,6 +1721,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+        self.logProbabilitySource = parameters.logProbabilitySource
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
 
@@ -1732,8 +1756,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             prefill.progress?(total, total)
         case .logits(let result):
             mainCacheStorage.commitProcessedTokens(inputLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = result.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -1742,7 +1766,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             // prefill-sampled token must be queued here or the stream would
             // silently start at the second generated token.
             pendingTokens.append(token.item(Int.self))
-            recordLogProbabilities(of: [token], sampledFrom: [logits])
+            recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
         }
 
         // Prefill draft model, don't call didSample here -- processor tracks main model's accepted sequence only
@@ -1834,6 +1858,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             mainCacheStorage.commitProcessedTokens(verifyInput.cacheSequenceLength)
         }
         let mainLogits = mainResult.logits
+        let modelLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
         state = mainResult.state
 
         let mainTokens: MLXArray
@@ -1854,7 +1879,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             verifyLogits = concatenated(processed)
         } else {
             // Batch-sample all verify tokens from main model in one operation
-            verifyLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
+            verifyLogits = modelLogits
             mainTokens = sampler.sample(logits: verifyLogits)
         }
 
@@ -1879,7 +1904,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         processor?.didSample(token: finalToken)
         pendingTokens.append(mainTokensList[accepted])
         recordLogProbabilities(
-            of: [mainTokens[0 ... accepted]], sampledFrom: [verifyLogits[0 ... accepted]])
+            of: [mainTokens[0 ... accepted]], model: [modelLogits[0 ... accepted]],
+            processed: [verifyLogits[0 ... accepted]])
         mainCommittedPendingTokenCount = accepted
         // When every draft is accepted the draft cache still trails the main
         // cache by one accepted token; `draftY` carries that token into the
@@ -1937,13 +1963,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: state)
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         state = result.state
-        var logits = result.logits[0..., -1, 0...]
-        logits = processor?.process(logits: logits) ?? logits
+        let modelLogits = result.logits[0..., -1, 0...]
+        let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)
         pendingTokens.append(token.item(Int.self))
-        recordLogProbabilities(of: [token], sampledFrom: [logits])
+        recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
         mainCommittedPendingTokenCount = 0
         draftCommittedPendingTokenCount = 0
         y = .init(tokens: token)
@@ -1952,10 +1978,11 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Records the verifier's log probabilities for tokens just queued in `pendingTokens`.
     private mutating func recordLogProbabilities(
-        of tokens: [MLXArray], sampledFrom logits: [MLXArray]
+        of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
     ) {
         pendingLogProbabilities += DeferredTokenLogProbabilities.recording(
-            tokens, sampledFrom: logits, topK: logProbabilityTopK)
+            tokens, from: logProbabilitySource.logits(model: model, processed: processed),
+            topK: logProbabilityTopK)
     }
 
     /// Returns the next queued token and makes its log probabilities current.

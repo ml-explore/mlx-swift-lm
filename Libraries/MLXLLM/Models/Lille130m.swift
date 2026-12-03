@@ -106,7 +106,7 @@ final class Lille130mMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let h = norm(x)
-        return down(silu(gate(h)) * up(h))
+        return down(swiGLU(gate(h), up(h)))
     }
 }
 
@@ -162,6 +162,7 @@ public final class Lille130mModelInner: Module {
 public final class Lille130mModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     @ModuleInfo(key: "transformer") public var transformer: Lille130mModelInner
     private let configuration: Lille130mConfiguration

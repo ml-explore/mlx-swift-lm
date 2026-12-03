@@ -712,6 +712,7 @@ private class NemotronHBackbone: Module {
 public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     @ModuleInfo(key: "backbone") private var backbone: NemotronHBackbone
     let configuration: NemotronHConfiguration
@@ -761,7 +762,7 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
             case .mamba:
                 return MambaCache()
             case .attention:
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             case .mlp, .moe:
                 return nil  // No cache needed for MLP/MoE layers
             }

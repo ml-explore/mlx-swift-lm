@@ -101,7 +101,7 @@ class Olmo2MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return down(silu(gate(x)) * up(x))
+        return down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -166,6 +166,7 @@ public class Olmo2ModelInner: Module {
 public class Olmo2Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Olmo2ModelInner
     private let tieWordEmbeddings: Bool

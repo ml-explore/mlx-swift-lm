@@ -85,7 +85,7 @@ final class MiniCPMMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -157,6 +157,7 @@ public final class MiniCPMModelInner: Module {
 public final class MiniCPMModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: MiniCPMModelInner
     let configuration: MiniCPMConfiguration

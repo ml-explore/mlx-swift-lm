@@ -132,7 +132,7 @@ class NemotronLabsDiffusionMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return down(silu(gate(x)) * up(x))
+        return down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -254,6 +254,7 @@ public class NemotronLabsDiffusionEncoder: Module {
 public class NemotronLabsDiffusionModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let args: NemotronLabsDiffusionConfiguration
     public let encoder: NemotronLabsDiffusionEncoder

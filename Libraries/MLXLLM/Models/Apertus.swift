@@ -333,6 +333,7 @@ public class ApertusModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let model: ApertusModelInner
     private let tieWordEmbeddings: Bool

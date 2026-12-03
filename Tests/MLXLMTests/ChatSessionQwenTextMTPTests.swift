@@ -951,13 +951,16 @@ private struct ToolRestartMTPInputProcessor: UserInputProcessor {
 private final class MTPStateEmittingTarget: Module, LanguageModel, KVCacheDimensionProvider {
     private let probe: MTPStagingProbe?
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(probe: MTPStagingProbe? = nil) {
         self.probe = probe
     }
 
     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        guard let probe else { return try [makeAttentionKVCache(parameters: parameters)] }
+        guard let probe else {
+            return try [makeAttentionKVCache(parameters: parameters, start: .deferred)]
+        }
         if probe.cacheCreationCount > 0 {
             let cache = SpeculativeStagingCache()
             cache.refusesSpeculativeStaging = probe.cache.refusesSpeculativeStaging

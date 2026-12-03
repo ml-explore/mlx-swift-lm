@@ -113,7 +113,7 @@ class Phi3MLP: Module, UnaryLayer {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let gu = split(gate_up(x), parts: 2, axis: -1)
-        return down(silu(gu[0]) * gu[1])
+        return down(swiGLU(gu[0], gu[1]))
     }
 }
 
@@ -184,6 +184,7 @@ public class Phi3Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Phi3ModelInner
     private let args: Phi3Configuration

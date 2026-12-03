@@ -151,6 +151,7 @@ public class Starcoder2ModelInner: Module {
 public class Starcoder2Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let tieWordEmbeddings: Bool
     public let model: Starcoder2ModelInner

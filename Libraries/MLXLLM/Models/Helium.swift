@@ -91,7 +91,7 @@ class HeliumMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // swiglu(gate, up) = silu(gate) * up
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -156,6 +156,7 @@ public class HeliumModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: HeliumModelInner
     let configuration: HeliumConfiguration

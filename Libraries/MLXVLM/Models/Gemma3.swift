@@ -400,6 +400,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
 
     let config: Gemma3TextConfiguration
     var kvHeads: [Int]
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma3TextConfiguration) {
         self.config = config
@@ -418,7 +419,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
         return try (0 ..< config.hiddenLayers).map { i in
             let isGlobalLayer = (i % slidingWindowPattern == slidingWindowPattern - 1)
             if isGlobalLayer {
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             } else {
                 return try makeSlidingWindowKVCache(
                     parameters: parameters, window: slidingWindow)
@@ -926,6 +927,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// Create cache with proper types for each layer
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {

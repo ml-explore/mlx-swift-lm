@@ -176,7 +176,7 @@ class BailingMoeMLP: Module, UnaryLayer {
         _up.wrappedValue = Linear(args.hiddenSize, inter, bias: args.useBias)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray { down(silu(gate(x)) * up(x)) }
+    func callAsFunction(_ x: MLXArray) -> MLXArray { down(swiGLU(gate(x), up(x))) }
 }
 
 class BailingMoeGate: Module, UnaryLayer {
@@ -334,6 +334,7 @@ public class BailingMoeModelInner: Module {
 public class BailingMoeModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let model: BailingMoeModelInner
     let configuration: BailingMoeConfiguration
     @ModuleInfo(key: "lm_head") var lmHead: Linear?

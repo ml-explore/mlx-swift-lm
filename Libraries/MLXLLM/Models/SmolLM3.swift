@@ -104,8 +104,7 @@ class SmolLM3MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let activation = silu(gate(x))
-        return down(activation * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -170,6 +169,7 @@ public class SmolLM3ModelInner: Module {
 public class SmolLM3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: SmolLM3ModelInner
     let configuration: SmolLM3Configuration

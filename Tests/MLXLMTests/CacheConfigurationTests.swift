@@ -13,9 +13,11 @@ import Testing
 /// Minimal model that uses the default ``KVCacheDimensionProvider`` cache path.
 private final class DummyModel: Module, LanguageModel, KVCacheDimensionProvider {
     let kvHeads: [Int]
+    let kvCacheStart: KVCacheStart
 
-    init(layers: Int = 4) {
+    init(layers: Int = 4, headDim: Int? = nil) {
         self.kvHeads = Array(repeating: 1, count: layers)
+        self.kvCacheStart = headDim.map { .compressed(headDim: $0) } ?? .deferred
         super.init()
     }
 
@@ -182,29 +184,139 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
 @Test func makeAttentionKVCacheHonorsMaxKVSize() throws {
     var parameters = GenerateParameters()
     parameters.maxKVSize = 64
-    let limited = try makeAttentionKVCache(parameters: parameters)
+    let limited = try makeAttentionKVCache(parameters: parameters, start: .deferred)
     #expect(limited is RotatingKVCache)
     #expect(limited.maxSize == 64)
     if let rotating = limited as? RotatingKVCache {
         #expect(rotating.keepCount == 4)
     }
 
-    let unbounded = try makeAttentionKVCache(parameters: nil)
+    let unbounded = try makeAttentionKVCache(parameters: nil, start: .deferred)
     #expect(unbounded is KVCacheSimple)
 }
 
 @Test func makeAttentionKVCacheClampsKeepForTinyLimit() throws {
     let parameters = GenerateParameters(maxKVSize: 1)
     let cache = try #require(
-        makeAttentionKVCache(parameters: parameters) as? RotatingKVCache)
+        makeAttentionKVCache(parameters: parameters, start: .deferred) as? RotatingKVCache)
     #expect(cache.maxSize == 1)
     #expect(cache.keepCount == 0)
+}
+
+@Test func makeAttentionKVCacheStartsCompressedWhenHeadDimIsKnown() throws {
+    let fourBit = GenerateParameters(kvBits: 4, kvGroupSize: 64)
+
+    let quantized = try #require(
+        makeAttentionKVCache(parameters: fourBit, start: .compressed(headDim: 128))
+            as? QuantizedKVCache)
+    #expect(quantized.bits == 4)
+    #expect(quantized.groupSize == 64)
+    #expect(quantized.offset == 0)
+
+    // The group size follows the head dimension, as dynamic conversion does.
+    let narrow = try #require(
+        makeAttentionKVCache(parameters: fourBit, start: .compressed(headDim: 96))
+            as? QuantizedKVCache)
+    #expect(narrow.groupSize == 32)
+
+    // Deferred starts and unsupported head dimensions keep the dynamic path.
+    #expect(try makeAttentionKVCache(parameters: fourBit, start: .deferred) is KVCacheSimple)
+    #expect(
+        try makeAttentionKVCache(parameters: fourBit, start: .compressed(headDim: 80))
+            is KVCacheSimple)
+
+    // A later compression start and full precision stay simple; capacity still wins.
+    let deferred = GenerateParameters(kvBits: 4, quantizedKVStart: 256)
+    #expect(
+        try makeAttentionKVCache(parameters: deferred, start: .compressed(headDim: 128))
+            is KVCacheSimple)
+    #expect(
+        try makeAttentionKVCache(parameters: nil, start: .compressed(headDim: 128)) is KVCacheSimple
+    )
+    let bounded = GenerateParameters(maxKVSize: 64, kvBits: 4)
+    #expect(
+        try makeAttentionKVCache(parameters: bounded, start: .compressed(headDim: 128))
+            is RotatingKVCache)
+}
+
+@Test func makeAttentionKVCacheStartsCompressedForTypedStrategies() throws {
+    var parameters = GenerateParameters()
+    parameters.kvCache = KVCacheConfiguration(strategy: .affine(.eightBit))
+    let affine = try #require(
+        makeAttentionKVCache(parameters: parameters, start: .compressed(headDim: 64))
+            as? QuantizedKVCache)
+    #expect(affine.bits == 8)
+
+    parameters.kvCache = KVCacheConfiguration(
+        strategy: .varianceNormalized(try .init(keyBits: 4, valueBits: 2, tileSize: 32)))
+    let varn = try #require(
+        makeAttentionKVCache(parameters: parameters, start: .compressed(headDim: 128))
+            as? VarianceNormalizedKVCache)
+    #expect(varn.tileSize == 32)
+    #expect(varn.keyBits == 4)
+    #expect(varn.valueBits == 2)
+    #expect(
+        try makeAttentionKVCache(parameters: parameters, start: .compressed(headDim: 96))
+            is KVCacheSimple)
+
+    // TurboQuant protects boundary layers by position, so it still converts dynamically.
+    parameters.kvCache = KVCacheConfiguration(
+        strategy: .turboQuant(try .init(keyPrecision: .fourBit, valuePrecision: .fourBit)))
+    #expect(
+        try makeAttentionKVCache(parameters: parameters, start: .compressed(headDim: 128))
+            is KVCacheSimple)
+}
+
+@Test func dimensionProviderHeadDimReportsCompressionActiveWhenPlanned() throws {
+    let parameters = GenerateParameters(kvBits: 4)
+    let unknown = DummyModel(layers: 2)
+    #expect(try unknown.newCache(parameters: parameters).allSatisfy { $0 is KVCacheSimple })
+    #expect(try unknown.cacheStatus(parameters: parameters).pendingLayerCount == 2)
+
+    let known = DummyModel(layers: 2, headDim: 64)
+    #expect(try known.newCache(parameters: parameters).allSatisfy { $0 is QuantizedKVCache })
+    let status = try known.cacheStatus(parameters: parameters)
+    #expect(status.pendingLayerCount == 0)
+    #expect(status.layers.allSatisfy { $0.state == .active && $0.resolvedStrategy == .affine })
+}
+
+/// Released callers keep the behaviour they had before `start:` existed.
+@available(*, deprecated)
+private struct LegacyCacheCalls {
+    final class Model: Module, LanguageModel, KVCacheDimensionProvider {
+        let kvHeads = [1, 1]
+
+        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+            inputs
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .tokens(input.text)
+        }
+    }
+
+    static func caches(parameters: GenerateParameters) throws -> [KVCache] {
+        [
+            try makeAttentionKVCache(parameters: parameters),
+            try makeHybridAttentionKVCache(
+                parameters: parameters, slidingWindow: 16, usesSlidingWindow: false),
+        ] + (try Model().newCache(parameters: parameters))
+    }
+}
+
+@available(*, deprecated)
+@Test func deprecatedCacheFactoriesStartDeferred() throws {
+    let caches = try LegacyCacheCalls.caches(parameters: GenerateParameters(kvBits: 4))
+    #expect(caches.count == 4)
+    #expect(caches.allSatisfy { $0 is KVCacheSimple })
 }
 
 @Test func cacheConstructionRejectsInvalidLegacyCapacity() {
     let parameters = GenerateParameters(maxKVSize: 0)
     #expect(throws: KVCacheConfigurationError.invalidCapacity(0)) {
-        try makeAttentionKVCache(parameters: parameters)
+        try makeAttentionKVCache(parameters: parameters, start: .deferred)
     }
     let model = DummyModel()
     #expect(throws: KVCacheConfigurationError.invalidCapacity(0)) {
@@ -228,7 +340,7 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
     let sliding = try makeHybridAttentionKVCache(
         parameters: parameters,
         slidingWindow: 512,
-        usesSlidingWindow: true
+        usesSlidingWindow: true, start: .deferred
     )
     #expect(sliding is RotatingKVCache)
     #expect(sliding.maxSize == 512)
@@ -236,7 +348,7 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
     let cappedSliding = try makeHybridAttentionKVCache(
         parameters: parameters,
         slidingWindow: 8192,
-        usesSlidingWindow: true
+        usesSlidingWindow: true, start: .deferred
     )
     #expect(cappedSliding is RotatingKVCache)
     #expect(cappedSliding.maxSize == 4096)
@@ -244,7 +356,7 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
     let full = try makeHybridAttentionKVCache(
         parameters: parameters,
         slidingWindow: 512,
-        usesSlidingWindow: false
+        usesSlidingWindow: false, start: .deferred
     )
     #expect(full is RotatingKVCache)
     #expect(full.maxSize == 4096)
@@ -260,7 +372,7 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
         makeHybridAttentionKVCache(
             parameters: parameters,
             slidingWindow: 512,
-            usesSlidingWindow: true
+            usesSlidingWindow: true, start: .deferred
         ) as? RotatingKVCache)
     #expect(sliding.maxSize == 512)
     #expect(sliding.keepCount == 0)
@@ -270,7 +382,7 @@ private func legacyStatus(cache: [KVCache], maxKVSize: Int) throws -> KVCacheSta
         makeHybridAttentionKVCache(
             parameters: parameters,
             slidingWindow: 512,
-            usesSlidingWindow: false
+            usesSlidingWindow: false, start: .deferred
         ) as? RotatingKVCache)
     #expect(full.maxSize == 64)
     #expect(full.keepCount == 3)

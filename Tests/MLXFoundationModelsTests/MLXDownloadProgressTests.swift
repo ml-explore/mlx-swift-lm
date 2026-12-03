@@ -210,6 +210,7 @@ private func waitForSharedProgress(toSatisfy condition: @MainActor () -> Bool) a
 /// fixed zero array whose dimensions mean nothing.
 private final class StubLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput, cache: [KVCache], state _: LMOutput.State?, prefill _: PrefillParameters

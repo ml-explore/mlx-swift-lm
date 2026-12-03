@@ -27,17 +27,20 @@ public struct LFM3Configuration: Codable, Sendable {
         package let ropeType: String
         package let ropeTheta: Float
         package let partialRotaryFactor: Float
+        package let factor: Float
 
         enum CodingKeys: String, CodingKey {
             case ropeType = "rope_type"
             case ropeTheta = "rope_theta"
             case partialRotaryFactor = "partial_rotary_factor"
+            case factor
         }
 
         init(ropeTheta: Float, partialRotaryFactor: Float = 1.0) {
             self.ropeType = "default"
             self.ropeTheta = ropeTheta
             self.partialRotaryFactor = partialRotaryFactor
+            self.factor = 1.0
         }
 
         package init(from decoder: Decoder) throws {
@@ -47,6 +50,10 @@ public struct LFM3Configuration: Codable, Sendable {
             self.ropeTheta = try container.decode(Float.self, forKey: .ropeTheta)
             self.partialRotaryFactor =
                 try container.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? 1.0
+            // Neither the reference nor transformers reads factor for "default".
+            self.factor =
+                ropeType == "proportional"
+                ? try container.decodeIfPresent(Float.self, forKey: .factor) ?? 1.0 : 1.0
         }
     }
 
@@ -186,19 +193,20 @@ public struct LFM3Configuration: Codable, Sendable {
                     forKey: .ropeParameters, in: container,
                     debugDescription: "rope_parameters has no entry for \(layerType.rawValue)")
             }
-            // Scaled RoPE types are not ported; running them as default would be wrong.
-            guard rope.ropeType == "default" else {
+            // Other RoPE types are not ported; running them as default would be wrong.
+            guard rope.ropeType == "default" || rope.ropeType == "proportional" else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .ropeParameters, in: container,
                     debugDescription: "Unsupported LFM3 rope_type '\(rope.ropeType)'")
             }
             guard rope.ropeTheta.isFinite, rope.ropeTheta > 0,
-                rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor)
+                rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor),
+                rope.factor.isFinite, rope.factor > 0
             else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .ropeParameters, in: container,
                     debugDescription:
-                        "LFM3 requires finite positive rope_theta and partial_rotary_factor in [0, 1]"
+                        "LFM3 requires finite positive rope_theta and factor, and partial_rotary_factor in [0, 1]"
                 )
             }
         }
@@ -242,12 +250,14 @@ class LFM3Attention: Module {
         // full-head frequencies, which is what ProportionalRoPE does. RoPE(dimensions:)
         // would rotate a contiguous prefix with different frequencies instead.
         let rope = args.ropeParameters[layerType.rawValue]!
-        if rope.partialRotaryFactor < 1 {
+        // As in the reference, "default" + partial rotates like transformers' "proportional".
+        if rope.ropeType == "proportional" || rope.partialRotaryFactor < 1 {
             self.rope = initializeRope(
                 dims: headDim, base: rope.ropeTheta, traditional: false,
                 scalingConfig: [
                     "type": .string("proportional"),
                     "partial_rotary_factor": .float(rope.partialRotaryFactor),
+                    "factor": .float(rope.factor),
                 ],
                 maxPositionEmbeddings: nil)
         } else {
@@ -519,8 +529,37 @@ public class LFM3ModelInner: Module {
                 try makeHybridAttentionKVCache(
                     parameters: parameters,
                     slidingWindow: args.slidingWindow,
-                    usesSlidingWindow: layerType == .slidingAttention)
+                    usesSlidingWindow: layerType == .slidingAttention, start: .deferred)
             }
         }
+    }
+}
+
+extension LFM3ModelInner {
+    package static func validate(tokenizer: any Tokenizer) throws {
+        guard tokenizer.convertTokenToId("<|startoftext|>") == 124894,
+            tokenizer.convertTokenToId(".reduce") == 96744
+        else { return }
+        // Probe vocabulary entries affected by ignore_merges and code-point splitting.
+        for (text, pieces) in [
+            (".reduce", [".reduce"]), ("line.\r\nThis", ["line", ".čĊ", "This"]),
+        ] {
+            let expected = pieces.compactMap { tokenizer.convertTokenToId($0) }
+            guard expected.count == pieces.count,
+                !expected.contains(where: { $0 == tokenizer.unknownTokenId })
+            else { continue }
+            guard tokenizer.encode(text: text, addSpecialTokens: false) == expected else {
+                throw LFM3TokenizerError.incompatible
+            }
+        }
+    }
+}
+
+private enum LFM3TokenizerError: LocalizedError {
+    case incompatible
+
+    var errorDescription: String? {
+        "LFM3 requires a tokenizer that honors BPE ignore_merges and splits regexes by code point. "
+            + "Use a tokenizer containing swift-transformers fixes #397 and #398, or a compatible TokenizerLoader."
     }
 }

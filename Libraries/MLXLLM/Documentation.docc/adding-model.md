@@ -37,6 +37,8 @@ structure something like this:
 public class YourModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
 
     public let kvHeads: [Int]
+    // Use .compressed(headDim:) when every attention layer uses attentionWithCacheUpdate.
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     @ModuleInfo var model: YourModelInner
 

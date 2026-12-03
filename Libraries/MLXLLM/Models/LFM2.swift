@@ -329,7 +329,7 @@ class LFM2MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(compiledSiluProduct(w1(x), w3(x)))
+        w2(swiGLU(w1(x), w3(x)))
     }
 }
 
@@ -476,6 +476,7 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider,
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: LFM2ModelInner
     let configuration: LFM2Configuration

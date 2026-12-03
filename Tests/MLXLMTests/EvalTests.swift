@@ -233,6 +233,40 @@ public class EvalTests: XCTestCase {
         }
     }
 
+    func testModelLogProbabilitiesIgnoreTheLogitProcessors() throws {
+        let model = makeQualityGateLlamaModel()
+        var parameters = GenerateParameters(
+            maxTokens: 3, temperature: 0.6, topK: 1, logProbabilities: 100,
+            repetitionPenalty: 1.3, presencePenalty: 1.2, seed: 42)
+        let prompt = MLXArray([1, 2, 3])
+        var processed = try TokenIterator(
+            input: LMInput(tokens: prompt), model: model, parameters: parameters)
+        parameters.logProbabilitySource = .model
+        var iterator = try TokenIterator(
+            input: LMInput(tokens: prompt), model: model, parameters: parameters)
+        let cache = try model.newCache(parameters: parameters)
+        var previous = prompt
+
+        for _ in 0 ..< 3 {
+            let logits = model(previous[.newAxis, .ellipsis], cache: cache)[0..., -1, 0...]
+            let expected = logSoftmax(logits).asArray(Float.self)
+            let token = try XCTUnwrap(iterator.next())
+            let values = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+
+            XCTAssertEqual(processed.next(), token)
+            XCTAssertNotEqual(processed.lastLogProbabilities?.materialize(), values)
+            XCTAssertEqual(values.chosen.token, token)
+            XCTAssertEqual(values.chosen.logProbability, expected[token], accuracy: 2e-5)
+            for candidate in values.topLogProbabilities {
+                XCTAssertEqual(candidate.logProbability, expected[candidate.token], accuracy: 2e-5)
+            }
+            let expectedEntropy = -expected.reduce(0) { $0 + exp(Double($1)) * Double($1) }
+            XCTAssertEqual(Double(try XCTUnwrap(values.entropy)), expectedEntropy, accuracy: 1e-4)
+
+            previous = MLXArray([token])
+        }
+    }
+
     func testEntropyCoversTheWholeVocabularyAndSkipsMaskedTokens() throws {
         // Six candidates hold half the probability and 50 tokens share the rest. The other
         // 44 tokens are masked, as a grammar would mask them.
@@ -277,13 +311,14 @@ public class EvalTests: XCTestCase {
         let stranger = makeQualityGateLlamaModel(seed: 19)
         let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
 
-        let pairs: [(draft: LlamaModel, repetitionPenalty: Float?)] = [
-            (main, nil), (stranger, nil), (stranger, 1.3),
+        let runs: [(draft: LlamaModel, repetitionPenalty: Float?, source: LogProbabilitySource)] = [
+            (main, nil, .processed), (stranger, nil, .processed), (stranger, 1.3, .processed),
+            (stranger, 1.3, .model),
         ]
-        for (draft, repetitionPenalty) in pairs {
+        for (draft, repetitionPenalty, source) in runs {
             let parameters = GenerateParameters(
                 maxTokens: 12, temperature: 0, logProbabilities: 5,
-                repetitionPenalty: repetitionPenalty)
+                logProbabilitySource: source, repetitionPenalty: repetitionPenalty)
             var plain = try TokenIterator(input: prompt, model: main, parameters: parameters)
             var speculative = try SpeculativeTokenIterator(
                 input: prompt, mainModel: main, draftModel: draft,
@@ -362,7 +397,8 @@ public class EvalTests: XCTestCase {
             temperature: 0)
 
         var cache = try model.newCache(parameters: parameters)
-        XCTAssertTrue(cache.allSatisfy { $0 is KVCacheSimple })
+        // Llama declares its head dimension, so the cache starts variance-normalized.
+        XCTAssertTrue(cache.allSatisfy { $0 is VarianceNormalizedKVCache })
 
         let prompt = MLXArray([1, 2, 3, 4])[.newAxis, .ellipsis]
         let output = model.callAsFunction(prompt, cache: cache)
@@ -370,7 +406,9 @@ public class EvalTests: XCTestCase {
         XCTAssertEqual(output.shape, [1, 4, 100])
 
         let configuration = try XCTUnwrap(parameters.kvCache)
-        _ = try applyKVCacheConfiguration(cache: &cache, configuration: configuration)
+        let result = try applyKVCacheConfiguration(cache: &cache, configuration: configuration)
+        XCTAssertEqual(result.convertedLayerCount, 0)
+        XCTAssertEqual(result.alreadyCompatibleLayerCount, 2)
         XCTAssertTrue(cache.allSatisfy { $0 is VarianceNormalizedKVCache })
 
         let next = MLXArray([5])[.newAxis, .ellipsis]

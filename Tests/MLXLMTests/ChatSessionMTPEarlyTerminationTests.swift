@@ -145,6 +145,7 @@ private struct EarlyTerminationMTPInputProcessor: UserInputProcessor {
 /// 4, which is the prepare-time and all-accepted bonus.
 private final class EarlyTerminationMTPTarget: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput,

@@ -164,7 +164,8 @@ extension ModelLoadingSuite.FoundationModelsToolCallingTests {
 
         let request = makeExecutorRequest(
             transcript: singlePromptTranscript("What's the current weather in Tokyo, Japan?"),
-            enabledTools: [weatherTool()]
+            enabledTools: [weatherTool()],
+            generationOptions: GenerationOptions(samplingMode: reproducibleSampling())
         )
 
         let stream = try await executeResponse(executor, request: request, model: model)

@@ -311,7 +311,8 @@ final class RotatingKVCacheRewindTests: XCTestCase {
             capacity: try .init(maxTokens: 8, preservedPrefixTokens: 2),
             rewind: try .init(maxTokens: 4))
         let cache = try XCTUnwrap(
-            try makeAttentionKVCache(parameters: .init(kvCache: bounded)) as? RotatingKVCache)
+            try makeAttentionKVCache(parameters: .init(kvCache: bounded), start: .deferred)
+                as? RotatingKVCache)
         XCTAssertEqual(cache.rewindCapacity, 4)
         XCTAssertEqual(cache.maxSize, 8)
         XCTAssertEqual(cache.keepCount, 2)
