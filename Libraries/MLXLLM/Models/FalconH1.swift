@@ -560,7 +560,7 @@ class FalconH1MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let y = upProj(x) * silu(gateProj(x))
+        let y = swiGLU(gateProj(x), upProj(x))
         return downProj(y)
     }
 }

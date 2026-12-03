@@ -778,6 +778,55 @@ func testMTPIteratorReportsLogProbabilitiesForEmittedTokens(
     }
 }
 
+/// Raises token 19 close to the planned token without changing which token wins.
+private struct RivalBias: LogitProcessor {
+    func prompt(_ prompt: MLXArray) {}
+    func didSample(token: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray {
+        logits + MLXArray((0 ..< 20).map { $0 == 19 ? Float(95) : 0 })
+    }
+}
+
+@Test(
+    "MTP reports the model's log probabilities before the processors when asked",
+    arguments: [
+        // Sequential verification.
+        ([0, 0, 5, 5, 5, 7, 9], false, Float(0), [5, 5, 5, 7]),
+        // Speculative sampling with a processor that sees each emitted token.
+        ([0, 0, 5, 5, 5, 7, 9], false, Float(0.6), [5, 5, 5, 7]),
+        // Sticky passthrough.
+        ([0, 0, 5, 11, 12], true, Float(0), [5, 11, 12]),
+    ] as [([Int32], Bool, Float, [Int])])
+func testMTPIteratorReportsTheModelLogProbabilities(
+    logitTokens: [Int32], omitDrafterState: Bool, temperature: Float, expected: [Int]
+) throws {
+    for source in [LogProbabilitySource.processed, .model] {
+        let main = MockMainModel(nextLogitTokens: logitTokens)
+        main.omitDrafterState = omitDrafterState
+        var iter = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
+            drafter: MockDrafter(draftedTokenValue: 5), mainCache: nil,
+            parameters: GenerateParameters(
+                maxTokens: expected.count, temperature: temperature, logProbabilities: 2,
+                logProbabilitySource: source, seed: 7),
+            blockSize: 4, components: .init(logitProcessorFactory: { RivalBias() }))
+
+        var tokens = [Int]()
+        for _ in expected.indices {
+            let next = iter.next()
+            let token = try #require(next)
+            tokens.append(token)
+            let values = try #require(iter.lastLogProbabilities).materialize()
+            #expect(values.chosen.token == token)
+            switch source {
+            case .model: #expect(values.chosen.logProbability > -1e-4)
+            case .processed: #expect(values.chosen.logProbability < -1e-3)
+            }
+        }
+        #expect(tokens == expected)
+    }
+}
+
 // MARK: - LogitProcessor emit-only invariant
 
 /// Reference-backed processor proving verifier logic does not rely on an

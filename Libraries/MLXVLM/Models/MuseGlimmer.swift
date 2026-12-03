@@ -371,7 +371,7 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Compiled `silu(gate) * up` — identical arithmetic, one kernel.
-        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
