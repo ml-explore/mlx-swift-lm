@@ -3832,6 +3832,21 @@ public class ChatSessionTests: XCTestCase {
         XCTAssertTrue(vision.isLoaded)
     }
 
+    func testContextCopiesShareEviction() throws {
+        let vision = OnDemandComponent(.vision) { Module() }
+        vision.setSource(
+            .init(urls: [], namespaces: [], perLayerQuantization: nil, prepare: { $0 }))
+        var context = model()
+        context.model = MaskTolerantLanguageModel(context.model, vision: vision)
+        let copy = context
+        _ = try vision.load()
+
+        XCTAssertEqual(copy.evict([.vision, .audio]), [.vision])
+        XCTAssertFalse(vision.isLoaded)
+        XCTAssertTrue(context.evict([.vision]).isEmpty)
+        XCTAssertTrue(model().evict([.vision]).isEmpty)
+    }
+
     private actor EvictingSessionOwner {
         private let session: ChatSession
 

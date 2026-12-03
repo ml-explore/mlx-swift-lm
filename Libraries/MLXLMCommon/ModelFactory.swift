@@ -94,6 +94,18 @@ public struct ModelContext {
     }
 }
 
+extension ModelContext {
+    /// Evict cached on-demand components. Their next use loads them again.
+    ///
+    /// Copies of a context share the model, so eviction applies to every copy and session.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) -> Set<ModelComponent> {
+        (model as? any ModelComponentsProviding)?.evict(components) ?? []
+    }
+}
+
 /// Protocol for code that can load models.
 ///
 /// See concrete implementations in:

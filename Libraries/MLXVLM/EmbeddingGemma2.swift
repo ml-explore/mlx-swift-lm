@@ -673,7 +673,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
     ///
     /// - Returns: The components whose cached modules were evicted.
     @discardableResult
-    public func evict(_ components: Set<ModelComponent>) -> Set<ModelComponent> {
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
         model.evict(components)
     }
 

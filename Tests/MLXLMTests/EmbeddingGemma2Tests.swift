@@ -1009,6 +1009,7 @@ struct EmbeddingGemma2Tests {
         let embedding = try await factory.load(from: directory, using: TestTokenizerLoader())
         #expect(try await embedding.embed([.init(text: "Swift")], task: .document) == [[0, 1]])
         #expect(await embedding.supportedModalities == [.text])
+        #expect(await embedding.evict([.vision, .audio]).isEmpty)
     }
 
     private struct CheckpointDownloader: Downloader {
@@ -1236,7 +1237,8 @@ extension EmbeddingGemma2Tests {
         #expect(
             try await embeddings.embed(
                 .init([.audio(.array(Self.audioSamples))]), task: .document) == audio)
-        #expect(await embeddings.evict([.audio]) == [.audio])
+        let erased: any MultimodalEmbedding = embeddings
+        #expect(await erased.evict([.audio]) == [.audio])
     }
 
     @Test

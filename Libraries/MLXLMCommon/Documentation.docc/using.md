@@ -266,8 +266,9 @@ users keep their evaluated modules, and subsequent use reloads the component.
 Pending loads continue; built-in and excluded components are unchanged.
 Checkpoint files must remain readable and unchanged for reloading.
 
-`MLXEmbedders.EmbedderModelContainer` and
-`MLXVLM.EmbeddingGemma2Embedding` expose the same `evict(_:)` operation.
+``ModelContext``, `MLXEmbedders.EmbedderModelContainer` and every
+`MLXVLM.MultimodalEmbedding` expose the same `evict(_:)` operation. Copies of a
+``ModelContext`` share their model, so eviction applies to all of them.
 Embedding eviction keeps the text model and supported modalities available.
 The shared implementation comes from ``ModelComponentsProviding/evict(_:)``.
 Models that declare on-demand components inherit it, including custom component
