@@ -637,7 +637,10 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let inputIds = input.text.tokens
+        // The language model reads positions off [batch, sequence], so a rank-1
+        // prompt on a warm cache would trap there.
+        let tokens = input.text.tokens
+        let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
 
         var pixelValues: MLXArray?
         var imageFrames: [THW]? = nil

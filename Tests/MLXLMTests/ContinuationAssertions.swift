@@ -109,14 +109,19 @@ struct ContinuationAssertions {
             }
             let noiseFloor = maxAbsDiff(logitsD, logitsF)
 
-            let cacheW = try model.newCache(parameters: nil)
-            let (_, s1) = try prefill(model, t1, cache: cacheW)
-            let (logitsW, _) = try prefill(model, t2, cache: cacheW, state: s1)
+            // [1, L] and [L]: a caller may hand the suffix in either rank.
+            for suffix in [t2, t2[0]] {
+                let cacheW = try model.newCache(parameters: nil)
+                let (_, s1) = try prefill(model, t1, cache: cacheW)
+                let (logitsW, _) = try prefill(model, suffix, cache: cacheW, state: s1)
 
-            XCTAssertLessThanOrEqual(
-                maxAbsDiff(logitsW, logitsF), max(noiseFloor * 10, MatmulPrecision.splitTolerance),
-                "warm continuation diverged from full prefill (noise floor \(noiseFloor))",
-                file: file, line: line)
+                XCTAssertLessThanOrEqual(
+                    maxAbsDiff(logitsW, logitsF),
+                    max(noiseFloor * 10, MatmulPrecision.splitTolerance),
+                    "warm rank-\(suffix.ndim) continuation diverged from full prefill"
+                        + " (noise floor \(noiseFloor))",
+                    file: file, line: line)
+            }
         }
     }
 
@@ -134,14 +139,17 @@ struct ContinuationAssertions {
             let (logitsF, _) = try prefill(
                 model, concatenated([t1, t2], axis: 1), image: image, cache: cacheF)
 
-            let cacheW = try model.newCache(parameters: nil)
-            let (_, s1) = try prefill(model, t1, image: image, cache: cacheW)
-            let (logitsW, _) = try prefill(model, t2, cache: cacheW, state: s1)
+            // [1, L] and [L]: a caller may hand the suffix in either rank.
+            for suffix in [t2, t2[0]] {
+                let cacheW = try model.newCache(parameters: nil)
+                let (_, s1) = try prefill(model, t1, image: image, cache: cacheW)
+                let (logitsW, _) = try prefill(model, suffix, cache: cacheW, state: s1)
 
-            XCTAssertLessThanOrEqual(
-                maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
-                "state-threaded warm continuation diverged from full prefill",
-                file: file, line: line)
+                XCTAssertLessThanOrEqual(
+                    maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
+                    "state-threaded warm rank-\(suffix.ndim) continuation diverged from full prefill",
+                    file: file, line: line)
+            }
         }
     }
 

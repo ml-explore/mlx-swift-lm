@@ -1718,18 +1718,22 @@ public final class ChatSession {
                                 draftKVCache = draftKVCache?.copy()
                             }
 
+                            // Keep the processor's rank, so a warm turn feeds the model the
+                            // shape a cold turn does: [L] for LLMs, [1, L] for most VLMs.
+                            func promptSuffix(from start: Int) -> LMInput {
+                                LMInput(tokens: preparedInput.text.tokens[.ellipsis, start...])
+                            }
+
                             switch decision {
                             case .prefillAll:
                                 break
 
                             case .appendSuffix(let suffixStart, _):
-                                input = LMInput(
-                                    tokens: MLXArray(Array(promptTokenIds[suffixStart...])))
+                                input = promptSuffix(from: suffixStart)
                                 cachedPromptTokenCount = suffixStart
 
                             case .appendSuffixToMain(let suffixStart, _):
-                                input = LMInput(
-                                    tokens: MLXArray(Array(promptTokenIds[suffixStart...])))
+                                input = promptSuffix(from: suffixStart)
                                 cachedPromptTokenCount = suffixStart
                                 // The speculative state does not represent the
                                 // same continuation path. Preserve the authoritative
@@ -1750,19 +1754,11 @@ public final class ChatSession {
                                 .restoreCheckpoint(let prefixLength):
                                 // A declined split was downgraded to `.rebuild` above, so a
                                 // media-carrying rewind always has its model-carved suffix.
-                                input =
-                                    mediaSuffixInput
-                                    ?? LMInput(
-                                        tokens: MLXArray(
-                                            Array(promptTokenIds.dropFirst(prefixLength))))
+                                input = mediaSuffixInput ?? promptSuffix(from: prefixLength)
                                 cachedPromptTokenCount = prefixLength
 
                             case .trimToCommonPrefixMainOnly(let commonPrefixLength, _):
-                                input =
-                                    mediaSuffixInput
-                                    ?? LMInput(
-                                        tokens: MLXArray(
-                                            Array(promptTokenIds.dropFirst(commonPrefixLength))))
+                                input = mediaSuffixInput ?? promptSuffix(from: commonPrefixLength)
                                 cachedPromptTokenCount = commonPrefixLength
                                 draftKVCache = nil
                                 mtpDrafterContinuation = nil

@@ -1004,15 +1004,18 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
         -> PrepareResult
     {
         let inputIds = input.text.tokens
+        // Normalize before routing: a rank-1 prompt on a warm cache must still take
+        // the continuation path, which carries the rope delta in `state`.
+        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
 
         let window = prefill.resolvedStepSize()
-        if inputIds.ndim == 2, inputIds.dim(0) == 1, inputIds.dim(-1) > 0,
-            faCacheOffset(cache) > 0 || inputIds.dim(-1) > window
+        if inputIds2D.dim(0) == 1, inputIds2D.dim(-1) > 0,
+            faCacheOffset(cache) > 0 || inputIds2D.dim(-1) > window
         {
-            return try prepareContinuation(input, cache: cache, state: state, prefill: prefill)
+            return try prepareContinuation(
+                input, inputIds: inputIds2D, cache: cache, state: state, prefill: prefill)
         }
 
-        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
         let (pixels, frames) = gatherVisionInputs(input)
 
         var state = LMOutput.State()
@@ -1039,9 +1042,9 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func prepareContinuation(
-        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        _ input: LMInput, inputIds: MLXArray, cache: [any KVCache], state: LMOutput.State?,
+        prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let inputIds = input.text.tokens
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
