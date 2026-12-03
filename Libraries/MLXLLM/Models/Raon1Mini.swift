@@ -1761,7 +1761,8 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
                 return RewindableGatedDeltaCache(
                     rollbackCapacity: maximumNativeTargetCacheRewind + 1)
             }
-            return try makeAttentionKVCache(parameters: parameters)
+            // MLA stores its latent through `KVCache.update`, so the cache starts at full precision.
+            return try makeAttentionKVCache(parameters: parameters, start: .deferred)
         }
     }
 
