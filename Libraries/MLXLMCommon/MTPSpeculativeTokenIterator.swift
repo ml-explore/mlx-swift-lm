@@ -97,19 +97,28 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
-    /// Sampler handed to ``MTPDrafterModel/draftBlock``: the base sampler,
-    /// wrapped to mask suppressed token IDs when the target has any.
-    /// `draftBlock` receives no ``LogitProcessor``, and an unsuppressed
-    /// draft of a suppressed token would always be rejected by the
-    /// verifier, wasting draft slots.
-    let draftSampler: LogitSampler
-
     /// The draft sampler when the target samples at a nonzero temperature: drafts are then kept
     /// with the probability-ratio rule, and the emitted tokens follow the target's distribution.
     private let proposalSampler: DraftProposalSampler?
 
-    /// The sampler the drafter's own state updates draw with.
-    private var drafterSampler: any LogitSampler { proposalSampler ?? sampler }
+    /// The draft sampler when the target uses a non-distribution sampler (e.g. ``ArgMaxSampler``).
+    private let draftProcessorSampler: DraftProcessorSampler?
+
+    /// Sampler handed to ``MTPDrafterModel/draftBlock`` and stateful drafter updates:
+    /// wraps the base or proposal sampler with a fresh per-round copy of the target's
+    /// non-sequential ``LogitProcessor`` (penalties, suppressed tokens, custom processors).
+    private var draftSampler: any LogitSampler {
+        proposalSampler ?? draftProcessorSampler!
+    }
+
+    /// Refreshes the drafter sampler with an isolated copy of the target's non-sequential
+    /// logit processor so drafts reflect current penalties and suppression without mutating
+    /// the canonical processor or running sequential processors on speculative tokens.
+    private func resetDraftProcessor() {
+        let copy = processor?.removingAll { $0 is any SequentialLogitProcessor }?.copy()
+        proposalSampler?.setProcessor(copy)
+        draftProcessorSampler?.setProcessor(copy)
+    }
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
     public let maxTokens: Int?
@@ -251,24 +260,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
-        // Draft proposals bypass the iterator's processor chain, so suppressed
-        // ids have to be masked at the drafter's own sampler: a proposal the
-        // verifier will always reject is a wasted speculation slot.
-        let suppressor = makeSuppressTokensProcessor(model: mainModel)
         if let distribution = self.sampler as? any LogitDistributionSampler {
             // Separate from the sampler's stream, which draws the first token from the same seed.
-            let proposalSampler = DraftProposalSampler(
-                distribution: distribution, suppressor: suppressor,
+            self.proposalSampler = DraftProposalSampler(
+                distribution: distribution,
                 randomState: parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
                     ?? MLXRandom.RandomState())
-            self.proposalSampler = proposalSampler
-            self.draftSampler = proposalSampler
-        } else if let suppressor {
-            self.proposalSampler = nil
-            self.draftSampler = SuppressTokensSampler(base: self.sampler, suppressor: suppressor)
+            self.draftProcessorSampler = nil
         } else {
             self.proposalSampler = nil
-            self.draftSampler = self.sampler
+            self.draftProcessorSampler = DraftProcessorSampler(base: self.sampler)
         }
 
         self.maxTokens = parameters.maxTokens
@@ -499,6 +500,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
 
             proposalSampler?.discardProposals()
+            resetDraftProcessor()
             let resumed = resumableDrafter.resumeDrafterState(
                 target: mainModel,
                 suffixTokens: input.text.tokens,
@@ -507,7 +509,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: drafterSampler)
+                sampler: draftSampler)
             guard resumed else {
                 switchToPassthrough(
                     reason:
@@ -530,6 +532,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 return
             }
             proposalSampler?.discardProposals()
+            resetDraftProcessor()
             statefulDrafter.prepareDrafterState(
                 target: mainModel,
                 promptTokens: input.text.tokens,
@@ -537,7 +540,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: drafterSampler)
+                sampler: draftSampler)
             drafterState = currentDrafterState
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
@@ -650,6 +653,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         )
 
         let bonusToken = y.tokens
+        resetDraftProcessor()
         let draftTokens: MLXArray
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
@@ -787,6 +791,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             var currentDrafterState = drafterState
         {
             proposalSampler?.discardProposals()
+            resetDraftProcessor()
             statefulDrafter.commitDrafterState(
                 target: mainModel,
                 targetHidden: mainResult.state?[mtpLastHiddenStatesKey] ?? lastHidden,
@@ -795,7 +800,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 finalToken: emittedFinalToken,
                 positionDeltas: mainResult.state?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: drafterSampler)
+                sampler: draftSampler)
             drafterState = currentDrafterState
         }
 
@@ -971,6 +976,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             targetHidden.dim(1) > 0
         {
             proposalSampler?.discardProposals()
+            resetDraftProcessor()
             statefulDrafter.commitDrafterState(
                 target: mainModel,
                 targetHidden: targetHidden,
@@ -979,7 +985,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 finalToken: token,
                 positionDeltas: result.state?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: drafterSampler)
+                sampler: draftSampler)
             drafterState = currentDrafterState
             targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
         } else if maintainingDrafterState,
