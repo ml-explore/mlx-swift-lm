@@ -93,6 +93,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
+    let logProbabilitySource: LogProbabilitySource
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
@@ -249,6 +250,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+        self.logProbabilitySource = parameters.logProbabilitySource
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
         // Draft proposals bypass the iterator's processor chain, so suppressed
@@ -382,8 +384,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // produce the bonus token AND prime drafter state.
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = result.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -404,7 +406,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // equivalent autoregressive run, violating speculative
             // decoding's bit-exact-equivalence-to-greedy guarantee.
             pendingTokens.append(token.item(Int.self))
-            recordLogProbabilities(of: [token], sampledFrom: [logits])
+            recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
 
             // the model reported per-chunk progress; the bonus forward above
             // consumed the remainder of the prompt
@@ -416,8 +418,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // themselves and return logits directly; their `state` here may
             // or may not carry drafter state depending on whether the model
             // override threads it.
-            var logits = prefillResult.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = prefillResult.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -455,8 +457,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // Resample bonus from this forward's logits so the chain stays
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
-                var newLogits = primed.logits[0..., -1, 0...]
-                newLogits = processor?.process(logits: newLogits) ?? newLogits
+                let newModelLogits = primed.logits[0..., -1, 0...]
+                let newLogits = processor?.process(logits: newModelLogits) ?? newModelLogits
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -468,13 +470,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 pendingTokens.append(token.item(Int.self))
                 pendingTokens.append(newToken.item(Int.self))
                 recordLogProbabilities(
-                    of: [token, newToken], sampledFrom: [logits, newLogits])
+                    of: [token, newToken], model: [modelLogits, newModelLogits],
+                    processed: [logits, newLogits])
                 committedPendingTokenCount = 1
             } else {
                 // Prefill state already carried drafter keys; the single
                 // bonus is the input to the first speculateRound.
                 pendingTokens.append(token.item(Int.self))
-                recordLogProbabilities(of: [token], sampledFrom: [logits])
+                recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
             }
         }
 
@@ -711,14 +714,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let emittedFinalToken: MLXArray
         // Other processors can depend on didSample updates between rows.
         if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
-            var logits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let result = batchedGreedyMTPVerification(
                 logits: logits, draftTokens: flatDraftTokens)
             pendingTokens.append(contentsOf: result.tokens)
             accepted = result.accepted
             recordLogProbabilities(
-                of: [MLXArray(result.tokens)], sampledFrom: [logits[0 ..< (accepted + 1)]])
+                of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
         } else if let proposalSampler {
             (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
@@ -761,7 +765,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 emittedLogits.append(logits)
                 finalToken = bonus
             }
-            recordLogProbabilities(of: emittedTokens, sampledFrom: emittedLogits)
+            recordLogProbabilities(
+                of: emittedTokens,
+                model: [mainLogits[0, verifyStart ..< (verifyStart + emittedTokens.count), 0...]],
+                processed: emittedLogits)
             emittedFinalToken = finalToken!
         }
         committedPendingTokenCount = accepted
@@ -877,7 +884,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let tokens = Array(values[..<accepted]) + [values[2 * numDraft + accepted]]
             pendingTokens.append(contentsOf: tokens)
             recordLogProbabilities(
-                of: [MLXArray(tokens)], sampledFrom: [logits[0 ..< (accepted + 1)]])
+                of: [MLXArray(tokens)], model: [rows[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
             return (accepted, finals[accepted ..< (accepted + 1)])
         }
 
@@ -891,7 +899,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             emittedTokens.append(token)
             emittedLogits.append(logits)
         }
-        defer { recordLogProbabilities(of: emittedTokens, sampledFrom: emittedLogits) }
+        defer {
+            recordLogProbabilities(
+                of: emittedTokens, model: [rows[..<emittedTokens.count]], processed: emittedLogits)
+        }
         var accepted = 0
         while true {
             var logits = rows[accepted ..< (accepted + 1)]
@@ -957,8 +968,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-        var logits = result.logits[0..., -1, 0...]
-        logits = processor?.process(logits: logits) ?? logits
+        let modelLogits = result.logits[0..., -1, 0...]
+        let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)
@@ -996,17 +1007,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return (
             tokenInt,
             DeferredTokenLogProbabilities.recording(
-                [token], sampledFrom: [logits], topK: logProbabilityTopK
+                [token], from: [logProbabilitySource.logits(model: modelLogits, processed: logits)],
+                topK: logProbabilityTopK
             ).first
         )
     }
 
     /// Records the verifier's log probabilities for tokens just queued in `pendingTokens`.
     private mutating func recordLogProbabilities(
-        of tokens: [MLXArray], sampledFrom logits: [MLXArray]
+        of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
     ) {
         pendingLogProbabilities += DeferredTokenLogProbabilities.recording(
-            tokens, sampledFrom: logits, topK: logProbabilityTopK)
+            tokens, from: logProbabilitySource.logits(model: model, processed: processed),
+            topK: logProbabilityTopK)
     }
 
     /// Returns the next queued token and makes its log probabilities current.

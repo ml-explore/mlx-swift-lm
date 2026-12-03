@@ -67,12 +67,17 @@ public struct LogProbabilityGenerationTransformer: GenerationTransformer {
     /// Number of top candidates. Values at or below zero report only the chosen token.
     public var topCount: Int
 
-    public init(topCount: Int = 0) {
+    /// The logits the values describe. See ``LogProbabilitySource``.
+    public var source: LogProbabilitySource
+
+    public init(topCount: Int = 0, source: LogProbabilitySource = .processed) {
         self.topCount = topCount
+        self.source = source
     }
 
     public func configure(_ parameters: inout GenerateParameters) {
         parameters.logProbabilities = topCount
+        parameters.logProbabilitySource = source
     }
 
     public func makeHandler(wrapping base: TextToolTokenLoopHandler)
@@ -84,8 +89,10 @@ public struct LogProbabilityGenerationTransformer: GenerationTransformer {
 
 extension GenerationTransformer where Self == LogProbabilityGenerationTransformer {
     /// Observe chosen-token log probabilities and, optionally, the top candidates.
-    public static func logProbabilities(topCount: Int = 0) -> Self {
-        .init(topCount: topCount)
+    public static func logProbabilities(
+        topCount: Int = 0, source: LogProbabilitySource = .processed
+    ) -> Self {
+        .init(topCount: topCount, source: source)
     }
 }
 
