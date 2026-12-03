@@ -925,9 +925,8 @@ public struct Qwen2VLProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: processedImage,
             video: processedVideo)
     }
@@ -1005,15 +1004,18 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
         -> PrepareResult
     {
         let inputIds = input.text.tokens
+        // Normalize before routing: a rank-1 prompt on a warm cache must still take
+        // the continuation path, which carries the rope delta in `state`.
+        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
 
         let window = prefill.resolvedStepSize()
-        if inputIds.ndim == 2, inputIds.dim(0) == 1, inputIds.dim(-1) > 0,
-            faCacheOffset(cache) > 0 || inputIds.dim(-1) > window
+        if inputIds2D.dim(0) == 1, inputIds2D.dim(-1) > 0,
+            faCacheOffset(cache) > 0 || inputIds2D.dim(-1) > window
         {
-            return try prepareContinuation(input, cache: cache, state: state, prefill: prefill)
+            return try prepareContinuation(
+                input, inputIds: inputIds2D, cache: cache, state: state, prefill: prefill)
         }
 
-        let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
         let (pixels, frames) = gatherVisionInputs(input)
 
         var state = LMOutput.State()
@@ -1040,9 +1042,9 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func prepareContinuation(
-        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        _ input: LMInput, inputIds: MLXArray, cache: [any KVCache], state: LMOutput.State?,
+        prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let inputIds = input.text.tokens
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
@@ -1127,6 +1129,19 @@ public class Qwen2VL: Module, VLMModel, KVCacheDimensionProvider {
         )
     }
 
+}
+
+extension Qwen2VL: ModelStateRewinding {
+
+    public func rewoundState(
+        _ state: LMOutput.State, keeping prefix: [Int], dropping dropped: [Int]
+    ) -> LMOutput.State? {
+        QwenVL.rewoundState(
+            state, keeping: prefix, dropping: dropped,
+            imageTokenId: config.baseConfiguration.imageTokenId,
+            videoTokenId: config.baseConfiguration.videoTokenId,
+            key: ropeDeltasKey)
+    }
 }
 
 // MARK: - Configuration
