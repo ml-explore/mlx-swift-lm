@@ -74,6 +74,7 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
     package var outputGateType: String
     package var hiddenAct: String
     package var tieWordEmbeddings: Bool
+    package var mtpNumHiddenLayers: Int = 0
 
     // Derived from `rope_parameters` and `eos_token_id`.
     package var ropeTheta: Float = 0
@@ -120,6 +121,7 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
         case outputGateType = "output_gate_type"
         case hiddenAct = "hidden_act"
         case tieWordEmbeddings = "tie_word_embeddings"
+        case mtpNumHiddenLayers = "mtp_num_hidden_layers"
     }
 
     package init(from decoder: Decoder) throws {
@@ -162,6 +164,7 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
         hiddenAct = try c.decodeIfPresent(String.self, forKey: .hiddenAct) ?? "silu"
         outputGateType = try c.decodeIfPresent(String.self, forKey: .outputGateType) ?? hiddenAct
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
+        mtpNumHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .mtpNumHiddenLayers) ?? 0
 
         layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? []
         if layerTypes.isEmpty {
@@ -888,6 +891,29 @@ private final class Qwen4ExpAttention: Module {
 
 // MARK: - Gated DeltaNet
 
+/// The cache slots after the first `split` tokens of a speculative verify step, which the cache
+/// restores when the step's drafts are rejected.
+private final class Qwen4ExpRecurrentCheckpoint {
+    let split: Int
+    var slots: [Int: MLXArray] = [:]
+
+    init(split: Int) {
+        self.split = split
+    }
+
+    /// The last `n` steps of `x`, the cached steps then the new ones, after `split` new ones.
+    func window(_ x: MLXArray, n: Int) -> MLXArray {
+        contiguous(x[0..., split ..< (split + n)])
+    }
+
+    /// Save the slots on `cache`, before it advances over the step.
+    func save(to cache: ArraysCache) {
+        guard let cache = cache as? MambaCache else { return }
+        cache.saveSpeculativeCheckpoint(
+            states: slots.keys.sorted().map { slots[$0]! }, advancedBy: split)
+    }
+}
+
 /// The last `n` steps of `x`; a right-padded row ends at its length.
 private func keepLast(_ x: MLXArray, n: Int, lengths: MLXArray?) -> MLXArray {
     guard let lengths else {
@@ -974,13 +1000,17 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         }
     }
 
-    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?,
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+    ) -> MLXArray {
         let (out, convState, recurrentState) = forward(
             x, mask: mask, convState: cache?[0], recurrentState: cache?[1],
-            lengths: cache?.currentLengths)
+            lengths: cache?.currentLengths, checkpoint: checkpoint)
         if let cache {
             cache[0] = convState
             cache[1] = recurrentState
+            checkpoint?.save(to: cache)
             cache.advance(x.dim(1))
         }
         return out
@@ -994,32 +1024,38 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         )
     }
 
-    /// The output and the new conv and recurrent states, without a cache.
+    /// The output and the new conv and recurrent states, without a cache. With `checkpoint`,
+    /// also the states after its first tokens.
     func forward(
         _ x: MLXArray, mask: MLXArray?, convState: MLXArray?, recurrentState: MLXArray?,
-        lengths: MLXArray?
+        lengths: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
     ) -> (MLXArray, MLXArray, MLXArray) {
         let B = x.dim(0)
         let S = x.dim(1)
         let projections = [inProjQKV, inProjZ, inProjB, inProjA]
         let projected = inputProjection(x, projections) ?? projections.map { $0(x) }
-        // One token runs the rest of the step in one kernel.
-        if S == 1, mask == nil, lengths == nil, !training, let convState, let recurrentState,
-            qwen4ExpSupportsGatedDeltaNetDecode(
+        // A few tokens run the rest of the step in one kernel.
+        if mask == nil, lengths == nil, !training, let convState, let recurrentState,
+            qwen4ExpSupportsGatedDeltaNet(
                 qkv: projected[0], convState: convState, state: recurrentState,
                 convWeight: conv1d.weight,
                 parameters: [projected[1], projected[2], projected[3], aLog, dtBias, norm.weight],
                 keyHeads: numKeyHeads, valueHeads: numValueHeads, keyHeadDim: keyHeadDim,
                 valueHeadDim: valueHeadDim, sigmoidGate: norm.sigmoidGate)
         {
-            let (y, newConvState, state) = qwen4ExpGatedDeltaNetDecode(
+            let step = qwen4ExpGatedDeltaNet(
                 qkv: projected[0], z: projected[1], b: projected[2], a: projected[3],
                 convState: convState, convWeight: conv1d.weight, aLog: aLog, dtBias: dtBias,
                 state: recurrentState, normWeight: norm.weight, keyHeads: numKeyHeads,
                 valueHeads: numValueHeads, keyHeadDim: keyHeadDim, valueHeadDim: valueHeadDim,
-                normEps: norm.eps)
-            return (outProj(y.reshaped(B, S, -1)), newConvState, state)
+                normEps: norm.eps, checkpointAfter: checkpoint?.split)
+            if let checkpoint, let (conv, recurrent) = step.checkpoint {
+                checkpoint.slots[0] = conv
+                checkpoint.slots[1] = recurrent
+            }
+            return (outProj(step.y), step.convState, step.state)
         }
+
         var mixedQKV = projected[0]
         let z = projected[1].reshaped(B, S, numValueHeads, valueHeadDim)
         let b = projected[2]
@@ -1047,9 +1083,28 @@ private final class Qwen4ExpGatedDeltaNet: Module {
             * MLXFast.rmsNorm(q, weight: .mlxNone, eps: qkEps)
         k = MLXArray(invScale).asType(k.dtype) * MLXFast.rmsNorm(k, weight: .mlxNone, eps: qkEps)
 
-        let (out, state) = gatedDeltaUpdate(
-            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
-            state: recurrentState, mask: mask, useKernel: !training)
+        let out: MLXArray
+        let state: MLXArray
+        if let checkpoint {
+            // Two steps of the recurrence, which runs token by token at verify widths.
+            let s = checkpoint.split
+            let (head, middle) = gatedDeltaUpdate(
+                q: q[0..., ..<s], k: k[0..., ..<s], v: v[0..., ..<s], a: a[0..., ..<s],
+                b: b[0..., ..<s], aLog: aLog, dtBias: dtBias, state: recurrentState,
+                useKernel: !training)
+            let (tail, last) = gatedDeltaUpdate(
+                q: q[0..., s...], k: k[0..., s...], v: v[0..., s...], a: a[0..., s...],
+                b: b[0..., s...], aLog: aLog, dtBias: dtBias, state: middle,
+                useKernel: !training)
+            checkpoint.slots[0] = checkpoint.window(convInput, n: convKernelSize - 1)
+            checkpoint.slots[1] = middle
+            out = concatenated([head, tail], axis: 1)
+            state = last
+        } else {
+            (out, state) = gatedDeltaUpdate(
+                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+                state: recurrentState, mask: mask, useKernel: !training)
+        }
         return (outProj(norm(out, gate: z).reshaped(B, S, -1)), newConvState, state)
     }
 }
@@ -1084,9 +1139,13 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     init(_ args: Qwen4ExpTextConfiguration) {
         topK = args.numExpertsPerTok
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
-        _switchMLP.wrappedValue = SwitchGLU(
+        let switchMLP = SwitchGLU(
             inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
             numExperts: args.numExperts)
+        // As mlx-lm: a few tokens, such as a speculative verify step, read their experts
+        // unsorted, which is faster below 64 routes.
+        switchMLP.minimumSortedRoutes = 64
+        _switchMLP.wrappedValue = switchMLP
         _sharedExpert.wrappedValue = Qwen4ExpMLP(
             dimensions: args.hiddenSize, hiddenDimensions: args.sharedExpertIntermediateSize)
         _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
@@ -1145,9 +1204,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
         // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
         let sorted =
-            shouldSortExpertRoutes(
-                routeCount: indices.size, quantized: switchMLP.upProj is QuantizedSwitchLinear)
-            ? switchMLP.sortedExpertOutputs(x, indices) : nil
+            switchMLP.sortsRoutes(indices.size) ? switchMLP.sortedExpertOutputs(x, indices) : nil
         let routed = sorted?.output ?? switchMLP(x, indices)
         let order = sorted?.inverseOrder ?? MLXArray.arange(0, indices.size, dtype: .uint32)
 
@@ -1272,9 +1329,11 @@ private final class Qwen4ExpGatedResidual: Module {
     // The last hc rows are the checkpoint's block inject: one matmul for both.
     @ModuleInfo(key: "input_mix_weight_down") var inputMixWeightDown: Linear
     @ModuleInfo(key: "input_mix_weight_up") var inputMixWeightUp: Linear
+    // An MTP head keeps its block inject apart, unquantized.
+    @ModuleInfo(key: "block_inject_weight") var blockInjectWeight: Linear?
     let fusions: Qwen4ExpHyperConnectionFusions
 
-    init(_ args: Qwen4ExpTextConfiguration, useCombine: Bool = true) {
+    init(_ args: Qwen4ExpTextConfiguration, useCombine: Bool = true, separateInject: Bool = false) {
         fusions = .forStreams(args.hcCount)
         hc = args.hcCount
         d = args.hiddenSize
@@ -1283,9 +1342,13 @@ private final class Qwen4ExpGatedResidual: Module {
         let hcDim = hc * d
         _hcNorm.wrappedValue = Qwen4ExpRMSNorm(
             dimensions: hcDim, groupSize: d, eps: args.rmsNormEps)
+        let mergedInject = useCombine && !separateInject
         _inputMixWeightDown.wrappedValue = Linear(
-            hcDim, lowrank + (useCombine ? hc : 0), bias: false)
+            hcDim, lowrank + (mergedInject ? hc : 0), bias: false)
         _inputMixWeightUp.wrappedValue = Linear(lowrank, hcDim, bias: false)
+        if useCombine && separateInject {
+            _blockInjectWeight.wrappedValue = Linear(hcDim, hc, bias: false)
+        }
         super.init()
     }
 
@@ -1293,16 +1356,17 @@ private final class Qwen4ExpGatedResidual: Module {
     /// `[..., hc]` for ``injectResidual(_:_:_:)``.
     func callAsFunction(_ hyper: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
         let prefix = Array(hyper.shape.dropLast())
-        if qwen4ExpSupportsHyperConnection(
-            hyper, normWeight: hcNorm.weight, down: inputMixWeightDown, up: inputMixWeightUp,
-            streams: hc, lowrank: lowrank)
+        if blockInjectWeight == nil,
+            qwen4ExpSupportsHyperConnection(
+                hyper, normWeight: hcNorm.weight, down: inputMixWeightDown, up: inputMixWeightUp,
+                streams: hc, lowrank: lowrank)
         {
             let (mixed, down) = qwen4ExpHyperConnection(
                 hyper, normWeight: hcNorm.weight, eps: hcNorm.eps, down: inputMixWeightDown,
                 up: inputMixWeightUp, streams: hc, lowrank: lowrank)
             return (
                 mixed.reshaped(prefix + [d]),
-                useCombine ? down[lowrank...].reshaped(prefix + [hc]) : nil
+                useCombine ? down[0..., lowrank...].reshaped(prefix + [hc]) : nil
             )
         }
         let normed = hcNorm(hyper)
@@ -1310,7 +1374,7 @@ private final class Qwen4ExpGatedResidual: Module {
         let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
         let mixed = fusions.mix(up.reshaped(prefix + [hc, d]), normed.reshaped(prefix + [hc, d]))
         guard useCombine else { return (mixed, nil) }
-        return (mixed, down[.ellipsis, lowrank...])
+        return (mixed, blockInjectWeight.map { $0(normed) } ?? down[.ellipsis, lowrank...])
     }
 
     /// Add `x` to every stream of `hyper`, scaled per stream by `2 * sigmoid(inject / hc)`.
@@ -1460,7 +1524,9 @@ private final class Qwen4ExpNGramEmbedding: Module {
         return tokens
     }
 
-    func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
+    func callAsFunction(
+        _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+    ) -> MLXArray {
         let n = ngramSize
         // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
         // zeros that batching puts in a new row read as EOS (no tokens yet).
@@ -1473,6 +1539,9 @@ private final class Qwen4ExpNGramEmbedding: Module {
         let history = concatenated([previous, ids], axis: 1)
         if let cache {
             cache[3] = keepLast(history, n: n - 1, lengths: cache.currentLengths) ^ eosTokenId
+        }
+        if let checkpoint {
+            checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
         }
 
         let tokens = ngramTokens(history.asType(.int64))
@@ -1538,25 +1607,31 @@ private final class Qwen4ExpPLELayer: Module {
         super.init()
     }
 
-    private func shortConv(_ x: MLXArray, cache: ArraysCache?) -> MLXArray {
+    private func shortConv(
+        _ x: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint?
+    ) -> MLXArray {
         let n = shortConvStateLength
         let state = cache?[2] ?? MLXArray.zeros([x.dim(0), n, x.dim(-1)], dtype: x.dtype)
         let full = concatenated([state, x], axis: 1)
         if let cache {
             cache[2] = keepLast(full, n: n, lengths: cache.currentLengths)
         }
+        if let checkpoint {
+            checkpoint.slots[2] = checkpoint.window(full, n: n)
+        }
         return silu(conv1d(full))
     }
 
     func callAsFunction(
-        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?
+        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
     ) -> MLXArray {
         var ids = ids
         if let mask {
             // Padding reads as EOS, like the start of a prompt.
             ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
         }
-        let embedding = pleEmbedding(ids, cache: cache)
+        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint)
 
         let prefix = Array(hidden.shape.dropLast())
         let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
@@ -1570,7 +1645,7 @@ private final class Qwen4ExpPLELayer: Module {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray(0, dtype: gated.dtype))
         }
 
-        return gated + shortConv(normConv(gated), cache: cache)
+        return gated + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint)
     }
 }
 
@@ -1586,7 +1661,7 @@ private final class Qwen4ExpDecoderLayer: Module {
     @ModuleInfo(key: "attn_hyper_connection") var attnHyperConnection: Qwen4ExpGatedResidual
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
 
-    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int) {
+    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int, separateInject: Bool = false) {
         isLinear = args.layerTypes[layerIndex] == "linear_attention"
         if isLinear {
             _linearAttn.wrappedValue = Qwen4ExpGatedDeltaNet(args)
@@ -1598,8 +1673,10 @@ private final class Qwen4ExpDecoderLayer: Module {
         if let pleIndex = args.pleLayerIds.firstIndex(of: layerIndex + 1) {
             _ple.wrappedValue = Qwen4ExpPLELayer(args, pleLayerIndex: pleIndex)
         }
-        _attnHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
-        _mlpHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
+        _attnHyperConnection.wrappedValue = Qwen4ExpGatedResidual(
+            args, separateInject: separateInject)
+        _mlpHyperConnection.wrappedValue = Qwen4ExpGatedResidual(
+            args, separateInject: separateInject)
         super.init()
     }
 
@@ -1609,13 +1686,16 @@ private final class Qwen4ExpDecoderLayer: Module {
         convMask: MLXArray?,
         cache: KVCache?,
         ids: MLXArray,
-        rotary: Qwen4ExpRotary
+        rotary: Qwen4ExpRotary,
+        checkpointAfter: Int? = nil
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if h.dim(1) == 1, convMask == nil, ple == nil {
-            if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
-                return decodeLinearLayer(h, cache: cache)
+        if h.dim(0) == 1, h.dim(1) <= qwen4ExpKernelRows, convMask == nil, ple == nil {
+            if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil,
+                let out = decodeLinearLayer(h, cache: cache, checkpointAfter: checkpointAfter)
+            {
+                return out
             }
             if !isLinear, let cache = cache as? CacheList {
                 return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary)
@@ -1630,12 +1710,21 @@ private final class Qwen4ExpDecoderLayer: Module {
                 }
                 return arrays
             }
+            // A speculative verify step keeps the state after its committed tokens.
+            let checkpoint: Qwen4ExpRecurrentCheckpoint? =
+                if let checkpointAfter, checkpointAfter < h.dim(1), convMask == nil,
+                    cache is MambaCache
+                {
+                    Qwen4ExpRecurrentCheckpoint(split: checkpointAfter)
+                } else {
+                    nil
+                }
             if let ple {
-                h = h + ple(h, ids: ids, cache: cache, mask: convMask)
+                h = h + ple(h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint)
             }
             let (x, inject) = attnHyperConnection(h)
             h = attnHyperConnection.injectResidual(
-                h, linearAttn!(x, mask: convMask, cache: cache), inject!)
+                h, linearAttn!(x, mask: convMask, cache: cache, checkpoint: checkpoint), inject!)
         } else {
             let cache = cache.map { cache -> CacheList in
                 guard let list = cache as? CacheList else {
@@ -1671,7 +1760,10 @@ private final class Qwen4ExpDecoderLayer: Module {
     private func validateTraces() {
         let state = fusionState
         if tracedFusionState != state {
-            for trace in [compiledLinearLayer, compiledAttentionInput, compiledAttentionOutput] {
+            for trace in [
+                compiledLinearLayer, compiledLinearCheckpointLayer, compiledAttentionInput,
+                compiledAttentionOutput,
+            ] {
                 trace.invalidate()
             }
             tracedFusionState = state
@@ -1686,6 +1778,22 @@ private final class Qwen4ExpDecoderLayer: Module {
             x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil)
         let h = layer.attnHyperConnection.injectResidual(arguments[0], out, inject!)
         return [layer.mlpBlock(h), convState, recurrentState]
+    }
+
+    /// A verify step: the states after its first token come back too.
+    private let compiledLinearCheckpointLayer = CompiledTrace<Qwen4ExpDecoderLayer>(
+        state: { [$0] + $0.fusedModules }
+    ) { layer, arguments in
+        let checkpoint = Qwen4ExpRecurrentCheckpoint(split: 1)
+        let (x, inject) = layer.attnHyperConnection(arguments[0])
+        let (out, convState, recurrentState) = layer.linearAttn!.forward(
+            x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
+            checkpoint: checkpoint)
+        let h = layer.attnHyperConnection.injectResidual(arguments[0], out, inject!)
+        return [
+            layer.mlpBlock(h), convState, recurrentState, checkpoint.slots[0]!,
+            checkpoint.slots[1]!,
+        ]
     }
 
     private let compiledAttentionInput = CompiledTrace<Qwen4ExpDecoderLayer>(
@@ -1708,14 +1816,25 @@ private final class Qwen4ExpDecoderLayer: Module {
         return mlp.forward(x, residual: (h, inject!, mlpHyperConnection))
     }
 
-    private func decodeLinearLayer(_ h: MLXArray, cache: ArraysCache) -> MLXArray {
+    /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
+    /// keep: a verify step keeps the states after its first token.
+    private func decodeLinearLayer(_ h: MLXArray, cache: ArraysCache, checkpointAfter: Int?)
+        -> MLXArray?
+    {
+        let checkpointed = (checkpointAfter ?? h.dim(1)) < h.dim(1) && cache is MambaCache
+        guard !checkpointed || checkpointAfter == 1 else { return nil }
         validateTraces()
         let initial = linearAttn!.initialStates(batch: h.dim(0), dtype: h.dtype)
-        let out = compiledLinearLayer(
-            self, [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent])
+        let arguments = [h, cache[0] ?? initial.conv, cache[1] ?? initial.recurrent]
+        let out =
+            checkpointed
+            ? compiledLinearCheckpointLayer(self, arguments) : compiledLinearLayer(self, arguments)
         cache[0] = out[1]
         cache[1] = out[2]
-        cache.advance(1)
+        if checkpointed, let cache = cache as? MambaCache {
+            cache.saveSpeculativeCheckpoint(states: [out[3], out[4]], advancedBy: 1)
+        }
+        cache.advance(h.dim(1))
         return out[0]
     }
 
@@ -1788,6 +1907,18 @@ package final class Qwen4ExpModelInner: Module {
         _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
         positions: MLXArray? = nil
     ) -> MLXArray {
+        forward(ids, embeddings: embeddings, cache: cache, positions: positions).mixed
+    }
+
+    /// The mixed hidden states and the hyper-connection streams `[B, L, hc * hidden]` they
+    /// mix, which an MTP head reads.
+    ///
+    /// - Parameter checkpointAfter: in a speculative verify step, the tokens it commits; the
+    ///   recurrent caches keep their state after them.
+    package func forward(
+        _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
+        positions: MLXArray? = nil, checkpointAfter: Int? = nil
+    ) -> (mixed: MLXArray, streams: MLXArray) {
         var h = embeddings ?? embedTokens(ids)
 
         // Each kind of layer shares the mask of its first layer.
@@ -1800,9 +1931,10 @@ package final class Qwen4ExpModelInner: Module {
         h = tiled(h, repetitions: [1, 1, hc])
         for (i, layer) in layers.enumerated() {
             h = layer(
-                h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary)
+                h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+                checkpointAfter: checkpointAfter)
         }
-        return hyperConnectionMixer(h).mixed
+        return (hyperConnectionMixer(h).mixed, h)
     }
 
     private func rotary(positions: MLXArray?, batch: Int, length: Int, cache: [KVCache]?)
@@ -1851,7 +1983,7 @@ package final class Qwen4ExpModelInner: Module {
         }
         return layers.map { layer in
             if layer.isLinear {
-                return ArraysCache(size: layer.ple == nil ? 2 : 4)
+                return MambaCache(size: layer.ple == nil ? 2 : 4)
             }
             return CacheList(
                 KVCacheSimple(),
@@ -2082,4 +2214,251 @@ extension Qwen4ExpModelInner {
         }
         return tables
     }
+}
+
+// MARK: - MTP
+
+/// A target model whose hyper-connection streams feed a Qwen4Exp MTP head.
+package protocol Qwen4ExpMTPTarget: LanguageModel {
+    var qwen4ExpModel: Qwen4ExpModelInner { get }
+    var qwen4ExpLMHead: Linear? { get }
+}
+
+/// Throws unless `target` has the streams and the vocabulary of the head's `configuration`.
+package func qwen4ExpValidateMTPTarget(
+    _ target: any Qwen4ExpMTPTarget, configuration: Qwen4ExpTextConfiguration
+) throws {
+    let model = target.qwen4ExpModel.configuration
+    guard model.hiddenSize == configuration.hiddenSize, model.hcCount == configuration.hcCount,
+        model.vocabularySize == configuration.vocabularySize
+    else {
+        throw MTPDrafterCompatibilityError.incompatibleTarget(
+            drafter: "Qwen4Exp MTP",
+            expected: "\(configuration.hcCount) streams of \(configuration.hiddenSize) and "
+                + "\(configuration.vocabularySize) tokens",
+            actual: "\(model.hcCount) streams of \(model.hiddenSize) and "
+                + "\(model.vocabularySize) tokens")
+    }
+}
+
+/// The target's tensors, which an MTP head checkpoint need not read.
+package let qwen4ExpMTPExcludedNamespaces = [
+    "model", "language_model.model", "language_model.lm_head", "lm_head", "vision_tower",
+    "visual",
+]
+
+/// The metadata of a converted head, whose norms hold `1 + w`.
+package let qwen4ExpMTPConversionMetadata = [Qwen35CheckpointPolicy.normMetadataKey: "scale"]
+
+/// Whether a head checkpoint was converted with its norms as `1 + w`.
+package func qwen4ExpMTPNormsConverted(_ checkpoint: ModelCheckpoint) -> Bool {
+    checkpoint.metadata[Qwen35CheckpointPolicy.normMetadataKey] == "scale"
+}
+
+/// The MTP head of Qwen4Exp: the embedding of the next token and the streams that predicted
+/// it, through one QSA layer with its own caches, and the head's own mixer.
+///
+/// Each stream is `fc_embedding(norm(embedding)) + fc_hidden(norm(streams))`, the streams
+/// normalized together. The head keeps its block inject apart from the mix down projection.
+package final class Qwen4ExpMTPPredictor: Module {
+    let configuration: Qwen4ExpTextConfiguration
+
+    @ModuleInfo(key: "pre_fc_norm_embedding") private var preFCNormEmbedding: Qwen4ExpRMSNorm
+    @ModuleInfo(key: "pre_fc_norm_hidden") private var preFCNormHidden: Qwen4ExpRMSNorm
+    @ModuleInfo(key: "fc_embedding") private var fcEmbedding: Linear
+    @ModuleInfo(key: "fc_hidden") private var fcHidden: Linear
+    @ModuleInfo(key: "layers") private var layers: [Qwen4ExpDecoderLayer]
+    @ModuleInfo(key: "hyper_connection_mixer") private var hyperConnectionMixer:
+        Qwen4ExpGatedResidual
+
+    package init(_ args: Qwen4ExpTextConfiguration) {
+        configuration = args
+        var head = args
+        head.hiddenLayers = max(args.mtpNumHiddenLayers, 1)
+        head.layerTypes = Array(repeating: "full_attention", count: head.hiddenLayers)
+        head.pleLayerIds = []
+        let d = args.hiddenSize
+        _preFCNormEmbedding.wrappedValue = Qwen4ExpRMSNorm(dimensions: d, eps: args.rmsNormEps)
+        _preFCNormHidden.wrappedValue = Qwen4ExpRMSNorm(
+            dimensions: args.hcCount * d, eps: args.rmsNormEps)
+        _fcEmbedding.wrappedValue = Linear(d, d, bias: false)
+        _fcHidden.wrappedValue = Linear(d, d, bias: false)
+        _layers.wrappedValue = (0 ..< head.hiddenLayers).map {
+            Qwen4ExpDecoderLayer(head, layerIndex: $0, separateInject: true)
+        }
+        _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(args, useCombine: false)
+        super.init()
+    }
+
+    package func newCache() -> [KVCache] {
+        layers.map { _ in CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache()) }
+    }
+
+    /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *
+    /// hidden]` that predicted them.
+    private func callAsFunction(
+        _ tokens: MLXArray, streams: MLXArray, target: any Qwen4ExpMTPTarget, cache: [KVCache]
+    ) -> MLXArray {
+        let embedding = fcEmbedding(preFCNormEmbedding(target.qwen4ExpModel.embedTokens(tokens)))
+        let prefix = Array(streams.shape.dropLast())
+        let hidden = fcHidden(
+            preFCNormHidden(streams).reshaped(prefix + [configuration.hcCount, -1]))
+        var h = (expandedDimensions(embedding, axis: -2) + hidden).reshaped(prefix + [-1])
+        let mask = createAttentionMask(h: h, cache: (cache.first as? CacheList)?[0])
+        for (layer, layerCache) in zip(layers, cache) {
+            h = layer(
+                h, mask: mask, convMask: nil, cache: layerCache, ids: tokens,
+                rotary: .cacheOffset)
+        }
+        return h
+    }
+
+    /// The token the head predicts after the last row of `streams`.
+    private func sample(
+        _ streams: MLXArray, target: any Qwen4ExpMTPTarget, sampler: any LogitSampler
+    ) -> MLXArray {
+        let hidden = hyperConnectionMixer(streams[0..., (-1)..., 0...]).mixed
+        guard let head = draftHead(target) else {
+            return sampleMTPSeed(
+                hidden: hidden, targetEmbedTokens: target.qwen4ExpModel.embedTokens,
+                lmHead: target.qwen4ExpLMHead, sampler: sampler)
+        }
+        let common = head.common(hidden)
+        let special = head.special(hidden)
+        let skipped = MLXArray.full(
+            Array(common.shape.dropLast()) + [head.skipped], values: MLXArray(-Float.infinity),
+            dtype: common.dtype)
+        let logits = concatenated([common, skipped, special], axis: -1)
+        return normalizedMTPColumn(sampler.sample(logits: logits[0..., -1, 0...]))
+    }
+
+    /// The rows of the target's output projection the head drafts over: the 65,536 lowest token
+    /// ids, which text mostly uses, and the special tokens from the first end token on. The
+    /// target verifies every draft over the whole vocabulary.
+    private struct DraftHead {
+        let source: MLXArray
+        let common: QuantizedLinear
+        let special: QuantizedLinear
+        let skipped: Int
+    }
+
+    private static let draftHeadTokens = 65536
+    private let draftHeadLock = NSLock()
+    private var draftHeadCache: DraftHead?
+
+    private func draftHead(_ target: any Qwen4ExpMTPTarget) -> DraftHead? {
+        guard let lmHead = target.qwen4ExpLMHead as? QuantizedLinear,
+            type(of: lmHead) == QuantizedLinear.self, lmHead.bias == nil
+        else { return nil }
+        let first = Self.draftHeadTokens
+        let special = configuration.eosTokenId
+        guard first < special, special < configuration.vocabularySize else { return nil }
+        return draftHeadLock.withLock {
+            if let cached = draftHeadCache, cached.source === lmHead.weight { return cached }
+            func rows(_ range: Range<Int>) -> QuantizedLinear {
+                QuantizedLinear(
+                    weight: lmHead.weight[range], scales: lmHead.scales[range],
+                    biases: lmHead.biases?[range], groupSize: lmHead.groupSize,
+                    bits: lmHead.bits, mode: lmHead.mode)
+            }
+            let head = DraftHead(
+                source: lmHead.weight, common: rows(0 ..< first),
+                special: rows(special ..< configuration.vocabularySize),
+                skipped: special - first)
+            draftHeadCache = head
+            return head
+        }
+    }
+
+    /// Fill the head's caches over the prompt, each token with the streams of the one before,
+    /// and draft the token after `firstBonus`.
+    package func prepare(
+        target: any Qwen4ExpMTPTarget, promptTokens: MLXArray, targetStreams: MLXArray,
+        firstBonus: MLXArray, state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        let prompt = normalizedMTPTokenBatch(promptTokens)
+        guard prompt.dim(-1) > 0 else { return }
+        let shifted = concatenated([prompt[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
+        let streams = self(
+            shifted, streams: targetStreams[0..., ..<shifted.dim(1), 0...], target: target,
+            cache: state.cache)
+        state.nextPosition = shifted.dim(1)
+        state.seedToken = sample(streams, target: target, sampler: sampler)
+        state.proposalAppended = 0
+    }
+
+    /// The draft of the round: the token committed with the last round, or one step from
+    /// `lastToken` and the target streams that predicted it.
+    package func draft(
+        target: any Qwen4ExpMTPTarget, lastToken: MLXArray, lastStreams: MLXArray,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) -> MLXArray {
+        if let seed = state.seedToken {
+            state.seedToken = nil
+            state.proposalAppended = 0
+            return seed
+        }
+        let streams = self(
+            normalizedMTPColumn(lastToken), streams: lastStreams, target: target,
+            cache: state.cache)
+        state.proposalAppended = 1
+        state.nextPosition += 1
+        return sample(streams, target: target, sampler: sampler)
+    }
+
+    /// Keep the head's caches to the tokens the target accepted, add the ones it has not seen,
+    /// and draft the next token.
+    package func commit(
+        target: any Qwen4ExpMTPTarget, targetStreams: MLXArray, draftTokens: MLXArray,
+        acceptedCount: Int, finalToken: MLXArray, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) {
+        let kept = min(acceptedCount, state.proposalAppended)
+        let trim = state.proposalAppended - kept
+        if trim > 0 {
+            trimPromptCache(state.cache, numTokens: trim)
+            state.nextPosition -= trim
+        }
+        var tokens = normalizedMTPColumn(finalToken)
+        if acceptedCount > kept {
+            tokens = concatenated([draftTokens[0..., kept ..< acceptedCount], tokens], axis: 1)
+        }
+        let streams = self(
+            tokens, streams: targetStreams[0..., kept ... acceptedCount, 0...], target: target,
+            cache: state.cache)
+        state.nextPosition += tokens.dim(1)
+        state.seedToken = sample(streams, target: target, sampler: sampler)
+        state.proposalAppended = 0
+    }
+
+    /// The head's tensors of a checkpoint, under `mtp.`, with its zero-centred norms as `1 + w`
+    /// unless `normsConverted`.
+    package static func prepareCheckpoint(_ checkpoint: ModelCheckpoint, normsConverted: Bool)
+        throws -> ModelCheckpoint
+    {
+        var checkpoint = try checkpoint.mapNames { name in
+            for prefix in ["language_model.mtp.", "model.mtp.", "mtp."] where name.hasPrefix(prefix)
+            {
+                return "mtp." + name.dropFirst(prefix.count)
+            }
+            return nil
+        }
+        if let key = checkpoint.weights.keys.first(where: { $0.hasSuffix("experts.gate_up_proj") })
+        {
+            throw ModelFactoryError.invalidConfiguration(
+                "qwen4_exp MTP: \(key) is a transformers expert layout; convert the head to MLX")
+        }
+        if !normsConverted {
+            for (key, value) in checkpoint.weights where foldedNorms.contains(where: key.hasSuffix)
+            {
+                checkpoint.weights[key] = value + 1
+            }
+        }
+        return checkpoint
+    }
+
+    private static let foldedNorms = [
+        "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight", "hc_norm.weight",
+        "q_norm.weight", "k_norm.weight", "q_layernorm.weight", "k_layernorm.weight",
+    ]
 }

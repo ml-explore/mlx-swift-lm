@@ -164,8 +164,18 @@ the checkpoints is not used.
 Qwen4-35B-A3B (`qwen4_moe`) loads through `VLMModelFactory` with image and video input,
 and through `LLMModelFactory` as text only. Both read the mlx-lm conversions, such as
 `mlx-community/Qwen4-35B-A3B-4bit` and its `-text` variants, and the transformers and
-mlx-vlm layouts. The vision tower is the Qwen3.5 one and loads on the first image. The
-MTP head is not supported.
+mlx-vlm layouts. The vision tower is the Qwen3.5 one and loads on the first image.
+
+The MTP head drafts one token a round for text turns. Load it with
+`MTPDrafterModelFactory.visionLanguage` (`.shared` for a text target) from a checkpoint
+with `mtp.*` tensors, such as the `mtp.safetensors` of `nace-ai/Qwen4-35B-A3B-MLX-4bit`,
+and pass it to `MTPSpeculativeTokenIterator` with a block size of 2. The head reads the
+target's hyper-connection streams, and the target rewinds a rejected draft from a recurrent
+checkpoint it keeps in the verify step. The head drafts over the 65,536 most common token
+ids and the special tokens; the target verifies over the whole vocabulary. A greedy reply can
+part from plain decoding at near ties, because the two-token verify step runs other kernels
+than single-token decoding. On an M5 Max, decoding code ran 13% faster and prose about the
+same.
 
 Image tokens take (t, h, w) positions. The QSA indexer caches keep them, so text after an
 image, a warm prompt cache and a saved prompt cache continue from the cache with no model
