@@ -111,7 +111,9 @@ extension ModelLoadingSuite.ToolCallingReasoningTests {
         let request = makeExecutorRequest(
             transcript: weatherTranscript(),
             enabledTools: [Self.weatherTool()],
-            generationOptions: GenerationOptions(maximumResponseTokens: 1024))
+            generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(thinking: true),
+                maximumResponseTokens: 1024))
         let c = try await collect(
             try await executeResponse(executor, request: request, model: model))
 
@@ -142,7 +144,8 @@ extension ModelLoadingSuite.ToolCallingReasoningTests {
         let request = makeExecutorRequest(
             transcript: weatherTranscript(),
             enabledTools: [Self.weatherTool()],
-            generationOptions: GenerationOptions(maximumResponseTokens: 256),
+            generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(), maximumResponseTokens: 256),
             contextOptions: contextOptions)
         let c = try await collect(
             try await executeResponse(executor, request: request, model: model))
@@ -161,7 +164,8 @@ extension ModelLoadingSuite.ToolCallingReasoningTests {
         let request = makeExecutorRequest(
             transcript: weatherTranscript(),
             enabledTools: [Self.weatherTool()],
-            generationOptions: GenerationOptions(maximumResponseTokens: 256))
+            generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(), maximumResponseTokens: 256))
         let c = try await collect(
             try await executeResponse(executor, request: request, model: model))
         #expect(c.reasoning.isEmpty)
