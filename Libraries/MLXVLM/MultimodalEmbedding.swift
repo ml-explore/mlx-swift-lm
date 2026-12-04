@@ -58,4 +58,17 @@ public protocol MultimodalEmbedding: Sendable {
 
     /// Embeds independent items; returns one vector per item, in input order.
     func embed(_ inputs: sending [EmbeddingInput], task: EmbeddingTask) async throws -> [[Float]]
+
+    /// Evicts cached on-demand encoders. Their next use loads them again.
+    ///
+    /// The text model and ``supportedModalities`` stay available. The default evicts nothing.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent>
+}
+
+extension MultimodalEmbedding {
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> { [] }
 }
