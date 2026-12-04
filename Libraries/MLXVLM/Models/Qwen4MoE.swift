@@ -247,14 +247,18 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         _ text: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        var prefill = prefill
         // With an MTP drafter, the streams of every prompt row and the logits of the last.
-        if state?[mtpEmitFlagKey] == true, !cache.isEmpty, text.tokens.ndim == 1,
-            text.masksNothing
-        {
-            let (hidden, streams) = try model.prefillStreams(
-                text.tokens[.newAxis], cache: cache, prefill: prefill)
-            return .logits(
-                LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
+        if state?[mtpEmitFlagKey] == true {
+            if !cache.isEmpty, text.tokens.ndim == 1, text.masksNothing {
+                let (hidden, streams) = try model.prefillStreams(
+                    text.tokens[.newAxis], cache: cache, prefill: prefill)
+                return .logits(
+                    LMOutput(
+                        logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
+            }
+            // In one forward, so the drafter still reads the streams of every prompt row.
+            prefill.chunking = .unchunked
         }
         let stepSize = prefill.resolvedStepSize()
         let total = text.tokens.size
@@ -307,6 +311,9 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
 extension Qwen4MoE: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
+
+/// ``Qwen4MoE/prepare(_:cache:state:prefill:)`` collects the streams of every prompt chunk for an MTP drafter.
+extension Qwen4MoE: MTPChunkedPromptPrefillModel {}
 
 extension Qwen4MoE: Qwen4ExpMTPTarget {
     package var qwen4ExpModel: Qwen4ExpModelInner { model }

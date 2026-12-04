@@ -820,6 +820,65 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    /// MTP decoding keeps the caller's prefill chunks and writes the greedy tokens.
+    func testMTPDecodingKeepsThePrefillChunks() throws {
+        final class ProgressLog: @unchecked Sendable {
+            var processed = [Int]()
+        }
+        let targets: [(String, any LanguageModel)] = [
+            ("vlm", try referenceModel()), ("llm", try textModel()),
+        ]
+        let prompt = LMInput(tokens: MLXArray((0 ..< 10).map { Int32(200 + $0 * 31) }))
+        for (label, model) in targets {
+            XCTAssertEqual(
+                (model as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill, true,
+                label)
+            MLXRandom.seed(9)
+            let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
+            eval(drafter)
+            let log = ProgressLog()
+            var parameters = GenerateParameters(maxTokens: 12, temperature: 0)
+            parameters.prefill = PrefillParameters(
+                stepSize: 4, progress: { processed, _ in log.processed.append(processed) })
+
+            var plain = try TokenIterator(input: prompt, model: model, parameters: parameters)
+            let expected = Array(AnyIterator { plain.next() })
+
+            log.processed.removeAll()
+            var speculative = try MTPSpeculativeTokenIterator(
+                input: prompt, mainModel: model, drafter: drafter, parameters: parameters,
+                blockSize: 2)
+            let tokens = Array(AnyIterator { speculative.next() })
+
+            XCTAssertEqual(log.processed, [3, 6, 9, 10], label)
+            XCTAssertEqual(tokens, expected, label)
+            XCTAssertNil(speculative.passthroughReason, label)
+            XCTAssertGreaterThan(speculative.proposedDraftTokens, 0, label)
+        }
+    }
+
+    /// A masked prompt, which the streams path does not take, prefills in one forward for an
+    /// MTP drafter, so the drafter still reads the streams of every row.
+    func testMaskedMTPPromptPrefillsInOneForward() throws {
+        let targets: [(String, any LanguageModel)] = [
+            ("vlm", try referenceModel()), ("llm", try textModel()),
+        ]
+        let tokens = MLXArray((0 ..< 11).map { Int32(200 + $0 * 31) })
+        let mask = MLXArray([0] + Array(repeating: Int32(1), count: 10))
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        for (label, model) in targets {
+            let result = try model.prepare(
+                LMInput(text: .init(tokens: tokens, mask: mask)),
+                cache: try model.newCache(parameters: nil), state: state,
+                prefill: PrefillParameters(stepSize: 4))
+            guard case .tokens(let remaining) = result else {
+                return XCTFail("\(label): expected the prompt back")
+            }
+            XCTAssertEqual(remaining.tokens.size, 11, label)
+        }
+    }
+
     /// Each registry creates its drafter for a Qwen4 MoE checkpoint.
     func testDraftersRegisterForQwen4Checkpoints() async throws {
         let shared = try await MTPDrafterTypeRegistry.shared.createModel(
