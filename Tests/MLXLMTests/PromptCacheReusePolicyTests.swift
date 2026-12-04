@@ -162,12 +162,15 @@ struct PromptCacheReusePolicyTests {
                 cache: alignedCache([1, 2, 3])) == .rebuild)
     }
 
-    @Test func `a media turn that diverges from the cache does not split`() {
+    /// A reasoning model's template drops the reply's reasoning, so a media turn after a reply
+    /// diverges where the reply began. The model's split carries the new media after the cut.
+    @Test func `a media turn that diverges from the cache rewinds through the model's split`() {
         let decision = PromptCacheReusePolicy().decide(
-            turn: turn(prompt: [1, 2, 9, 9], newMedia: true, canSplitMedia: true),
+            turn: turn(
+                prompt: [1, 2, 9, 9], newMedia: true, preparedMedia: true, canSplitMedia: true),
             cache: alignedCache([1, 2, 3]))
 
-        #expect(decision == .rebuild)
+        #expect(decision == .trimToCommonPrefix(commonPrefixLength: 2, trimCount: 1))
     }
 
     @Test func `a misaligned draft cache blocks the media split`() {
@@ -258,12 +261,13 @@ struct PromptCacheReusePolicyTests {
     }
 
     @Test(arguments: [
-        "prepared media", "attention mask", "model state", "not trimmable",
+        "new media", "prepared media", "attention mask", "model state", "not trimmable",
     ])
     func `a rewind is refused when it cannot be performed safely`(blocker: String) {
         let decision = PromptCacheReusePolicy().decide(
             turn: turn(
                 prompt: [1, 2, 9, 9],
+                newMedia: blocker == "new media",
                 preparedMedia: blocker == "prepared media",
                 attentionMask: blocker == "attention mask",
                 modelState: blocker == "model state"),
