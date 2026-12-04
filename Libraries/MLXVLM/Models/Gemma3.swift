@@ -365,9 +365,9 @@ private class GemmaModel: Module {
             fatalError("Either inputs or inputEmbedding must be provided")
         }
 
-        // Apply embedding scaling
-        let scale = MLXArray(sqrtf(Float(config.hiddenSize)), dtype: .bfloat16).asType(
-            inputs?.dtype ?? h.dtype)
+        // Apply embedding scaling in the embeddings' dtype: the token ids' integer dtype
+        // would truncate it.
+        let scale = MLXArray(sqrtf(Float(config.hiddenSize)), dtype: .bfloat16).asType(h.dtype)
         h = h * scale
 
         var layerCache = cache
