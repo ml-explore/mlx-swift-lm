@@ -187,9 +187,7 @@ open class SwitchGLU: Module {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
 
-        let doSort = shouldSortExpertRoutes(
-            routeCount: indices.size,
-            quantized: upProj is QuantizedSwitchLinear)
+        let doSort = sortsRoutes(indices.size)
 
         var idx = indices
         var inverseOrder = MLXArray()
@@ -260,6 +258,16 @@ open class SwitchGLU: Module {
         }
 
         return MLX.squeezed(projected.output, axis: -2)
+    }
+
+    /// The fewest routes this layer sorts by expert, or `nil` for the library's crossover.
+    package var minimumSortedRoutes: Int?
+
+    /// Whether this layer sorts `routeCount` routes by expert before projecting them.
+    package func sortsRoutes(_ routeCount: Int) -> Bool {
+        if let minimumSortedRoutes { return routeCount >= minimumSortedRoutes }
+        return shouldSortExpertRoutes(
+            routeCount: routeCount, quantized: upProj is QuantizedSwitchLinear)
     }
 
     /// The expert outputs in route-sorted order `[routes, 1, outputDims]` and the inverse order

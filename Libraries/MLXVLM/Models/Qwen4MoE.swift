@@ -114,15 +114,40 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         logits(model(inputs.ndim == 1 ? expandedDimensions(inputs, axis: 0) : inputs, cache: cache))
     }
 
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        forward(input, cache: cache, state: state, lastTokenOnly: false)
+    }
+
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        let tokens = input.tokens
-        let hidden = model(
-            tokens.ndim == 1 ? expandedDimensions(tokens, axis: 0) : tokens, cache: cache)
-        let projection: Module = lmHead ?? model.embedTokens
-        return .init(
-            logits: logits(quantizedVocabularyProjectionInput(hidden, projection: projection)))
+        forward(input, cache: cache, state: state, lastTokenOnly: true)
+    }
+
+    /// For an MTP drafter, every row's logits and the hyper-connection streams it reads.
+    private func forward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
+    ) -> LMOutput {
+        let tokens =
+            input.tokens.ndim == 1 ? expandedDimensions(input.tokens, axis: 0) : input.tokens
+        guard state?[mtpEmitFlagKey] == true else {
+            let hidden = model(tokens, cache: cache)
+            let projection: Module = lmHead ?? model.embedTokens
+            return .init(
+                logits: logits(
+                    lastTokenOnly
+                        ? quantizedVocabularyProjectionInput(hidden, projection: projection)
+                        : hidden))
+        }
+        let (hidden, streams) = model.forward(
+            tokens, cache: cache, checkpointAfter: state?[mtpCacheCheckpointIndexKey])
+        var state = state ?? LMOutput.State()
+        state[mtpLastHiddenStatesKey] = streams
+        // The head attends over its own caches: no target keys and values.
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits(hidden), state: state)
     }
 
     private func vision() throws -> Qwen3VLVision.VisionModel {
@@ -248,7 +273,9 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         return .tokens(text[processed...])
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] }
+    public var excludedCheckpointNamespaces: [String] {
+        ["mtp", "model.mtp", "language_model.mtp"]
+    }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try model.prepareCheckpoint(checkpoint, vision: true)
@@ -267,6 +294,18 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         try prepareCheckpoint(.init(weights: weights)).weights
     }
+}
+
+// MARK: - MTP
+
+/// One verify step rewinds by its rejected draft: the recurrent caches keep a checkpoint.
+extension Qwen4MoE: SpeculativeCacheRewindModel {
+    public var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+extension Qwen4MoE: Qwen4ExpMTPTarget {
+    package var qwen4ExpModel: Qwen4ExpModelInner { model }
+    package var qwen4ExpLMHead: Linear? { lmHead }
 }
 
 extension Qwen4MoE: ModelComponentsProviding {

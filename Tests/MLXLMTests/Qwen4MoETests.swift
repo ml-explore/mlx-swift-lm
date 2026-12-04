@@ -528,8 +528,8 @@ final class Qwen4MoETests: XCTestCase {
                 let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
                 let normWeight = (MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d])).asType(
                     dtype)
-                for scale: Float in [0.05, 1, 40] {
-                    let hyper = (MLXRandom.normal([1, 1, streams * d]) * scale).asType(dtype)
+                for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2)] {
+                    let hyper = (MLXRandom.normal([1, rows, streams * d]) * scale).asType(dtype)
                     XCTAssertTrue(
                         qwen4ExpSupportsHyperConnection(
                             hyper, normWeight: normWeight, down: quantizedDown, up: quantizedUp,
@@ -538,27 +538,29 @@ final class Qwen4MoETests: XCTestCase {
                         hyper, normWeight: normWeight, eps: 1e-6, down: quantizedDown,
                         up: quantizedUp, streams: streams, lowrank: lowrank)
 
-                    let grouped = hyper.reshaped(1, 1, streams, d)
+                    let grouped = hyper.reshaped(1, rows, streams, d)
                     let normed =
                         MLXFast.rmsNorm(grouped, weight: .mlxNone, eps: 1e-6).reshaped(
-                            1, 1, streams * d) * normWeight
+                            1, rows, streams * d) * normWeight
                     let expectedDown = quantizedDown(normed)
                     let gate = silu(expectedDown[.ellipsis, ..<lowrank] / Float(streams))
                     let expectedMixed =
-                        (sigmoid(quantizedUp(gate)).reshaped(1, 1, streams, d)
-                        * normed.reshaped(1, 1, streams, d)).mean(axis: -2)
-                    let label = "\(dtype) group \(groupSize) scale \(scale)"
+                        (sigmoid(quantizedUp(gate)).reshaped(1, rows, streams, d)
+                        * normed.reshaped(1, rows, streams, d)).mean(axis: -2)
+                    let label = "\(dtype) group \(groupSize) rows \(rows) scale \(scale)"
                     XCTAssertTrue(
-                        arrayEqual(projected, expectedDown.reshaped(-1)).item(Bool.self), label)
+                        arrayEqual(projected.reshaped(-1), expectedDown.reshaped(-1)).item(
+                            Bool.self), label)
                     XCTAssertTrue(
-                        arrayEqual(mixed, expectedMixed.reshaped(-1)).item(Bool.self), label)
+                        arrayEqual(mixed.reshaped(-1), expectedMixed.reshaped(-1)).item(Bool.self),
+                        label)
                 }
             }
         }
     }
 
-    /// The Gated DeltaNet decode kernel against the mlx operations it replaces, bit for bit:
-    /// the output and both states.
+    /// The Gated DeltaNet kernel against the mlx operations it replaces, bit for bit: the
+    /// output and both states, for one token and for a verify step with its checkpoint.
     func testGatedDeltaNetKernelMatchesTheOperations() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The Gated DeltaNet kernel needs a Metal GPU")
@@ -566,15 +568,17 @@ final class Qwen4MoETests: XCTestCase {
         let (keyHeads, valueHeads, dim, kernelSize) = (16, 32, 128, 4)
         let channels = 2 * keyHeads * dim + valueHeads * dim
         for dtype in [DType.bfloat16, .float16] {
-            for scale: Float in [0.3, 3] {
+            for (tokens, split, scale): (Int, Int?, Float) in [
+                (1, nil, 0.3), (1, nil, 3), (2, 1, 1), (5, 3, 2), (8, nil, 1),
+            ] {
                 MLXRandom.seed(7)
                 func random(_ shape: [Int], _ s: Float = 1) -> MLXArray {
                     (MLXRandom.normal(shape) * s).asType(dtype)
                 }
-                let qkv = random([1, 1, channels], scale)
-                let z = random([1, 1, valueHeads * dim], scale)
-                let b = random([1, 1, valueHeads], scale)
-                let a = random([1, 1, valueHeads], scale)
+                let qkv = random([1, tokens, channels], scale)
+                let z = random([1, tokens, valueHeads * dim], scale)
+                let b = random([1, tokens, valueHeads], scale)
+                let a = random([1, tokens, valueHeads], scale)
                 let convState = random([1, kernelSize - 1, channels], scale)
                 let convWeight = random([channels, kernelSize, 1], 0.5)
                 let aLog = random([valueHeads], 0.5)
@@ -582,16 +586,16 @@ final class Qwen4MoETests: XCTestCase {
                 let normWeight = random([dim], 0.2) + 1
                 let state = MLXRandom.normal([1, valueHeads, dim, dim]) * 0.1
                 XCTAssertTrue(
-                    qwen4ExpSupportsGatedDeltaNetDecode(
+                    qwen4ExpSupportsGatedDeltaNet(
                         qkv: qkv, convState: convState, state: state, convWeight: convWeight,
                         parameters: [z, b, a, aLog, dtBias, normWeight], keyHeads: keyHeads,
                         valueHeads: valueHeads, keyHeadDim: dim, valueHeadDim: dim,
                         sigmoidGate: true))
-                let fused = qwen4ExpGatedDeltaNetDecode(
+                let fused = qwen4ExpGatedDeltaNet(
                     qkv: qkv, z: z, b: b, a: a, convState: convState, convWeight: convWeight,
                     aLog: aLog, dtBias: dtBias, state: state, normWeight: normWeight,
                     keyHeads: keyHeads, valueHeads: valueHeads, keyHeadDim: dim,
-                    valueHeadDim: dim, normEps: 1e-6)
+                    valueHeadDim: dim, normEps: 1e-6, checkpointAfter: split)
 
                 let convInput = concatenated([convState, qkv], axis: 1)
                 let convOut = silu(conv1d(convInput, convWeight, groups: channels))
@@ -602,25 +606,42 @@ final class Qwen4MoETests: XCTestCase {
                 let q =
                     MLXArray(invScale * invScale).asType(dtype)
                     * MLXFast.rmsNorm(
-                        parts[0].reshaped(1, 1, keyHeads, dim), weight: .mlxNone, eps: eps)
+                        parts[0].reshaped(1, tokens, keyHeads, dim), weight: .mlxNone, eps: eps)
                 let k =
                     MLXArray(invScale).asType(dtype)
                     * MLXFast.rmsNorm(
-                        parts[1].reshaped(1, 1, keyHeads, dim), weight: .mlxNone, eps: eps)
+                        parts[1].reshaped(1, tokens, keyHeads, dim), weight: .mlxNone, eps: eps)
+                let v = parts[2].reshaped(1, tokens, valueHeads, dim)
                 let (out, expectedState) = gatedDeltaUpdate(
-                    q: q, k: k, v: parts[2].reshaped(1, 1, valueHeads, dim), a: a, b: b,
-                    aLog: aLog, dtBias: dtBias, state: state)
+                    q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state)
                 let normed = MLXFast.rmsNorm(out, weight: normWeight, eps: 1e-6)
                 let expected =
-                    (normed * sigmoid(z.reshaped(1, 1, valueHeads, dim).asType(.float32)))
+                    (normed * sigmoid(z.reshaped(1, tokens, valueHeads, dim).asType(.float32)))
                     .asType(dtype)
 
-                let label = "\(dtype) scale \(scale)"
+                let label = "\(dtype) \(tokens) tokens scale \(scale)"
                 XCTAssertGreaterThan(abs(fused.y).max().item(Float.self), 0, label)
-                XCTAssertTrue(arrayEqual(fused.y, expected.reshaped(-1)).item(Bool.self), label)
                 XCTAssertTrue(
-                    arrayEqual(fused.convState, convInput[0..., 1...]).item(Bool.self), label)
+                    arrayEqual(fused.y.reshaped(-1), expected.reshaped(-1)).item(Bool.self), label)
+                XCTAssertTrue(
+                    arrayEqual(fused.convState, convInput[0..., tokens...]).item(Bool.self), label)
                 XCTAssertTrue(arrayEqual(fused.state, expectedState).item(Bool.self), label)
+                if let split {
+                    let (_, checkpointState) = gatedDeltaUpdate(
+                        q: q[0..., ..<split], k: k[0..., ..<split], v: v[0..., ..<split],
+                        a: a[0..., ..<split], b: b[0..., ..<split], aLog: aLog, dtBias: dtBias,
+                        state: state)
+                    let checkpoint = try XCTUnwrap(fused.checkpoint, label)
+                    XCTAssertTrue(
+                        arrayEqual(
+                            checkpoint.0, convInput[0..., split ..< (split + kernelSize - 1)]
+                        )
+                        .item(Bool.self), label)
+                    XCTAssertTrue(
+                        arrayEqual(checkpoint.1, checkpointState).item(Bool.self), label)
+                } else {
+                    XCTAssertNil(fused.checkpoint, label)
+                }
             }
         }
     }
@@ -689,6 +710,119 @@ final class Qwen4MoETests: XCTestCase {
             ).reshaped(1, tokens, streams * hidden)
             XCTAssertTrue(arrayEqual(injected, expected).item(Bool.self), "\(label) injected")
         }
+    }
+
+    // MARK: - MTP
+
+    private func textModel() throws -> Qwen4ExpModel {
+        let model = Qwen4ExpModel(try configuration().text)
+        try load(model, try model.sanitize(weights: referenceCheckpoint()))
+        return model
+    }
+
+    /// A verify step keeps the caches of its first token: rewound by its second token, they
+    /// match a step of the first token alone.
+    func testVerifyCheckpointRewindsToTheFirstToken() throws {
+        let model = try referenceModel()
+        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) }).reshaped(1, -1)
+        let verified = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: verified))
+        let single = verified.map { $0.copy() }
+
+        let step = MLXArray([Int32(321), Int32(654)]).reshaped(1, 2)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpCacheCheckpointIndexKey] = 1
+        let output = model(LMInput.Text(tokens: step), cache: verified, state: state)
+        XCTAssertEqual(output.state?[mtpLastHiddenStatesKey]?.shape, [1, 2, 4 * 64])
+        eval(output.logits)
+        XCTAssertEqual(rewindSpeculativePromptCache(verified, numTokens: 1), 1)
+        eval(model(step[0..., ..<1], cache: single))
+
+        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3)
+        let left = KVCacheTree.leaves(in: verified, includingAuxiliary: true)
+        let right = KVCacheTree.leaves(in: single, includingAuxiliary: true)
+        XCTAssertEqual(left.count, right.count)
+        for (x, y) in zip(left, right) {
+            XCTAssertEqual(x.cache.offset, y.cache.offset, "\(x.path)")
+            XCTAssertEqual(x.cache.state.map(\.shape), y.cache.state.map(\.shape), "\(x.path)")
+            for (u, v) in zip(x.cache.state, y.cache.state) {
+                XCTAssertTrue(
+                    allClose(u, v, rtol: tolerance, atol: tolerance).item(Bool.self), "\(x.path)")
+            }
+        }
+    }
+
+    /// Greedy decoding with MTP writes the tokens plain decoding writes, the drafts rejected
+    /// and rewound round after round, for the text and the vision target.
+    func testMTPDecodingWritesTheGreedyTokens() throws {
+        let targets: [(String, any LanguageModel)] = [
+            ("vlm", try referenceModel()), ("llm", try textModel()),
+        ]
+        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) })
+        let parameters = GenerateParameters(maxTokens: 16, temperature: 0)
+        for (label, target) in targets {
+            MLXRandom.seed(9)
+            let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
+            eval(drafter)
+
+            var plain = try TokenIterator(
+                input: LMInput(tokens: prompt), model: target, parameters: parameters)
+            var expected = [Int]()
+            while let token = plain.next() { expected.append(token) }
+
+            var speculative = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: prompt), mainModel: target, drafter: drafter,
+                parameters: parameters, blockSize: 2)
+            var tokens = [Int]()
+            while let token = speculative.next() { tokens.append(token) }
+
+            XCTAssertEqual(tokens, expected, label)
+            XCTAssertGreaterThan(speculative.proposedDraftTokens, 0, label)
+            XCTAssertNil(speculative.passthroughReason, label)
+        }
+    }
+
+    /// Each registry creates its drafter for a Qwen4 MoE checkpoint.
+    func testDraftersRegisterForQwen4Checkpoints() async throws {
+        let shared = try await MTPDrafterTypeRegistry.shared.createModel(
+            configuration: configurationData, modelType: "qwen4_moe")
+        XCTAssertTrue(shared is Qwen4ExpMTPDraftModel)
+        let vision = try await MTPDrafterTypeRegistry.visionLanguage.createModel(
+            configuration: configurationData, modelType: "qwen4_moe")
+        XCTAssertTrue(vision is Qwen4MoEMTPDraftModel)
+    }
+
+    /// A head checkpoint keeps the head's tensors, its zero-centred norms as `1 + w` unless
+    /// converted, and refuses the transformers expert layout.
+    func testMTPCheckpointKeepsTheHeadWithItsNorms() throws {
+        let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
+        let weights = [
+            "language_model.mtp.pre_fc_norm_hidden.weight": MLXArray.zeros([4]),
+            "mtp.layers.0.self_attn.q_norm.weight": MLXArray.zeros([4]),
+            "mtp.fc_hidden.weight": MLXArray.ones([4]),
+            "language_model.model.layers.0.mlp.gate.weight": MLXArray.ones([4]),
+            "lm_head.weight": MLXArray.ones([4]),
+        ]
+        let raw = try drafter.prepareCheckpoint(.init(weights: weights)).weights
+        XCTAssertEqual(
+            Set(raw.keys),
+            [
+                "mtp.pre_fc_norm_hidden.weight", "mtp.layers.0.self_attn.q_norm.weight",
+                "mtp.fc_hidden.weight",
+            ])
+        XCTAssertEqual(raw["mtp.pre_fc_norm_hidden.weight"]?.asArray(Float.self), [1, 1, 1, 1])
+        XCTAssertEqual(raw["mtp.fc_hidden.weight"]?.asArray(Float.self), [1, 1, 1, 1])
+
+        let converted = try drafter.prepareCheckpoint(
+            .init(weights: weights, metadata: drafter.modelConversionMetadata)
+        ).weights
+        XCTAssertEqual(
+            converted["mtp.layers.0.self_attn.q_norm.weight"]?.asArray(Float.self), [0, 0, 0, 0])
+
+        XCTAssertThrowsError(
+            try drafter.prepareCheckpoint(
+                .init(weights: ["mtp.layers.0.mlp.experts.gate_up_proj": MLXArray.ones([4])])))
     }
 
     /// Logits of a prefill, then of decoding the rest of `tokens` one at a time.

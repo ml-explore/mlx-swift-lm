@@ -2055,6 +2055,11 @@ public class MambaCache: ArraysCache {
         super.init(size: 2, leftPadding: leftPadding)
     }
 
+    /// A recurrent cache of `size` slots, every one rewound with the checkpoint.
+    package init(size: Int) {
+        super.init(size: size)
+    }
+
     /// Save the recurrent state at the last unconditionally committed token
     /// inside a speculative verification pass.
     package func saveSpeculativeCheckpoint(
@@ -2062,8 +2067,14 @@ public class MambaCache: ArraysCache {
         recurrentState: MLXArray,
         advancedBy tokenCount: Int
     ) {
+        saveSpeculativeCheckpoint(states: [convState, recurrentState], advancedBy: tokenCount)
+    }
+
+    /// Save every slot at the last unconditionally committed token inside a
+    /// speculative verification pass.
+    package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
         speculativeCheckpoint = SpeculativeCheckpoint(
-            state: [convState, recurrentState],
+            state: states,
             offset: offset,
             leftPadding: leftPadding.map { $0 - tokenCount },
             lengths: lengths.map { $0 - tokenCount })
@@ -3075,7 +3086,8 @@ package func rewindSpeculativePromptCache(
     guard numTokens > 0,
         cache.allSatisfy({ entry in
             if entry.isTrimmable {
-                return entry.offset >= numTokens
+                // A cache list holds its offsets in its children.
+                return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
             // A recurrent checkpoint records one atomic verify step. Models
