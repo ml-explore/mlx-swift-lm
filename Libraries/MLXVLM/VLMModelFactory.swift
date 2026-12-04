@@ -96,6 +96,9 @@ public enum VLMTypeRegistry {
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
+        "qwen4": create(Qwen4VLConfiguration.self, Qwen4VL.init),
+        "qwen4_moe": create(Qwen4VLConfiguration.self, Qwen4VL.init),
+        "qwen4_exp": create(Qwen4VLConfiguration.self, Qwen4VL.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
@@ -137,6 +140,10 @@ public enum VLMProcessorTypeRegistry {
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
         "Qwen3_8_VLProcessor": create(
             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
+        "Qwen4VLProcessor": create(
+            Qwen4VLProcessorConfiguration.self, Qwen4VLProcessor.init),
+        "Qwen4_VLProcessor": create(
+            Qwen4VLProcessorConfiguration.self, Qwen4VLProcessor.init),
         "Idefics3Processor": create(
             Idefics3ProcessorConfiguration.self, Idefics3Processor.init),
         "Gemma3Processor": create(
@@ -310,6 +317,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    static public let qwen4_35B_A3B_4bit = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit",
+        defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
     static public let bonsai2_27B_ternary_2bit = ModelConfiguration(
         id: "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
         defaultPrompt: "Describe the image in English",
@@ -346,6 +359,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_5_35B_A3B_4bit,
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
+            qwen4_35B_A3B_4bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
         ]

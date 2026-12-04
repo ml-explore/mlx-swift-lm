@@ -73,6 +73,7 @@ The following models have been tried:
 - HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx
 - mlx-community/Muse-Glimmer-30B-4bit
 - mlx-community/Inkling-2-Mini-4bit
+- mlx-community/Qwen4-35B-A3B-4bit
 
 Currently supported model types are:
 
@@ -86,6 +87,7 @@ Currently supported model types are:
 - muse_glimmer
 - inkling2, inkling2_loop
 - diffusion_gemma
+- qwen4, qwen4_moe, qwen4_exp
 
 ## DiffusionGemma
 
@@ -138,6 +140,20 @@ variance-normalized caches are not supported. Rotating capacity can retain a tai
 but not a pinned prefix.
 
 See [llm-tool](../../Tools/llm-tool)
+
+## Qwen 4
+
+Qwen 4 (`qwen4`) and Qwen 4 MoE (`qwen4_moe`, including `Qwen4-35B-A3B`) load through
+`VLMModelFactory` for text, image, and 2 fps paired-frame video input, or through
+`LLMModelFactory` (`qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`) for text-only
+inference. In `MLXVLM`, the vision tower loads on the first image or video
+(`OnDemandComponent(.vision)`), so text-only conversations do not keep vision weights in
+memory.
+
+The chat template defaults `reasoning_effort` to `"high"`. Pass another level in
+`additionalContext`, for example `["reasoning_effort": "low"]` (`"off"`, `"low"`,
+`"high"`, or `"xhigh"`). Reasoning spans (`<think>...</think>`) and XML tool calls
+(`.xmlFunction`) stream automatically through `QwenReasoningProtocol.tagged`.
 
 # Adding a Model
 

@@ -73,6 +73,10 @@ public enum LLMTypeRegistry {
         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
+        "qwen4": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_text": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_moe_text": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
@@ -392,6 +396,12 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    static public let qwen4_35b_a3b_4bit_text = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit-text",
+        defaultPrompt: "Why is the sky blue?",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
     static public let mellum2_1_12b_a2_5b_thinking_6bit = ModelConfiguration(
         id: "mlx-community/Mellum2.1-12B-A2.5B-Thinking-6bit",
         defaultPrompt: "Write a Swift function that checks whether a string is a palindrome."
@@ -639,6 +649,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_6_27b_4bit,
             qwen3_8_27b_4bit,
             qwen3_8_27b_8bit,
+            qwen4_35b_a3b_4bit_text,
             mellum2_1_12b_a2_5b_thinking_6bit,
             smolLM_135M_4bit,
             deepseek_r1_4bit,

@@ -70,6 +70,7 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
     /// Shared instance, preloaded with this package's built-in loading rules.
     public static let shared = VLMProcessorLoadingRegistry(resolvers: [
         Qwen35ProcessorLoadingResolver(),
+        Qwen4ProcessorLoadingResolver(),
         Inkling2ProcessorLoadingResolver(),
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
@@ -156,5 +157,36 @@ public struct Qwen35ProcessorLoadingResolver: VLMProcessorLoadingResolver {
         return VLMProcessorConfiguration(
             data: try JSONEncoder().encode(processorConfiguration),
             processorType: "Qwen3VLProcessor")
+    }
+}
+
+/// Supplies missing processor metadata or processor_class for Qwen4 / Qwen4-MoE checkpoints.
+public struct Qwen4ProcessorLoadingResolver: VLMProcessorLoadingResolver {
+    private static let supportedModelTypes: Set<String> = ["qwen4", "qwen4_moe", "qwen4_exp"]
+
+    public init() {}
+
+    public func fallbackProcessorConfiguration(
+        for context: VLMProcessorLoadingContext
+    ) throws -> VLMProcessorConfiguration? {
+        guard Self.supportedModelTypes.contains(context.modelType) else { return nil }
+        let modelConfiguration = try JSONDecoder.json5().decode(
+            Qwen4VLConfiguration.self, from: context.configurationData)
+        let processorConfiguration = Qwen4VLProcessorConfiguration(
+            visionConfiguration: modelConfiguration.visionConfiguration)
+        return VLMProcessorConfiguration(
+            data: try JSONEncoder().encode(processorConfiguration),
+            processorType: "Qwen4VLProcessor")
+    }
+
+    public func processorType(
+        for context: VLMProcessorLoadingContext,
+        declaredProcessorType: String?
+    ) throws -> String? {
+        guard Self.supportedModelTypes.contains(context.modelType) else { return nil }
+        if let declaredProcessorType, !declaredProcessorType.isEmpty {
+            return declaredProcessorType
+        }
+        return "Qwen4VLProcessor"
     }
 }

@@ -368,6 +368,36 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
         private let _deepstackVisualIndexes: [Int]?
         public var deepstackVisualIndexes: [Int] { _deepstackVisualIndexes ?? [] }
 
+        init(
+            modelType: String = "qwen3_vl",
+            depth: Int,
+            hiddenSize: Int,
+            intermediateSize: Int,
+            outHiddenSize: Int,
+            numHeads: Int,
+            patchSize: Int = 16,
+            spatialMergeSize: Int = 2,
+            temporalPatchSize: Int = 2,
+            numPositionEmbeddings: Int,
+            inChannels: Int = 3,
+            hiddenAct: String = "gelu_pytorch_tanh",
+            deepstackVisualIndexes: [Int] = []
+        ) {
+            self.modelType = modelType
+            self.depth = depth
+            self.hiddenSize = hiddenSize
+            self.intermediateSize = intermediateSize
+            self.outHiddenSize = outHiddenSize
+            self.numHeads = numHeads
+            self.patchSize = patchSize
+            self.spatialMergeSize = spatialMergeSize
+            self.temporalPatchSize = temporalPatchSize
+            self.numPositionEmbeddings = numPositionEmbeddings
+            self._inChannels = inChannels
+            self._hiddenAct = hiddenAct
+            self._deepstackVisualIndexes = deepstackVisualIndexes
+        }
+
         enum CodingKeys: String, CodingKey {
             case modelType = "model_type"
             case depth
@@ -913,18 +943,20 @@ enum Qwen3VLVision {
 
             // Step 2: Batch embedding lookup
             let indicesTensors = cornerIndices.map { concatenated($0, axis: 0).asType(.int32) }
+            let cornerEmbedsList = indicesTensors.map { posEmbed($0) }
+            let embedDType = cornerEmbedsList[0].dtype
             let weightsTensors = cornerWeights.map {
-                concatenated($0, axis: 0).asType(posEmbed.weight.dtype)
+                concatenated($0, axis: 0).asType(embedDType)
             }
 
             let totalPatches = indicesTensors[0].dim(0)
             var patchPosEmbeds = MLXArray.zeros(
-                [totalPatches, hiddenSize], dtype: posEmbed.weight.dtype)
+                [totalPatches, hiddenSize], dtype: embedDType)
 
             for cornerIdx in 0 ..< 4 {
-                let cornerEmbeds = posEmbed(indicesTensors[cornerIdx])
                 let weighted =
-                    cornerEmbeds * expandedDimensions(weightsTensors[cornerIdx], axis: -1)
+                    cornerEmbedsList[cornerIdx]
+                    * expandedDimensions(weightsTensors[cornerIdx], axis: -1)
                 patchPosEmbeds = patchPosEmbeds + weighted
             }
 

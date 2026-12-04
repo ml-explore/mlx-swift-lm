@@ -57,6 +57,7 @@ Currently supported model types are:
 - Qwen3
 - Qwen3-Next
 - Qwen3.8-Flash-Next
+- Qwen4 / Qwen4-MoE
 - Starcoder2
 - MiMo
 - MiMo_v2_flash

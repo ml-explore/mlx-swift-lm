@@ -32,12 +32,13 @@ LLMRegistry.mistralNeMo4bit       // mlx-community/Mistral-Nemo-Instruct-2407-4b
 ### Qwen
 
 ```swift
-// model_type: "qwen2", "qwen3", "qwen3_moe"
-LLMRegistry.qwen2_5_7b            // mlx-community/Qwen2.5-7B-Instruct-4bit
-LLMRegistry.qwen2_5_1_5b          // mlx-community/Qwen2.5-1.5B-Instruct-4bit
-LLMRegistry.qwen3_4b_4bit         // mlx-community/Qwen3-4B-4bit
-LLMRegistry.qwen3_8b_4bit         // mlx-community/Qwen3-8B-4bit
-LLMRegistry.qwen3MoE_30b_a3b_4bit // mlx-community/Qwen3-30B-A3B-4bit
+// model_type: "qwen2", "qwen3", "qwen3_moe", "qwen4", "qwen4_moe"
+LLMRegistry.qwen2_5_7b             // mlx-community/Qwen2.5-7B-Instruct-4bit
+LLMRegistry.qwen2_5_1_5b           // mlx-community/Qwen2.5-1.5B-Instruct-4bit
+LLMRegistry.qwen3_4b_4bit          // mlx-community/Qwen3-4B-4bit
+LLMRegistry.qwen3_8b_4bit          // mlx-community/Qwen3-8B-4bit
+LLMRegistry.qwen3MoE_30b_a3b_4bit  // mlx-community/Qwen3-30B-A3B-4bit
+LLMRegistry.qwen4_35b_a3b_4bit_text // mlx-community/Qwen4-35B-A3B-4bit-text
 ```
 
 ### Gemma
@@ -112,7 +113,8 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `bailing_moe` | Bailing MoE |
 | `gpt_oss` | GPT OSS |
 | `minicpm` | MiniCPM |
-| `qwen4_exp` | Qwen3.8-Flash-Next (text only; no MTP or vision tower) |
+| `qwen4_exp` | Qwen3.8-Flash-Next (text in `MLXLLM`, vision/video in `MLXVLM`; no MTP) |
+| `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` | Qwen 4 and Qwen 4 MoE (`Qwen4-35B-A3B`; text in `MLXLLM`) |
 | `ricursive` | Ricursive (Ripple-65B Preview) |
 
 ### LFM3 tokenizer requirements
@@ -149,10 +151,11 @@ files instead of downloading them. Set these variables in the test process
 ### Qwen VL
 
 ```swift
-// model_type: "qwen2_vl", "qwen2_5_vl", "qwen3_vl"
+// model_type: "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen4", "qwen4_moe"
 VLMRegistry.qwen2VL2BInstruct4Bit   // mlx-community/Qwen2-VL-2B-Instruct-4bit
 VLMRegistry.qwen2_5VL3BInstruct4Bit // mlx-community/Qwen2.5-VL-3B-Instruct-4bit
 VLMRegistry.qwen3VL4BInstruct4Bit   // lmstudio-community/Qwen3-VL-4B-Instruct-MLX-4bit
+VLMRegistry.qwen4_35B_A3B_4bit      // mlx-community/Qwen4-35B-A3B-4bit
 ```
 
 ### Gemma Vision
