@@ -283,12 +283,12 @@ private let hyperConnectionUpSource = """
         if (lane == 0) mixed[d] = total * static_cast<T>(1.0f / G);
     """
 
-/// Whether ``qwen4ExpHyperConnection(_:normWeight:eps:down:up:streams:lowrank:)`` runs for
-/// one row of `hyper` with these projections.
 /// The most token rows the decode kernels take: up to it, mlx runs each row through the same
 /// matrix-vector arithmetic, and its gated delta step runs token by token.
 let qwen4ExpKernelRows = 8
 
+/// Whether ``qwen4ExpHyperConnection(_:normWeight:eps:down:up:streams:lowrank:)`` runs for
+/// the rows of `hyper` with these projections.
 func qwen4ExpSupportsHyperConnection(
     _ hyper: MLXArray, normWeight: MLXArray, down: Linear, up: Linear, streams: Int,
     lowrank: Int

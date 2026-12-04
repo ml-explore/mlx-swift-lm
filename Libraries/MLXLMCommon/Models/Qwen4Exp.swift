@@ -1937,6 +1937,24 @@ package final class Qwen4ExpModelInner: Module {
         return (hyperConnectionMixer(h).mixed, h)
     }
 
+    /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an
+    /// MTP head reads, prefilled in the chunks of `prefill`.
+    package func prefillStreams(_ ids: MLXArray, cache: [KVCache], prefill: PrefillParameters)
+        throws -> (mixed: MLXArray, streams: MLXArray)
+    {
+        var streams = [MLXArray]()
+        let total = ids.dim(1)
+        let processed = try prefill.forEachChunk(total: total) { range in
+            streams.append(forward(ids[0..., range], cache: cache).streams)
+            asyncEval(cache, streams)
+        }
+        if processed > 0 { eval(cache) }
+        let last = forward(ids[0..., processed...], cache: cache)
+        streams.append(last.streams)
+        prefill.progress?(total, total)
+        return (last.mixed[0..., (-1)..., 0...], concatenated(streams, axis: 1))
+    }
+
     private func rotary(positions: MLXArray?, batch: Int, length: Int, cache: [KVCache]?)
         -> Qwen4ExpRotary
     {
@@ -2241,6 +2259,14 @@ package func qwen4ExpValidateMTPTarget(
     }
 }
 
+/// `state` with the target's `streams` for the head, which attends over its own caches only.
+package func qwen4ExpMTPState(_ state: LMOutput.State?, streams: MLXArray) -> LMOutput.State {
+    var state = state ?? LMOutput.State()
+    state[mtpLastHiddenStatesKey] = streams
+    state[mtpSharedKVSourceIndicesKey] = [:]
+    return state
+}
+
 /// The target's tensors, which an MTP head checkpoint need not read.
 package let qwen4ExpMTPExcludedNamespaces = [
     "model", "language_model.model", "language_model.lm_head", "lm_head", "vision_tower",
@@ -2379,10 +2405,18 @@ package final class Qwen4ExpMTPPredictor: Module {
         let prompt = normalizedMTPTokenBatch(promptTokens)
         guard prompt.dim(-1) > 0 else { return }
         let shifted = concatenated([prompt[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
-        let streams = self(
-            shifted, streams: targetStreams[0..., ..<shifted.dim(1), 0...], target: target,
-            cache: state.cache)
-        state.nextPosition = shifted.dim(1)
+        // In prefill chunks, so a long prompt never builds its whole attention at once.
+        let total = shifted.dim(1)
+        let step = PrefillParameters.defaultStepSize
+        var streams = MLXArray()
+        for start in stride(from: 0, to: total, by: step) {
+            let range = start ..< min(start + step, total)
+            streams = self(
+                shifted[0..., range], streams: targetStreams[0..., range, 0...], target: target,
+                cache: state.cache)
+            if range.upperBound < total { asyncEval(state.cache) }
+        }
+        state.nextPosition = total
         state.seedToken = sample(streams, target: target, sampler: sampler)
         state.proposalAppended = 0
     }
