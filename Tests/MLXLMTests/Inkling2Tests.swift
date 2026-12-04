@@ -1513,6 +1513,282 @@ struct Inkling2CheckpointTests {
         #expect(checkpoint.weights["markov_head.fold.weight"]?.shape == [50, 8])
         #expect(checkpoint.weights["model.llm.unembed.weight"] == nil)
     }
+
+    // MARK: oQ layout
+
+    /// The layers, local layers, loop and vision depth of Inkling 2 Mini, at small dimensions.
+    static let oqJSON = """
+        {
+          "model_type": "inkling2_loop",
+          "text_config": {
+            "hidden_size": 64, "num_hidden_layers": 24, "vocab_size": 50,
+            "unpadded_vocab_size": 48, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 32, "sliding_window_size": 8,
+            "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+            "d_rel": 8, "rel_extent": 16, "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
+            "rms_norm_eps": 1e-06, "qk_l2_clip_threshold": 22.6, "rel_l2_clip_threshold": 8.0,
+            "sconv_kernel_size": 4, "n_layers_per_attn_res_block": 6, "n_routed_experts": 4,
+            "num_experts_per_tok": 2, "intermediate_size": 64, "mlp_gate_softcap": 4.0,
+            "mlp_up_softcap": 25.0, "route_scale": 2.0, "final_logit_softcapping": 30.0,
+            "loop_config": {
+              "core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 8,
+              "is_varloop": false
+            }
+          },
+          "vision_config": {
+            "native_patch_size": 2, "adapter_merge_size": 2, "projection_hidden_dim": 64,
+            "hidden_size": 32, "num_hidden_layers": 23, "num_attention_heads": 2,
+            "posemb_grid_size": 4
+          }
+        }
+        """
+
+    static func oqConfiguration() throws -> Inkling2Configuration {
+        try JSONDecoder().decode(Inkling2Configuration.self, from: Data(oqJSON.utf8))
+    }
+
+    /// The tensors of `mlx-community/Inkling-2-Mini-oQ4e-mtp`, with the names of its
+    /// `model.safetensors.index.json` and its shapes at the dimensions of `oqJSON`: the experts
+    /// of layers 0-19 are NVFP4, those of layers 20-23 affine 4-bit, the other projections, the
+    /// embedding and the head affine 8-bit.
+    static func oqTensors(_ config: Inkling2Configuration) -> [String: MLXArray] {
+        let c = config.textConfiguration
+        let d = c.hiddenSize
+        let k = c.convolutionKernelSize
+        var tensors = [String: MLXArray]()
+        func tensor(_ name: String, _ shape: [Int], _ dtype: DType = .bfloat16) {
+            tensors[name] = MLXArray.zeros(shape, dtype: dtype)
+        }
+        func affine(_ path: String, _ rows: [Int], inputs: Int, bits: Int) {
+            tensor("\(path).weight", rows + [inputs * bits / 32], .uint32)
+            tensor("\(path).scales", rows + [inputs / 64])
+            tensor("\(path).biases", rows + [inputs / 64])
+        }
+        func nvfp4(_ path: String, _ rows: [Int], inputs: Int) {
+            tensor("\(path).weight", rows + [inputs / 8], .uint32)
+            tensor("\(path).scales", rows + [inputs / 16], .uint8)
+            tensor("\(path).global_scale", [rows[0]], .float32)
+        }
+
+        affine("lm_head", [c.vocabularySize], inputs: d, bits: 8)
+        affine("model.embed", [c.vocabularySize], inputs: d, bits: 8)
+        tensor("model.embed_norm.weight", [d])
+        tensor("model.norm.weight", [d])
+        tensor("model.final_input.query", [1, d], .float32)
+        for layer in 0 ..< c.hiddenLayers {
+            let p = "model.layers.\(layer)."
+            let sliding = c.isSliding(layer)
+            let heads = sliding ? c.slidingAttentionHeads : c.attentionHeads
+            let kvHeads = sliding ? c.slidingKVHeads : c.kvHeads
+            let headDim = sliding ? c.slidingHeadDim : c.headDim
+            let (q, kv, r) = (heads * headDim, kvHeads * headDim, heads * c.relativeDim)
+            if sliding {
+                affine(p + "attn.in_proj", [2 * q + 2 * kv + r + heads], inputs: d, bits: 8)
+                tensor(p + "attn.k_conv", [kv, k])
+                tensor(p + "attn.v_conv", [kv, k])
+                tensor(p + "attn_norm.weight", [d])
+            } else {
+                affine(p + "attn.q_proj", [2 * q + r + heads], inputs: d, bits: 8)
+                for n in ["k", "v"] {
+                    affine(p + "attn.\(n)_proj", [kv + kvHeads * k], inputs: d, bits: 8)
+                    tensor(p + "attn.\(n)_static", [k, kv])
+                }
+                for n in ["q", "k", "v"] { tensor(p + "\(n)_input_norm.weight", [d]) }
+            }
+            affine(p + "attn.o_proj", [d], inputs: q, bits: 8)
+            tensor(p + "attn.q_scale", [heads, headDim])
+            tensor(p + "attn.r_scale", [heads, c.relativeDim])
+            tensor(
+                p + "attn.rel_proj", [c.relativeDim, sliding ? c.slidingWindow : c.relativeExtent])
+            tensor(p + "attn_conv", [d, k])
+            tensor(p + "mlp_conv", [d, k])
+            if layer > 0 { tensor(p + "attn_input.query", [sliding ? 1 : 3, d], .float32) }
+            tensor(p + "mlp_input.query", [1, d], .float32)
+            tensor(p + "mlp_norm.weight", [d])
+            tensor(p + "mlp.router_weight", [c.experts, d], .float32)
+            tensor(p + "mlp.router_bias", [c.experts], .float32)
+            let hidden = c.intermediateSize
+            if layer < 20 {
+                nvfp4(p + "mlp.experts.w13", [c.experts, 2 * hidden], inputs: d)
+                nvfp4(p + "mlp.experts.w2", [c.experts, d], inputs: hidden)
+            } else {
+                affine(p + "mlp.experts.w13", [c.experts, 2 * hidden], inputs: d, bits: 4)
+                affine(p + "mlp.experts.w2", [c.experts, d], inputs: hidden, bits: 4)
+            }
+            if let loop = c.loop, loop.core.contains(layer) {
+                tensor(p + "loop_down", [4, 2, d, loop.gateRank], .float32)
+                tensor(p + "loop_gain_forget", [4, loop.gateRank, 2 * d], .float32)
+                tensor(p + "loop_message.query", [4, d], .float32)
+            }
+        }
+
+        let v = config.visionConfiguration!
+        let (h, b) = (v.hiddenSize, "vision_tower.backbone.")
+        tensor(b + "embeddings.class_embedding", [h])
+        tensor(b + "embeddings.cls_position_embedding", [h])
+        tensor(b + "embeddings.patch_embedding.weight", [h, 3 * v.patchSize * v.patchSize])
+        tensor(b + "embeddings.position_embedding", [v.positionGridSize * v.positionGridSize, h])
+        tensor(b + "ln_pre.weight", [h])
+        tensor(b + "ln_pre.bias", [h])
+        for layer in 0 ..< v.hiddenLayers {
+            let p = "\(b)layers.\(layer)."
+            for n in ["ln_1.weight", "ln_1.bias", "ln_2.weight", "ln_2.bias", "ls_1.gamma"]
+                + ["ls_2.gamma", "mlp.c_proj.bias"]
+            {
+                tensor(p + n, [h])
+            }
+            for n in ["q", "k", "v", "out"] {
+                tensor(p + "self_attn.\(n)_proj.weight", [h, h])
+                tensor(p + "self_attn.\(n)_proj.bias", [h])
+            }
+            tensor(p + "mlp.c_fc.weight", [4 * h, h])
+            tensor(p + "mlp.c_fc.bias", [4 * h])
+            tensor(p + "mlp.c_proj.weight", [h, 4 * h])
+        }
+        let merged = v.mergeSize * v.mergeSize * h
+        tensor("vision_tower.proj_in.weight", [v.projectionHiddenSize, merged])
+        tensor("vision_tower.proj_out.weight", [d, v.projectionHiddenSize])
+        return tensors
+    }
+
+    /// The `quantization` of the checkpoint's `config.json`, keyed by the oQ layer names.
+    static func oqQuantization(_ c: Inkling2TextConfiguration) throws
+        -> BaseConfiguration.PerLayerQuantization?
+    {
+        let affine8: [String: Any] = ["group_size": 64, "bits": 8, "mode": "affine"]
+        let nvfp4: [String: Any] = ["group_size": 16, "bits": 4, "mode": "nvfp4"]
+        var settings: [String: Any] = [
+            "group_size": 64, "bits": 4, "mode": "affine", "model.embed": affine8,
+            "lm_head": affine8,
+        ]
+        for layer in 0 ..< c.hiddenLayers {
+            let p = "model.layers.\(layer)."
+            for projection in c.isSliding(layer) ? ["in_proj"] : ["q_proj", "k_proj", "v_proj"] {
+                settings[p + "attn.\(projection)"] = affine8
+            }
+            settings[p + "attn.o_proj"] = affine8
+            if layer < 20 {
+                settings[p + "mlp.experts.w13"] = nvfp4
+                settings[p + "mlp.experts.w2"] = nvfp4
+            }
+        }
+        let data = try JSONSerialization.data(
+            withJSONObject: ["model_type": "inkling2_loop", "quantization": settings])
+        return try JSONDecoder().decode(BaseConfiguration.self, from: data).perLayerQuantization
+    }
+
+    @Test("Every tensor of Inkling-2-Mini-oQ4e-mtp loads into the model at its precision")
+    func oqCheckpointLoads() throws {
+        let config = try Self.oqConfiguration()
+        let tensors = Self.oqTensors(config)
+        #expect(tensors.count == 1098)
+        let model = Inkling2(config)
+        let checkpoint = try model.prepareCheckpoint(
+            ModelCheckpoint(
+                weights: tensors,
+                perLayerQuantization: try #require(
+                    try Self.oqQuantization(config.textConfiguration))))
+        // Strict: every parameter is set, none is left over and every shape matches.
+        try applyCheckpoint(checkpoint, to: model)
+
+        let modules = Dictionary(uniqueKeysWithValues: model.namedModules())
+        let layer0 = "language_model.layers.0.self_attn."
+        let layer5 = "language_model.layers.5.self_attn."
+        for path in [
+            "\(layer0)q_proj", "\(layer0)k_proj", "\(layer0)sink_proj", "\(layer5)gate_proj",
+            "\(layer5)k_proj", "\(layer5)k_sconv.weight_proj", "\(layer5)o_proj", "lm_head",
+        ] {
+            #expect((modules[path] as? QuantizedLinear)?.bits == 8, "\(path)")
+        }
+        #expect((modules["language_model.embed_tokens"] as? QuantizedEmbedding)?.bits == 8)
+    }
+
+    @Test("Fused oQ projections split into rows that concatenate back to the fused tensors")
+    func oqSplitValues() throws {
+        let c = try Self.oqConfiguration().textConfiguration
+        let d = c.hiddenSize
+        let rows = 2 * 64 + 2 * 32 + 16 + 2
+        let (weight, scales, optionalBiases) = MLX.quantized(
+            MLXRandom.normal([rows, d]), groupSize: 64, bits: 8)
+        let rank = 8
+        let down = (0 ..< 4).map { _ in MLXRandom.normal([rank, 2 * d]) }
+        let gain = (0 ..< 4).map { _ in MLXRandom.normal([d, rank]) }
+        let forget = (0 ..< 4).map { _ in MLXRandom.normal([d, rank]) }
+        // The oQ layout of the controllers of each of q, k, v and mlp.
+        let loopDown = stacked(down.map { $0.reshaped(rank, 2, d).transposed(1, 2, 0) })
+        let loopGainForget = stacked(
+            zip(gain, forget).map { concatenated([$0.transposed(), $1.transposed()], axis: 1) })
+
+        let biases = try #require(optionalBiases)
+        let weights = try Inkling2Checkpoint.convertingOQLayout(
+            ModelCheckpoint(weights: [
+                "model.layers.0.attn.in_proj.weight": weight,
+                "model.layers.0.attn.in_proj.scales": scales,
+                "model.layers.0.attn.in_proj.biases": biases,
+                "model.layers.6.loop_down": loopDown,
+                "model.layers.6.loop_gain_forget": loopGainForget,
+            ]), configuration: c
+        ).weights
+
+        let attention = "model.language_model.layers.0.self_attn."
+        let parts = ["q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj"]
+        #expect(weights["\(attention)q_proj.weight"]?.shape == [64, 16])
+        #expect(weights["\(attention)sink_proj.scales"]?.shape == [2, 1])
+        for (name, fused) in [("weight", weight), ("scales", scales), ("biases", biases)] {
+            let split = try parts.map { try #require(weights["\(attention)\($0).\(name)"]) }
+            #expect(arrayEqual(concatenated(split), fused).item(Bool.self), "\(name)")
+        }
+
+        let gates = "model.language_model.layers.6."
+        for (i, gate) in ["q", "k", "v", "mlp"].enumerated() {
+            let path = "\(gates)\(gate)_message_gate."
+            let downProj = try #require(weights["\(path)down_proj.weight"])
+            #expect(downProj.dtype == .bfloat16)
+            #expect(arrayEqual(downProj, down[i].asType(.bfloat16)).item(Bool.self), "\(gate)")
+            let gainProj = try #require(weights["\(path)message_gate_proj.weight"])
+            let forgetProj = try #require(weights["\(path)forget_gate_proj.weight"])
+            #expect(arrayEqual(gainProj, gain[i]).item(Bool.self), "\(gate)")
+            #expect(arrayEqual(forgetProj, forget[i]).item(Bool.self), "\(gate)")
+        }
+    }
+
+    @Test("Layer settings of a fused oQ projection apply to its parts, without the model scope")
+    func oqLayerSettings() throws {
+        let config = try Self.oqConfiguration()
+        let model = Inkling2(config)
+        let eight = BaseConfiguration.QuantizationOption.quantize(.init(groupSize: 64, bits: 8))
+        func settings(_ weights: [String: MLXArray], _ layers: [String]) throws -> Set<String> {
+            let checkpoint = try model.prepareCheckpoint(
+                ModelCheckpoint(
+                    weights: weights,
+                    perLayerQuantization: .init(
+                        quantization: .init(groupSize: 64, bits: 4),
+                        perLayerQuantization: Dictionary(
+                            uniqueKeysWithValues: layers.map { ($0, eight) }))))
+            return try Set(#require(checkpoint.perLayerQuantization).perLayerQuantization.keys)
+        }
+
+        let oq = try settings(
+            ["model.layers.0.attn.in_proj.weight": MLXArray.zeros([210, 16], dtype: .uint32)],
+            ["model.layers.0.attn.in_proj", "model.layers.5.attn.k_proj", "model.embed", "lm_head"])
+        let attention = "language_model.layers.0.self_attn."
+        #expect(
+            oq
+                == Set(
+                    ["q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj"].map {
+                        attention + $0
+                    } + [
+                        "language_model.layers.5.self_attn.k_proj",
+                        "language_model.layers.5.self_attn.k_sconv.weight_proj",
+                        "language_model.embed_tokens", "lm_head",
+                    ]))
+
+        // The scope also leaves the settings of mlx-vlm's layout, as in Inkling-2-Mini-OptiQ-4bit.
+        let converted = try settings(
+            ["model.language_model.norm.weight": MLXArray.zeros([64])],
+            ["model.language_model.layers.0.self_attn.q_proj", "lm_head"])
+        #expect(converted == ["language_model.layers.0.self_attn.q_proj", "lm_head"])
+    }
 }
 
 // MARK: - Processor
