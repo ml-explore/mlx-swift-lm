@@ -91,6 +91,12 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// A Jinja chat template replacing the checkpoint's.
+    ///
+    /// ## See Also
+    /// - ``ModelConfiguration/chatTemplate``
+    public var chatTemplate: String?
+
     public init(
         modelDirectory: URL,
         tokenizerDirectory: URL,
@@ -104,7 +110,8 @@ public struct ResolvedModelConfiguration: Sendable {
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
-        excludedComponents: Set<ModelComponent> = []
+        excludedComponents: Set<ModelComponent> = [],
+        chatTemplate: String? = nil
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -119,6 +126,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
+        self.chatTemplate = chatTemplate
     }
 }
 

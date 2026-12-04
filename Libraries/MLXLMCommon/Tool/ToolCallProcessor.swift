@@ -796,12 +796,13 @@ public class ToolCallProcessor {
                 let bufferedToolCall = String(toolCallBuffer[..<frameEnd])
                 let trailingToken = String(toolCallBuffer[frameEnd...])
 
-                // Parse the tool call using the parser.
-                if let toolCall = parser.parse(content: bufferedToolCall, tools: tools) {
+                // Parse the frame's calls using the parser.
+                let frameCalls = parser.parseFrame(content: bufferedToolCall, tools: tools)
+                if !frameCalls.isEmpty {
                     if !leadingTokenWasRecorded {
                         recordResponse(leadingToken ?? "")
                     }
-                    appendToolCall(toolCall, rawText: bufferedToolCall)
+                    _ = appendToolCalls(frameCalls, rawText: bufferedToolCall)
                     state = .normal
                     toolCallBuffer = ""
 

@@ -160,6 +160,16 @@ public struct ModelConfiguration: Sendable {
     /// Sampling defaults supplied by the checkpoint's `generation_config.json`.
     public var generationConfig: GenerationConfigFile? = nil
 
+    /// A Jinja chat template to render prompts with in place of the checkpoint's.
+    ///
+    /// `nil` uses the model's own template where it replaces the checkpoint's
+    /// (`ChatConventionsProviding.chatTemplate(replacingTemplateIn:)`), then
+    /// the checkpoint's. Models loaded by `LLMModelFactory` honor it. The
+    /// tokenizer must conform to ``ChatTemplateRendering``, as the
+    /// swift-transformers integration does; one that does not throws
+    /// ``TokenizerError/missingChatTemplate``.
+    public var chatTemplate: String? = nil
+
     public init(
         id: String, revision: String = "main", modelSubdirectory: String? = nil,
         tokenizerSource: TokenizerSource? = nil,
@@ -231,7 +241,8 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
-            excludedComponents: excludedComponents)
+            excludedComponents: excludedComponents,
+            chatTemplate: chatTemplate)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -287,6 +298,7 @@ extension ModelConfiguration: Equatable {
             && lhs.weightFileSelection == rhs.weightFileSelection
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
+            && lhs.chatTemplate == rhs.chatTemplate
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 
