@@ -17,6 +17,7 @@ private let preservedStateKey = LMOutput.Key<Int>("tests.mtp.preservedState")
 private final class MockDrafter: Module, StatefulMTPDrafterModel {
     private(set) var draftBlockCallCount = 0
     var draftedTokenValue: Int32
+    let requiresPromptPrefill: Bool
     let requiresGreedySampling: Bool
     let compatibilityError: MTPDrafterCompatibilityError?
     /// Per-call record of what the iterator handed `draftBlock`: the
@@ -30,10 +31,12 @@ private final class MockDrafter: Module, StatefulMTPDrafterModel {
 
     init(
         draftedTokenValue: Int32 = 7,
+        requiresPromptPrefill: Bool = false,
         requiresGreedySampling: Bool = false,
         compatibilityError: MTPDrafterCompatibilityError? = nil
     ) {
         self.draftedTokenValue = draftedTokenValue
+        self.requiresPromptPrefill = requiresPromptPrefill
         self.requiresGreedySampling = requiresGreedySampling
         self.compatibilityError = compatibilityError
         super.init()
@@ -98,9 +101,12 @@ private final class MockDrafter: Module, StatefulMTPDrafterModel {
 
 /// Minimal `LanguageModel` mock that emits MTP state on every call when
 /// `mtpEmitFlagKey` is true. Returns shaped logits and a trimmable KV cache.
-private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvider {
+private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvider,
+    MTPChunkedPromptPrefillModel
+{
     var kvHeads: [Int] { [1] }
     var kvCacheStart: KVCacheStart { .deferred }
+    var supportsChunkedPromptPrefill: Bool = false
     let reportedCapabilities: LMModelCapabilities
     var capabilities: LMModelCapabilities { reportedCapabilities }
     /// Sequence of token values returned in increasing position order. Length
@@ -120,6 +126,7 @@ private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvid
 
     private(set) var callCount: Int = 0
     private(set) var lastIncomingEmitFlag: Bool? = nil
+    private(set) var lastPreparePrefill: PrefillParameters? = nil
     private(set) var incomingPreservedStateValues: [Int?] = []
     /// Sequence-axis span of each emitted sharedKV snapshot, in emit order.
     /// Tests assert this against the mock cache offset to pin the mock's
@@ -133,10 +140,11 @@ private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvid
     }
 
     func prepare(
-        _ input: LMInput, cache: [KVCache], state _: LMOutput.State?, prefill _: PrefillParameters
+        _ input: LMInput, cache: [KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     )
         throws -> PrepareResult
     {
+        lastPreparePrefill = prefill
         if let prepareLogitsStateValue {
             var state = LMOutput.State()
             state[preservedStateKey] = prepareLogitsStateValue
@@ -401,6 +409,53 @@ struct MTPPrefillReportingTests {
             blockSize: 4)
 
         #expect(log.positions == [2])
+    }
+
+    @Test("prefill forces unchunked when drafter requires prompt prefill by default")
+    func promptPrefillForcesUnchunkedByDefault() throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 7])
+        let drafter = MockDrafter(draftedTokenValue: 7, requiresPromptPrefill: true)
+        var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+        parameters.prefill = PrefillParameters(stepSize: 128, chunking: .balanced)
+
+        _ = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])),
+            mainModel: main,
+            drafter: drafter,
+            parameters: parameters,
+            blockSize: 4)
+
+        let received = try #require(main.lastPreparePrefill)
+        #expect(received.stepSize == Int.max)
+        if case .unchunked = received.chunking {
+            // expected
+        } else {
+            Issue.record("expected .unchunked chunking, got \(received.chunking)")
+        }
+    }
+
+    @Test("prefill keeps caller chunking when target supports chunked prompt prefill")
+    func promptPrefillPreservesChunkingWhenSupported() throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 7])
+        main.supportsChunkedPromptPrefill = true
+        let drafter = MockDrafter(draftedTokenValue: 7, requiresPromptPrefill: true)
+        var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+        parameters.prefill = PrefillParameters(stepSize: 128, chunking: .balanced)
+
+        _ = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])),
+            mainModel: main,
+            drafter: drafter,
+            parameters: parameters,
+            blockSize: 4)
+
+        let received = try #require(main.lastPreparePrefill)
+        #expect(received.stepSize == 128)
+        if case .balanced = received.chunking {
+            // expected
+        } else {
+            Issue.record("expected .balanced chunking, got \(received.chunking)")
+        }
     }
 }
 

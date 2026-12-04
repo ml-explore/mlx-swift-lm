@@ -142,6 +142,8 @@ final class LFM3OmniIntegrationTests: XCTestCase {
             let session = ChatSession(
                 container, generateParameters: .init(maxTokens: 48, temperature: 0))
             _ = try await session.respond(to: prompt, images: images, videos: [], audios: audios)
+            let evicted = await container.evict([.vision, .audio])
+            XCTAssertEqual(evicted, images.isEmpty ? [.audio] : [.vision])
             var answer = ""
             var cached = 0
             for try await event in session.streamDetails(
@@ -153,6 +155,11 @@ final class LFM3OmniIntegrationTests: XCTestCase {
             print("Omni text after media: \(answer), cached positions: \(cached)")
             XCTAssertGreaterThan(cached, 0)
             XCTAssertTrue(answer.lowercased().contains(expected), answer)
+            let encodersRemainEvicted = await container.perform { context in
+                (context.model as? LFM3Omni)?.onDemandComponents.allSatisfy { !$0.isLoaded }
+                    ?? false
+            }
+            XCTAssertTrue(encodersRemainEvicted)
         }
     }
 

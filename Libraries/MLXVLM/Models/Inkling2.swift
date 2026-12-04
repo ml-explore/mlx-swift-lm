@@ -2127,6 +2127,10 @@ extension Inkling2: LoRAModel {
     }
 }
 
+/// ``Inkling2/prepare(_:cache:state:prefill:)`` already collects and concatenates drafter
+/// features across prefill chunks, so speculative prompt prefill can keep the caller's chunking.
+extension Inkling2: MTPChunkedPromptPrefillModel {}
+
 extension Inkling2: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         Inkling2Checkpoint.components
@@ -2148,25 +2152,5 @@ extension Inkling2 {
     /// The vocabulary head before soft-capping, over the padded vocabulary.
     func vocabularyLogits(_ hidden: MLXArray) -> MLXArray {
         lmHead(hidden)
-    }
-}
-
-// MARK: - Drafter registration
-
-/// Registers the DSpark drafter that Inkling 2 checkpoints carry in `mtp.safetensors`.
-///
-/// The drafter loads from the target's own directory: its `config.json` holds the `mtp_config`.
-public enum Inkling2DSparkRegistration {
-    public static func register() async {
-        for modelType in ["inkling2", "inkling2_loop"] {
-            await MTPDrafterTypeRegistry.visionLanguage.registerModelType(
-                modelType,
-                creator: { data in
-                    let configuration = try JSONDecoder.json5().decode(
-                        Inkling2DSparkConfiguration.self, from: data)
-                    try configuration.validateModelConfiguration()
-                    return Inkling2DSparkDraftModel(configuration)
-                })
-        }
     }
 }

@@ -180,6 +180,22 @@ public protocol SpeculativeCacheRewindModel {
     var maximumNativeTargetCacheRewind: Int { get }
 }
 
+/// Target-side capability for aggregating per-token drafter hidden states across
+/// prefill chunks when `mtpEmitFlagKey` is set.
+///
+/// ``MTPSpeculativeTokenIterator`` otherwise forces `.unchunked` prefill when a
+/// drafter requires full-prompt hidden states so targets that only emit the last
+/// chunk's rows still populate every prompt position. Conforming targets
+/// concatenate per-chunk hidden states themselves, letting the iterator keep the
+/// caller's ``PrefillParameters`` chunking schedule.
+public protocol MTPChunkedPromptPrefillModel {
+    var supportsChunkedPromptPrefill: Bool { get }
+}
+
+extension MTPChunkedPromptPrefillModel {
+    public var supportsChunkedPromptPrefill: Bool { true }
+}
+
 /// Per-stream state for MTP drafters that need their own transient storage.
 ///
 /// The state is intentionally separate from ``LMOutput/State``: `LMOutput`

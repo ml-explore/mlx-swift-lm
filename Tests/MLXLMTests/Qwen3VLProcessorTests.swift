@@ -19,7 +19,7 @@ final class Qwen3VLProcessorTests: XCTestCase {
 
         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
             if text.contains("<|vision_start|>") {
-                return [90, 91, 92]
+                return [90, 91, 92] + (addSpecialTokens ? [99] : [])
             }
             return [1, 2, 3]
         }
@@ -112,6 +112,7 @@ final class Qwen3VLProcessorTests: XCTestCase {
         for (name, processor) in processors {
             let prepared = try await processor.prepare(input: input)
 
+            XCTAssertEqual(prepared.text.tokens.asArray(Int32.self), [90, 91, 92], name)
             XCTAssertNil(prepared.text.mask, name)
             XCTAssertNotNil(prepared.image, name)
             XCTAssertNil(prepared.video, name)

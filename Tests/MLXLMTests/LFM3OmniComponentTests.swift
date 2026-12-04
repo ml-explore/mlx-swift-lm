@@ -345,6 +345,36 @@ final class LFM3OmniComponentTests: XCTestCase {
         XCTAssertEqual(lazy.namedModules().map(\.0), tree)
     }
 
+    func testEvictedComponentsReloadWithTheSameOutput() throws {
+        let directory = try checkpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model()
+        try loadWeights(modelDirectory: directory, model: model)
+        let tree = model.namedModules().map(\.0)
+        for component in [ModelComponent.vision, .audio, .speech] {
+            let holder = try XCTUnwrap(model.onDemandComponents.first { $0.component == component })
+            func output() throws -> MLXArray {
+                if component == .speech {
+                    return try model.speech().codec.decode(
+                        MLXArray.zeros([1, 2, 2], dtype: .int32))
+                }
+                return try hidden(model, component: component)
+            }
+            let expected = try output()
+            eval(expected)
+            let original = try holder.loadModule()
+            XCTAssertEqual(model.evict([component]), [component])
+            XCTAssertFalse(holder.isLoaded)
+            XCTAssertTrue(holder.isPending)
+            let actual = try output()
+            XCTAssertTrue(holder.isLoaded)
+            XCTAssertFalse(try holder.loadModule() === original)
+            XCTAssertTrue(allClose(actual, expected, rtol: 1e-5, atol: 1e-5).item(Bool.self))
+        }
+        XCTAssertEqual(model.namedModules().map(\.0), tree)
+        XCTAssertEqual(Set(try model.memory().components.map(\.kind)), [.vision, .audio, .speech])
+    }
+
     func testExcludedComponentsSupportTextAndRejectTheirInputs() throws {
         let directory = try checkpoint()
         defer { try? FileManager.default.removeItem(at: directory) }

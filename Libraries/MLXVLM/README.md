@@ -124,8 +124,8 @@ through the `.inkling` tool-call format. A thinking budget closes the thinking f
 with `<|end_message|>`, and the model answers in its next frame.
 
 Thinking Machines ship a DSpark draft in `mtp.safetensors`. With that file beside the
-weights, call `Inkling2DSparkRegistration.register()` and load the drafter from the
-model's directory with `MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
+weights, load the drafter from the model's directory with
+`MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
 per round, greedy or sampled. Every verify pass reads the experts of all its tokens, so
 measure on your machine: on an M6 Mac mini, 4-bit Mini decodes about 40 tokens per second
 without the draft and 35 with 2 drafts per round (`blockSize: 3`). The draft is faster only
