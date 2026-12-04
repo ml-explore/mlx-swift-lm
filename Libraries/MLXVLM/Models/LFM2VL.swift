@@ -1398,3 +1398,17 @@ public struct LFM2VLProcessorConfiguration: Codable, Sendable {
 extension LFM2VL {
     public var toolCallFormat: ToolCallFormat? { .lfm2 }
 }
+
+extension LFM2VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. Each image is one row of
+    /// the vision batch, encoded without attention across rows, so dropping cached
+    /// images leaves the rest unchanged. Positions come from the cache offset, so the
+    /// suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
+    }
+}
