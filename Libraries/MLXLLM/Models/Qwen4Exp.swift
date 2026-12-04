@@ -64,11 +64,22 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         let (hidden, streams) = model.forward(
             input.tokens, cache: cache, checkpointAfter: state?[mtpCacheCheckpointIndexKey])
-        var state = state ?? LMOutput.State()
-        state[mtpLastHiddenStatesKey] = streams
-        // The head attends over its own caches: no target keys and values.
-        state[mtpSharedKVSourceIndicesKey] = [:]
-        return LMOutput(logits: logits(hidden), state: state)
+        return LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams))
+    }
+
+    /// With an MTP drafter, the streams of every prompt row and the logits of the last.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let tokens = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
+        guard state?[mtpEmitFlagKey] == true, !cache.isEmpty, tokens.dim(0) == 1,
+            input.text.mask == nil
+        else {
+            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        }
+        let (hidden, streams) = try model.prefillStreams(tokens, cache: cache, prefill: prefill)
+        return .logits(
+            LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
     }
 
     private func logits(_ hidden: MLXArray) -> MLXArray {
