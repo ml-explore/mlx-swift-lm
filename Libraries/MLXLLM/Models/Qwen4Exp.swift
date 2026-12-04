@@ -71,10 +71,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
+        guard state?[mtpEmitFlagKey] == true else {
+            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        }
         let tokens = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
-        guard state?[mtpEmitFlagKey] == true, !cache.isEmpty, tokens.dim(0) == 1,
-            input.text.mask == nil
-        else {
+        guard !cache.isEmpty, tokens.dim(0) == 1, input.text.mask == nil else {
+            // In one forward, so the drafter still reads the streams of every prompt row.
+            var prefill = prefill
+            prefill.chunking = .unchunked
             return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
         }
         let (hidden, streams) = try model.prefillStreams(tokens, cache: cache, prefill: prefill)
@@ -130,6 +134,9 @@ extension Qwen4ExpModel: LoRAModel {
 extension Qwen4ExpModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
+
+/// ``Qwen4ExpModel/prepare(_:cache:state:prefill:)`` collects the streams of every prompt chunk for an MTP drafter.
+extension Qwen4ExpModel: MTPChunkedPromptPrefillModel {}
 
 extension Qwen4ExpModel: Qwen4ExpMTPTarget {
     package var qwen4ExpModel: Qwen4ExpModelInner { model }
