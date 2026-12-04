@@ -42,28 +42,36 @@ func speculativeSamplingDecisions(
 /// The sampler a drafter draws its proposals with when the target samples at a nonzero
 /// temperature.
 ///
-/// It draws from the target sampler's distribution, with the suppressed tokens masked, and keeps
-/// the distribution of each draw so the verify pass can apply ``speculativeSamplingDecisions``.
+/// It draws from the target sampler's distribution, applying an isolated copy of the target's
+/// non-sequential logit processor (penalties, suppressed tokens, custom processors) so proposals
+/// track the target's processed distribution, and keeps the distribution of each draw so the
+/// verify pass can apply ``speculativeSamplingDecisions``.
 final class DraftProposalSampler: LogitSampler {
     let distribution: any LogitDistributionSampler
-    let suppressor: SuppressTokensProcessor?
+    private var processor: (any LogitProcessor)?
     let randomState: MLXRandom.RandomState
     private var proposals = [MLXArray]()
 
     init(
-        distribution: any LogitDistributionSampler, suppressor: SuppressTokensProcessor?,
+        distribution: any LogitDistributionSampler, processor: (any LogitProcessor)? = nil,
         randomState: MLXRandom.RandomState
     ) {
         self.distribution = distribution
-        self.suppressor = suppressor
+        self.processor = processor
         self.randomState = randomState
     }
 
+    func setProcessor(_ processor: (any LogitProcessor)?) {
+        self.processor = processor
+    }
+
     func sample(logits: MLXArray) -> MLXArray {
-        let proposal = distribution.logProbabilities(
-            logits: suppressor?.process(logits: logits) ?? logits)
+        let processed = processor?.process(logits: logits) ?? logits
+        let proposal = distribution.logProbabilities(logits: processed)
         proposals.append(proposal.reshaped(-1, proposal.dim(-1)))
-        return categorical(proposal, key: randomState)
+        let token = categorical(proposal, key: randomState)
+        processor?.didSample(token: token)
+        return token
     }
 
     /// The proposals `[N, V']` of the draws since the last call, in draw order, and forgets them.
@@ -76,6 +84,30 @@ final class DraftProposalSampler: LogitSampler {
     /// Forgets the draws whose drafts will never be verified.
     func discardProposals() {
         proposals.removeAll()
+    }
+}
+
+/// Wraps a non-distribution sampler (such as ``ArgMaxSampler``) with a per-round copy of the
+/// target's non-sequential logit processor so greedy drafts match the verifier's penalties and
+/// token suppression.
+final class DraftProcessorSampler: LogitSampler {
+    let base: any LogitSampler
+    private var processor: (any LogitProcessor)?
+
+    init(base: any LogitSampler, processor: (any LogitProcessor)? = nil) {
+        self.base = base
+        self.processor = processor
+    }
+
+    func setProcessor(_ processor: (any LogitProcessor)?) {
+        self.processor = processor
+    }
+
+    func sample(logits: MLXArray) -> MLXArray {
+        let processed = processor?.process(logits: logits) ?? logits
+        let token = base.sample(logits: processed)
+        processor?.didSample(token: token)
+        return token
     }
 }
 
