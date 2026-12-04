@@ -248,3 +248,18 @@ extension LFM3VL: ModelComponentsProviding {
 
     var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 }
+
+extension LFM3VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
+    /// each frame on its own, so dropping cached images leaves the rest unchanged.
+    /// Positions come from the cache offset, so the suffix continues where the cache ends.
+    func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageToken,
+            videoTokenId: config.videoToken,
+            mergeSize: config.vision.mergeSize)
+    }
+}

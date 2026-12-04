@@ -96,6 +96,15 @@ final class GlmOcrContinuationTests: XCTestCase {
         try continuation.assertImageMidContinuationResumeState(try makeTinyModel())
     }
 
+    /// The vision attention stays inside each image, so the split is exact.
+    func testAppendOnlyMediaSplitMatchesFullPrefill() throws {
+        let model = try makeTinyModel()
+        try continuation.assertAppendOnlyMediaSplit(
+            model,
+            split: { (model as PreparedInputSplitting).splitPreparedInput($0, droppingFirst: $1) },
+            expectsIsolation: true)
+    }
+
     // MARK: - Windowed prefill
 
     func testWindowedPrefillMatchesSingleShot() throws {

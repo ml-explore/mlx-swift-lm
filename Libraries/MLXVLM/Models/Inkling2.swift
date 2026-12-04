@@ -2154,3 +2154,21 @@ extension Inkling2 {
         lmHead(hidden)
     }
 }
+
+extension Inkling2: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
+    /// each image on its own, so dropping cached images leaves the rest unchanged.
+    /// Positions come from the cache offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard let vision = config.visionConfiguration else { return nil }
+        return QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: nil,
+            mergeSize: vision.mergeSize)
+    }
+}
