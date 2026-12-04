@@ -75,6 +75,7 @@ The following models have been tried:
 - mlx-community/Inkling-2-Mini-4bit
 - ibm-granite/granite-docling-v2-500m-mlx
 - ibm-granite/granite-docling-v2-2b-mlx
+- mlx-community/Qwen4-35B-A3B-4bit
 
 Currently supported model types are:
 
@@ -89,6 +90,7 @@ Currently supported model types are:
 - inkling2, inkling2_loop
 - diffusion_gemma
 - granite_docling
+- qwen4_moe
 
 ## DiffusionGemma
 
@@ -156,6 +158,27 @@ length, so to follow the router, prepare the input, call
 `GraniteDocling.predictFineRoutes(_:)`, and prepare the input again with the routes that
 it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
 the checkpoints is not used.
+
+## Qwen4 MoE
+
+Qwen4-35B-A3B (`qwen4_moe`) loads through `VLMModelFactory` with image and video input,
+and through `LLMModelFactory` as text only. Both read the mlx-lm conversions, such as
+`mlx-community/Qwen4-35B-A3B-4bit` and its `-text` variants, and the transformers and
+mlx-vlm layouts. The vision tower is the Qwen3.5 one and loads on the first image. The
+MTP head is not supported.
+
+Image tokens take (t, h, w) positions. The QSA indexer caches keep them, so text after an
+image, a warm prompt cache and a saved prompt cache continue from the cache with no model
+state. The indexer needs every past key: bounded (rotating) KV caches are refused. Past
+2,048 tokens, attention reads only the keys the indexer selects: decoding gathers them, and
+prefill runs mlx-lm's fused sparse attention kernel. Decoding also runs each layer as
+compiled traces and fuses the projections that read one input, bit-identically.
+
+The chat template sets the reasoning effort, `high` by default. Pass
+`["reasoning_effort": "low"]` (`xhigh`, `high`, `low`, `off`) or
+`["enable_thinking": false]` in `additionalContext`. Thinking streams as reasoning and
+tool calls use the `.xmlFunction` format. The template names a loop variable `call`,
+which a Jinja parser must accept as a variable name.
 
 See [llm-tool](../../Tools/llm-tool)
 

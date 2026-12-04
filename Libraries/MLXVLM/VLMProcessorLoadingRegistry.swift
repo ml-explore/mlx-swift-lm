@@ -75,6 +75,8 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
             "diffusion_gemma": "DiffusionGemma4Processor",
+            // The Qwen4 processor is the Qwen3-VL one; mlx-community conversions omit it.
+            "qwen4_moe": "Qwen3VLProcessor",
         ]),
     ])
 
