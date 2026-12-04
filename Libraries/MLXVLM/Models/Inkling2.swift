@@ -2127,6 +2127,10 @@ extension Inkling2: LoRAModel {
     }
 }
 
+/// ``Inkling2/prepare(_:cache:state:prefill:)`` already collects and concatenates drafter
+/// features across prefill chunks, so speculative prompt prefill can keep the caller's chunking.
+extension Inkling2: MTPChunkedPromptPrefillModel {}
+
 extension Inkling2: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         Inkling2Checkpoint.components
