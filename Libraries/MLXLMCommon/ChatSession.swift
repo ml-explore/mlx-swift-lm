@@ -2480,6 +2480,9 @@ public final class ChatSession {
             let processor = await model.processor
             let languageModel = await model.perform { SendableBox($0.model) }.consume()
             let leadingMessages: [Chat.Message] = instructions.map { [.system($0)] } ?? []
+            // Wait for queued work on the cache before releasing it, as a response does.
+            let executionStream = StreamOrDevice.default.stream
+            defer { executionStream.synchronize() }
             defer { cache = .kvcache(stored) }
             return try await stored.conversation?.prefill(
                 results.consume(), into: stored.main, state: &stored.state,
