@@ -324,7 +324,116 @@ import Testing
                 uncompressedBytesPerToken: 10, compressionStart: start)
         }
         let estimate = GenerationEstimator.Cache(layers: [layer(0, start: 0), layer(1, start: 100)])
-        #expect(estimate.peakBytes(tokens: 200) == 2 * (2_000 + 600))
+        // Layers convert one at a time: while the first converts, the second is uncompressed.
+        #expect(estimate.peakBytes(tokens: 200) == (2_000 + 600) + 2_000)
+    }
+
+    @Test func layersConvertOneAtATime() {
+        let layers = (0 ..< 3).map {
+            GenerationEstimator.Cache.Layer(
+                path: [$0], kind: .attention(maxSize: nil), strategy: .affine,
+                bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+                uncompressedBytesPerToken: 10, compressionStart: 0)
+        }
+        let estimate = GenerationEstimator.Cache(layers: layers)
+        #expect(estimate.peakBytes(tokens: 100) == (1_000 + 300) + 2 * 1_000)
+        #expect(estimate.bytes(tokens: 100) == 3 * 300)
+    }
+
+    @Test func whilePrefillingConvertsRightAfterTheStart() throws {
+        let layer = GenerationEstimator.Cache.Layer(
+            path: [0], kind: .attention(maxSize: nil), strategy: .affine,
+            bytesPerToken: 3, fixedBytes: 0, capacity: nil,
+            uncompressedBytesPerToken: 10, compressionStart: 100)
+        let estimate = GenerationEstimator.Cache(
+            layers: [layer], prefillCompression: .whilePrefilling)
+        #expect(estimate.peakBytes(tokens: 200) == 1_010 + 303)
+        // A prompt with media is written whole.
+        #expect(estimate.peakBytes(tokens: 200, promptTokens: 50) == 1_500 + 450)
+        #expect(GenerationEstimator.Cache(layers: [layer]).peakBytes(tokens: 200) == 2_000 + 600)
+
+        func prefillCompression(
+            _ strategy: KVCacheConfiguration.Strategy,
+            _ compression: PrefillParameters.CacheCompression = .whilePrefilling
+        ) throws -> PrefillParameters.CacheCompression {
+            var parameters = GenerateParameters(kvCache: KVCacheConfiguration(strategy: strategy))
+            parameters.prefill.cacheCompression = compression
+            return try qwen3().estimator(parameters: parameters).cache.prefillCompression
+        }
+        #expect(try prefillCompression(.affine(.fourBit)) == .whilePrefilling)
+        #expect(try prefillCompression(.affine(.fourBit), .afterPrefill) == .afterPrefill)
+        #expect(try prefillCompression(.turboQuant(.memoryFirst)) == .afterPrefill)
+    }
+
+    /// The bytes a real prompt checkpoint copies after a prefill of `tokens` tokens, once the
+    /// conversation has grown by `later` more and one decode step.
+    private func checkpointBytes(
+        _ model: any LanguageModel, parameters: GenerateParameters, tokens: Int, later: Int = 0
+    ) throws -> Int {
+        func prompt(_ count: Int) -> LMInput {
+            LMInput(tokens: MLXArray((0 ..< count).map { Int32($0 % 32) }))
+        }
+        let plan = try parameters.kvCachePlan()
+        let storage = KVCacheStorage(try model.newCache(parameters: parameters), plan: plan)
+        _ = try model.prefill(prompt(tokens), into: storage, state: nil, parameters: .init())
+        try plan.applyAndValidate(to: storage)
+        let checkpoint = try #require(storage.checkpoint())
+        if later > 0 {
+            _ = try model.prefill(prompt(later), into: storage, state: nil, parameters: .init())
+        }
+        // A requested capacity copies on the first write after it fills.
+        _ = try model.prefill(prompt(1), into: storage, state: nil, parameters: .init())
+        eval(checkpoint)
+        return checkpoint.retainedBytes
+    }
+
+    @Test func checkpointBytesMatchACheckpoint() throws {
+        let models: [(any LanguageModel, Int)] = [
+            (try gptOSS(), 20), (try qwen3Next(), 20), (try qwen3(), 300),
+        ]
+        for (model, tokens) in models {
+            let estimate = try model.estimator(parameters: .init()).cache
+            let actual = try checkpointBytes(model, parameters: .init(), tokens: tokens)
+            #expect(estimate.checkpointBytes(tokens: tokens) == actual)
+        }
+        #expect(try qwen3().estimator(parameters: .init()).cache.checkpointBytes(tokens: 300) == 0)
+        #expect(
+            try gptOSS().estimator(parameters: .init()).cache.layers.map(\.checkpoint) == [
+                .copiesRetained, .trims, .copiesRetained, .trims,
+            ])
+    }
+
+    @Test func requestedCapacityIsCopiedOnceItEvicts() throws {
+        let parameters = GenerateParameters(
+            kvCache: KVCacheConfiguration(capacity: try .init(maxTokens: 64)))
+        let estimate = try qwen3().estimator(parameters: parameters).cache
+        #expect(estimate.layers.allSatisfy { $0.checkpoint == .copiesRetained })
+        for tokens in [40, 64, 100] {
+            let actual = try checkpointBytes(
+                qwen3(), parameters: parameters, tokens: tokens, later: 100)
+            #expect(estimate.checkpointBytes(tokens: tokens) == actual)
+        }
+    }
+
+    @Test func varianceNormalizedCopiesItsIncompleteTile() throws {
+        let parameters = GenerateParameters(
+            kvCache: KVCacheConfiguration(strategy: .varianceNormalized(.balanced)))
+        let estimate = try qwen3().estimator(parameters: parameters).cache
+        let tile = try #require(
+            estimate.layers.first.flatMap {
+                if case .copiesIncompleteTile(let tileSize) = $0.checkpoint {
+                    tileSize
+                } else {
+                    nil
+                }
+            })
+        // A checkpoint copies at most one tile short of a full one, at any length.
+        for tokens in [tile - 1, tile, tile + 44] {
+            let actual = try checkpointBytes(qwen3(), parameters: parameters, tokens: tokens)
+            #expect(actual <= estimate.checkpointBytes(tokens: tokens))
+        }
+        let nearlyFull = try checkpointBytes(qwen3(), parameters: parameters, tokens: tile - 1)
+        #expect(estimate.checkpointBytes(tokens: 4 * tile) == nearlyFull)
     }
 
     @Test func extremeBudgetsAndStartsDoNotOverflow() {
@@ -335,6 +444,11 @@ import Testing
                 uncompressedBytesPerToken: 1, compressionStart: 0)
         ])
         #expect(unbounded.maxTokens(fittingIn: .max) == Int.max / 3)
+        // The first token converts, then only the compressed bytes grow.
+        #expect(
+            GenerationEstimator.Cache(
+                layers: unbounded.layers, prefillCompression: .whilePrefilling
+            ).maxTokens(fittingIn: .max) == Int.max / 2)
         let bounded = GenerationEstimator.Cache(layers: [
             .init(
                 path: [0], kind: .attention(maxSize: nil), strategy: .affine,

@@ -3297,7 +3297,7 @@ func maybeAffineQuantizeKVCache(
         guard let quantized = try? simple.toQuantized(groupSize: groupSize, bits: bits) else {
             return simple
         }
-        return quantized
+        return evaluatedConversion(quantized)
     }
     return !awaitsCompressionStart
 }
@@ -3333,13 +3333,23 @@ func maybeVarianceNormalizeKVCache(
             }
         }
 
-        return simple.toVarianceNormalized(
-            tileSize: tileSize,
-            keyBits: keyBits,
-            valueBits: valueBits,
-            sinkhornIterations: sinkhornIterations)
+        return evaluatedConversion(
+            simple.toVarianceNormalized(
+                tileSize: tileSize,
+                keyBits: keyBits,
+                valueBits: valueBits,
+                sinkhornIterations: sinkhornIterations))
     }
     return !awaitsCompressionStart
+}
+
+/// Evaluates a layer's converted cache before the next layer converts.
+///
+/// The full-precision layer is freed once the caller drops it, so only one layer holds
+/// both copies and the conversion's working memory at a time.
+func evaluatedConversion<Cache: KVCache>(_ cache: Cache) -> Cache {
+    eval(cache.innerState())
+    return cache
 }
 
 // MARK: - Attention Helpers

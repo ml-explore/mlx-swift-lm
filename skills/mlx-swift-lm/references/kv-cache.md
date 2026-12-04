@@ -152,11 +152,13 @@ let bytes = estimator.cache.bytes(tokens: 32_768)
 let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
 // The longest context whose peak fits, or nil when every length fits
 let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+// One ChatSession prompt checkpoint; a session keeps up to three
+let checkpoint = estimator.cache.checkpointBytes(tokens: 32_768)
 
 for layer in estimator.cache.layers {
     print(layer.path, layer.strategy as Any, layer.bytesPerToken,
           layer.uncompressedBytesPerToken, layer.compressionStart as Any,
-          layer.fixedBytes, layer.capacity as Any)
+          layer.fixedBytes, layer.capacity as Any, layer.checkpoint)
 }
 ```
 
@@ -173,6 +175,14 @@ let stored = try await LLMTypeRegistry.shared.estimator(
     configuration: configData, precision: .float16)
 // A vision-language model: VLMTypeRegistry.shared.estimator(configuration:)
 ```
+
+An affine cache compresses while it prefills by default: the prefill stops right
+after the compression start, so the prompt is never held in full precision past
+it. Set `params.prefill.cacheCompression = .afterPrefill` to compress once the
+whole prompt is written. A cache the model starts compressed has nothing to
+convert, and TurboQuant and dynamic variance-normalized caches always compress
+after the prefill. With an affine cache, `peakBytes`
+assumes text prompts; pass `promptTokens` for prompts with media.
 
 Its `decode` reports what one decoded token reads. The weights are the
 model's, so pass the bytes they contribute to a token.
