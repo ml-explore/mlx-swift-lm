@@ -2369,16 +2369,17 @@ public final class ChatSession {
     /// Waits for current generation to finish. The next response rebuilds context from the
     /// transcript, as a session initialized with that history would. This does not preserve
     /// exact warm-cache continuation or clear the process-wide allocator cache. Retained media
-    /// and caches shared with forks may keep memory alive.
+    /// and caches shared with forks may keep memory alive. To resume warm instead, move the
+    /// cache out with ``detachCache()`` and back with ``attachCache(_:)``.
     ///
     /// - Throws: ``ChatSessionError/noHistoryAvailable`` for a raw cache without a transcript.
     public nonisolated(nonsending) func evict() async throws {
         try await cache.update { cache in
             guard case .kvcache(let stored) = cache else { return }
-            guard let conversation = stored.conversation else {
+            guard stored.conversation != nil else {
                 throw ChatSessionError.noHistoryAvailable
             }
-            cache = .history(conversation.messages)
+            _ = cache.detach()
         }
     }
 
@@ -2421,16 +2422,19 @@ public final class ChatSession {
     /// Move this session's cache out, keeping the conversation it holds.
     ///
     /// The session can still respond: without a cache, its next response prefills the whole
-    /// conversation. Attaching the snapshot again with ``attachCache(_:)`` avoids that,
-    /// so an application can keep the caches of idle conversations outside their sessions —
-    /// on disk with ``savePromptCache(url:snapshot:)``, for example — and bring one back when
-    /// its conversation resumes. Moving copies nothing, and the snapshot can be handed to
-    /// another task to write.
+    /// conversation, as after ``evict()``. Attaching the snapshot again with ``attachCache(_:)``
+    /// avoids that, so an application can keep the caches of idle conversations outside their
+    /// sessions — on disk with ``savePromptCache(url:snapshot:)``, for example — and bring one
+    /// back when its conversation resumes. Moving copies nothing, and the snapshot can be
+    /// handed to another task to write.
     ///
     /// The snapshot carries the tokens its cache represents, or none when the session cannot
     /// vouch for them, as for a session restored from a raw cache. It does not carry a
     /// speculative draft cache, so a session that decodes speculatively prefills its
-    /// conversation again. A response in progress finishes before the cache is moved.
+    /// conversation again. Nor does it carry the checkpoints a session keeps for a prompt that
+    /// diverges past where a trim reaches, as when a template drops a past reply's reasoning:
+    /// after an attach, such a prompt rebuilds the cache. A response in progress finishes
+    /// before the cache is moved.
     ///
     /// - Returns: the session's cache, or `nil` when it holds none
     public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
