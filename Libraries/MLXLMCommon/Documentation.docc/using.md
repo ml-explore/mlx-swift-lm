@@ -255,6 +255,18 @@ reports `.planned`, with no realized cache progress. This does not mean the
 conversation is empty: applications must still budget for replaying its history.
 Keep active conversations and pending tool follow-ups warm when possible.
 
+To resume a conversation warm instead, move its cache out and attach it again when
+the conversation resumes. Between the two, the cache can live on disk, even across
+launches:
+
+```swift
+if let promptCache = await session.detachCache() {
+    try savePromptCache(url: fileURL, snapshot: promptCache)
+}
+
+try await session.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+```
+
 Evict cached on-demand components through their model container:
 
 ```swift
