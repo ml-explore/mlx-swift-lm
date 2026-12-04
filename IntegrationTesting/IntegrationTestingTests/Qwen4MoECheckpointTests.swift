@@ -449,4 +449,59 @@ final class Qwen4MoECheckpointTests: XCTestCase {
             XCTAssertTrue(answer.lowercased().contains(color), answer)
         }
     }
+
+    // MARK: - MTP
+
+    /// The checkpoint's MTP head drafting for the text and the vision target: most drafts
+    /// accepted, and no fallback to plain decoding. Set MLX_QWEN4_MOE_MTP to a directory with
+    /// the head's `mtp.safetensors` and a Qwen4 MoE `config.json`.
+    func testMTPHeadDraftsForBothTargets() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let checkpoint = environment["MLX_QWEN4_MOE_CHECKPOINT"],
+            let head = environment["MLX_QWEN4_MOE_MTP"]
+        else {
+            throw XCTSkip("Set MLX_QWEN4_MOE_CHECKPOINT and MLX_QWEN4_MOE_MTP to run this test")
+        }
+        // One target at a time: each holds the whole checkpoint.
+        let checkpointURL = URL(filePath: checkpoint)
+        let headURL = URL(filePath: head)
+        try await assertDrafts(label: "text") { [tokenizerLoader] in
+            (
+                try await LLMModelFactory.shared.load(from: checkpointURL, using: tokenizerLoader),
+                try await MTPDrafterModelFactory.shared.load(from: headURL, using: tokenizerLoader)
+            )
+        }
+        Memory.clearCache()
+        try await assertDrafts(label: "vision") { [tokenizerLoader] in
+            (
+                try await VLMModelFactory.shared.load(from: checkpointURL, using: tokenizerLoader),
+                try await MTPDrafterModelFactory.visionLanguage.load(
+                    from: headURL, using: tokenizerLoader)
+            )
+        }
+    }
+
+    private func assertDrafts(
+        label: String, load: () async throws -> (ModelContext, MTPDrafterContext)
+    ) async throws {
+        let (target, drafter) = try await load()
+        let prompt = MLXArray(
+            target.tokenizer.encode(text: "def merge_sort(values: list[int]) -> list[int]:\n"))
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: prompt), mainModel: target.model, drafter: drafter.model,
+            parameters: GenerateParameters(maxTokens: 128, temperature: 0), blockSize: 2)
+        let start = Date.timeIntervalSinceReferenceDate
+        var tokens = [Int]()
+        while let token = iterator.next() { tokens.append(token) }
+        let seconds = Date.timeIntervalSinceReferenceDate - start
+        let acceptance =
+            Double(iterator.acceptedDraftTokens) / Double(max(iterator.proposedDraftTokens, 1))
+        print(
+            "Qwen4MoE MTP \(label): accepted=\(iterator.acceptedDraftTokens)/"
+                + "\(iterator.proposedDraftTokens) tokens_per_second=\(Double(tokens.count) / seconds)"
+        )
+        XCTAssertEqual(tokens.count, 128, label)
+        XCTAssertNil(iterator.passthroughReason, label)
+        XCTAssertGreaterThan(acceptance, 0.5, label)
+    }
 }

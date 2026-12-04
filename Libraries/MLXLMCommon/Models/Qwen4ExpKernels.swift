@@ -33,7 +33,10 @@ private final class Qwen4ExpKernels: Sendable {
                 "qkv", "z", "b", "a", "conv_state", "conv_w", "a_log", "dt_bias", "state_in",
                 "norm_w", "scales", "params",
             ],
-            outputNames: ["y", "new_conv_state", "state_out"], source: gatedDeltaNetSource,
+            outputNames: [
+                "y", "new_conv_state", "state_out", "checkpoint_conv_state", "checkpoint_state",
+            ],
+            source: gatedDeltaNetSource,
             header: mlxOperationsHeader)
         let combine = ["sorted", "inverse", "logits", "shared_gate", "shared"]
         moeCombine = MLXFast.metalKernel(
@@ -93,6 +96,39 @@ private let mlxOperationsHeader = """
             }
             return scale * accum + sum * bias;
         }
+
+        // mlx's affine qmv_wide for one row of a 4-bit matrix (kernels/quantized.h): 8 lanes
+        // per row, each a strided subset of the groups, decoded 8 values at a time, then a
+        // shuffle ladder. The sum is in the first lane of each 8.
+        template <typename T, int GS, int K>
+        inline float qdot_wide4(
+            const device uint8_t* wrow, const device T* srow, const device T* brow,
+            const threadgroup T* x, uint k_lane) {
+            float result = 0;
+            for (int g = k_lane; g < K / GS; g += 8) {
+                float scale = srow[g];
+                float bias = brow[g];
+                for (int sc = 0; sc < GS / 8; sc++) {
+                    const int k0 = g * GS + sc * 8;
+                    const device uint8_t* wc = wrow + k0 / 2;
+                    float sc2[2] = {scale, scale / 16.0f};
+                    float w_dq[8];
+                    for (int i = 0; i < 4; i++) {
+                        w_dq[2 * i] = sc2[0] * (wc[i] & 0x0f) + bias;
+                        w_dq[2 * i + 1] = sc2[1] * (wc[i] & 0xf0) + bias;
+                    }
+                    float acc = 0;
+                    for (int i = 0; i < 8; i++) {
+                        acc += static_cast<float>(x[k0 + i]) * w_dq[i];
+                    }
+                    result += acc;
+                }
+            }
+            result += simd_shuffle_down(result, 4);
+            result += simd_shuffle_down(result, 2);
+            result += simd_shuffle_down(result, 1);
+            return result;
+        }
     """
 
 /// Whether the decode kernels run for arrays of `dtype` on the default device.
@@ -120,6 +156,10 @@ private let hyperConnectionDownSource = """
         uint lane = thread_index_in_simdgroup;
         uint sg = simdgroup_index_in_threadgroup;
         uint tg = threadgroup_position_in_grid.x;
+        uint token = threadgroup_position_in_grid.y;
+        h += token * HC;
+        normed += token * HC;
+        down += token * N;
 
         for (int p = 0; p < PASSES; p++) {
             int v = p * 256 + tid;
@@ -145,8 +185,21 @@ private let hyperConnectionDownSource = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // mlx's qmv_fast: per lane, 16 values of every 512, then a simd_sum. One row per
-        // simdgroup.
+        if (WIDE) {
+            // mlx's qmv_wide, as it runs two or more rows: 4 rows per simdgroup.
+            int row = tg * 32 + sg * 4 + lane / 8;
+            float result = 0;
+            if (row < N) {
+                result = qdot_wide4<T, GS, HC>(
+                    (const device uint8_t*)(w + row * WORDS), scales + row * (HC / GS),
+                    biases + row * (HC / GS), normed_tg, lane % 8);
+            }
+            if (lane % 8 == 0 && row < N) down[row] = static_cast<T>(result);
+            return;
+        }
+
+        // mlx's qmv_fast, as it runs one row: per lane, 16 values of every 512, then a
+        // simd_sum. One row per simdgroup.
         int row = tg * 8 + sg;
         if (row < N) {
             constexpr int V = 16;
@@ -177,15 +230,40 @@ private let hyperConnectionUpSource = """
         uint tid = thread_position_in_threadgroup.x;
         uint lane = thread_index_in_simdgroup;
         uint sg = simdgroup_index_in_threadgroup;
+        uint token = threadgroup_position_in_grid.y;
+        down += token * N;
+        normed += token * G * D;
+        mixed += token * D;
         for (int i = tid; i < LR; i += 256) {
             T t = down[i] / static_cast<T>(G);
             gate_tg[i] = t * mlx_sigmoid(t);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // mlx's qmv_impl for K <= 256: per lane, the 8 values from lane * 8, then a simd_sum.
-        constexpr int V = 8;
         int d = threadgroup_position_in_grid.x * 8 + sg;
+        if (WIDE) {
+            // mlx's qmv_wide, as it runs two or more rows: stream s in lanes 8s to 8s + 7.
+            int s = lane / 8;
+            float result = 0;
+            if (s < G) {
+                int row = s * D + d;
+                result = qdot_wide4<T, GS, LR>(
+                    (const device uint8_t*)(w + row * WORDS), scales + row * GROUPS,
+                    biases + row * GROUPS, gate_tg, lane % 8);
+            }
+            T total = 0;
+            for (int s = 0; s < G; s++) {
+                T up = static_cast<T>(simd_shuffle(result, s * 8));
+                T product = mlx_sigmoid(up) * normed[s * D + d];
+                total = s == 0 ? product : static_cast<T>(total + product);
+            }
+            if (lane == 0) mixed[d] = total * static_cast<T>(1.0f / G);
+            return;
+        }
+
+        // mlx's qmv_impl for K <= 256, as it runs one row: per lane, the 8 values from
+        // lane * 8, then a simd_sum.
+        constexpr int V = 8;
         bool active = lane * V < LR;
         thread float x_thread[V];
         float sum = active ? load_vector4<T, V>(gate_tg + lane * V, x_thread) : 0.0f;
@@ -207,15 +285,21 @@ private let hyperConnectionUpSource = """
 
 /// Whether ``qwen4ExpHyperConnection(_:normWeight:eps:down:up:streams:lowrank:)`` runs for
 /// one row of `hyper` with these projections.
+/// The most token rows the decode kernels take: up to it, mlx runs each row through the same
+/// matrix-vector arithmetic, and its gated delta step runs token by token.
+let qwen4ExpKernelRows = 8
+
 func qwen4ExpSupportsHyperConnection(
     _ hyper: MLXArray, normWeight: MLXArray, down: Linear, up: Linear, streams: Int,
     lowrank: Int
 ) -> Bool {
     let width = hyper.dim(-1)
     let d = width / max(streams, 1)
-    guard runsDecodeKernels(hyper.dtype), hyper.size == width, normWeight.dtype == hyper.dtype,
-        [1, 2, 4, 8].contains(streams), d * streams == width, d % 128 == 0, d <= 4096,
-        width % 1024 == 0, lowrank % 8 == 0, lowrank <= 256,
+    let tokens = hyper.size / max(width, 1)
+    guard runsDecodeKernels(hyper.dtype), tokens <= qwen4ExpKernelRows,
+        normWeight.dtype == hyper.dtype, [1, 2, 4, 8].contains(streams), d * streams == width,
+        tokens == 1 || streams <= 4,
+        d % 128 == 0, d <= 4096, width % 1024 == 0, lowrank % 8 == 0, lowrank <= 256,
         let down = down as? QuantizedLinear, let up = up as? QuantizedLinear
     else { return false }
     return [down, up].allSatisfy { linear in
@@ -227,12 +311,12 @@ func qwen4ExpSupportsHyperConnection(
         && lowrank % up.groupSize == 0
 }
 
-/// The hyper-connection mixer of one row in two kernels instead of eight.
+/// The hyper-connection mixer of a few rows in two kernels instead of eight.
 ///
 /// - Parameters:
-///   - hyper: `[streams * d]`, the streams of one token.
+///   - hyper: `[..., streams * d]`, the streams of up to ``qwen4ExpKernelRows`` tokens.
 ///   - down: the 4-bit down projection, `lowrank` gate rows then the inject rows.
-/// - Returns: the mixed streams `[d]` and the down projection.
+/// - Returns: the mixed streams `[tokens, d]` and the down projection `[tokens, rows]`.
 func qwen4ExpHyperConnection(
     _ hyper: MLXArray, normWeight: MLXArray, eps: Float, down: Linear, up: Linear,
     streams: Int, lowrank: Int
@@ -240,36 +324,48 @@ func qwen4ExpHyperConnection(
     let down = down as! QuantizedLinear
     let up = up as! QuantizedLinear
     let width = hyper.dim(-1)
+    let tokens = hyper.size / width
     let d = width / streams
     let rows = down.shape.0
     let dtype = hyper.dtype
+    // mlx reduces two or more rows with qmv_wide, one row with qmv_fast and qmv.
+    let wide = tokens > 1
     let first = Qwen4ExpKernels.shared.hyperConnectionDown(
         [
-            hyper.reshaped(width), normWeight, down.weight, down.scales, down.biases!,
+            hyper.reshaped(-1), normWeight, down.weight, down.scales, down.biases!,
             MLXArray([eps]),
         ],
-        template: [("T", dtype), ("G", streams), ("D", d), ("N", rows), ("GS", down.groupSize)],
-        grid: (256 * ((rows + 7) / 8), 1, 1),
+        template: [
+            ("T", dtype), ("G", streams), ("D", d), ("N", rows), ("GS", down.groupSize),
+            ("WIDE", wide),
+        ],
+        grid: (256 * ((rows + (wide ? 31 : 7)) / (wide ? 32 : 8)), tokens, 1),
         threadGroup: (256, 1, 1),
-        outputShapes: [[width], [rows]],
+        outputShapes: [[tokens, width], [tokens, rows]],
         outputDTypes: [dtype, dtype])
     let mixed = Qwen4ExpKernels.shared.hyperConnectionUp(
         [first[1], first[0], up.weight, up.scales, up.biases!],
-        template: [("T", dtype), ("G", streams), ("D", d), ("LR", lowrank), ("GS", up.groupSize)],
-        grid: (256 * (d / 8), 1, 1),
+        template: [
+            ("T", dtype), ("G", streams), ("D", d), ("N", rows), ("LR", lowrank),
+            ("GS", up.groupSize), ("WIDE", wide),
+        ],
+        grid: (256 * (d / 8), tokens, 1),
         threadGroup: (256, 1, 1),
-        outputShapes: [[d]],
+        outputShapes: [[tokens, d]],
         outputDTypes: [dtype])[0]
     return (mixed, first[1])
 }
 
 // MARK: - Gated DeltaNet decode
 
-/// One threadgroup of 1024 threads per value head: the depthwise conv and its silu, the q and
-/// k RMSNorms, the decay and update rate, mlx's gated_delta_seq step and the gated RMSNorm.
+/// One threadgroup of 1024 threads per value head, over S tokens in order: the depthwise conv
+/// and its silu, the q and k RMSNorms, the decay and update rate, mlx's gated_delta_seq step
+/// and the gated RMSNorm. With SPLIT > 0, also the states after the first SPLIT tokens.
 private let gatedDeltaNetSource = """
         constexpr int C = 2 * HK * DK + HV * DV;
         constexpr int R = HV / HK;
+        constexpr int NPT = DK / 32;
+        constexpr int ROWS = DV / 32;
         uint h = threadgroup_position_in_grid.x;
         uint kh = h / R;
         uint tid = thread_position_in_threadgroup.x;
@@ -282,113 +378,141 @@ private let gatedDeltaNetSource = """
         threadgroup float gb[2];
         threadgroup T yt[DV];
 
-        // The conv over the cached steps and this token, then silu (mlx's depthwise_conv_1d).
-        // The q and k channels of a key head are shared: its first value head stores their
-        // new conv state.
-        if (tid < 2 * DK + DV) {
-            int c = tid < DK ? kh * DK + tid
-                : tid < 2 * DK ? HK * DK + kh * DK + (tid - DK)
-                               : 2 * HK * DK + h * DV + (tid - 2 * DK);
-            float acc = 0.0;
-            for (int t = 0; t < KS; t++) {
-                T x = t < KS - 1 ? conv_state[t * C + c] : qkv[c];
-                acc += static_cast<float>(x) * conv_w[c * KS + t];
+        // The q, k and v channels of this head; the q and k channels of a key head are shared,
+        // and its first value head stores their conv states.
+        int c = tid < DK ? kh * DK + tid
+            : tid < 2 * DK ? HK * DK + kh * DK + (tid - DK)
+                           : 2 * HK * DK + h * DV + (tid - 2 * DK);
+        bool channel = tid < 2 * DK + DV;
+        bool stores = channel && (tid >= 2 * DK || h % R == 0);
+
+        // The recurrent state of this simdgroup's dv rows, in registers across the tokens.
+        float state[ROWS][NPT];
+        for (int i = 0; i < ROWS; i++) {
+            const device float* is = state_in + (h * DV + sg + 32 * i) * DK;
+            for (int n = 0; n < NPT; ++n) state[i][n] = is[NPT * lane + n];
+        }
+
+        for (int t = 0; t < S; t++) {
+            // The conv over the window of token t (mlx's depthwise_conv_1d), then silu.
+            if (channel) {
+                float acc = 0.0;
+                for (int j = 0; j < KS; j++) {
+                    int row = t + j;
+                    T x = row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
+                    acc += static_cast<float>(x) * conv_w[c * KS + j];
+                }
+                T conv = static_cast<T>(acc);
+                raw[tid] = conv * mlx_sigmoid(conv);
             }
-            T conv = static_cast<T>(acc);
-            raw[tid] = conv * mlx_sigmoid(conv);
-            if (tid >= 2 * DK || h % R == 0) {
-                for (int t = 0; t < KS - 1; t++) {
-                    new_conv_state[t * C + c] = t < KS - 2 ? conv_state[(t + 1) * C + c] : qkv[c];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // q and k: RMSNorm without weight (mlx's rms_single_row, 4 values per lane), times
+            // their scales. The decay and the update rate of the head.
+            if (sg < 2) {
+                const threadgroup T* x = raw + sg * DK;
+                float acc = 0;
+                float xs[DK / 32];
+                for (int i = 0; i < DK / 32; i++) {
+                    xs[i] = x[lane * (DK / 32) + i];
+                    acc += xs[i] * xs[i];
+                }
+                acc = simd_sum(acc);
+                float inv = metal::precise::rsqrt(
+                    simd_sum(lane == 0 ? acc : 0.0f) / DK + params[0]);
+                T scale = scales[sg];
+                threadgroup float* out = sg == 0 ? qf : kf;
+                for (int i = 0; i < DK / 32; i++) {
+                    out[lane * (DK / 32) + i] =
+                        static_cast<float>(scale * static_cast<T>(xs[i] * inv));
+                }
+            } else if (sg == 2 && lane == 0) {
+                T sp = mlx_logaddexp(
+                    static_cast<T>(a[t * HV + h] + dt_bias[h]), static_cast<T>(0));
+                gb[0] = metal::precise::exp(
+                    -metal::precise::exp(static_cast<float>(a_log[h])) * static_cast<float>(sp));
+                gb[1] = static_cast<float>(mlx_sigmoid(b[t * HV + h]));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // mlx's gated_delta_seq step in float32: 4 dk values per lane, one dv row a pass.
+            float g = gb[0];
+            float beta = gb[1];
+            for (int i = 0; i < ROWS; i++) {
+                int r = sg + 32 * i;
+                float kv_mem = 0.0f;
+                for (int n = 0; n < NPT; ++n) {
+                    state[i][n] = state[i][n] * g;
+                    kv_mem += state[i][n] * kf[NPT * lane + n];
+                }
+                kv_mem = simd_sum(kv_mem);
+                auto delta = (static_cast<float>(raw[2 * DK + r]) - kv_mem) * beta;
+                float out = 0.0f;
+                for (int n = 0; n < NPT; ++n) {
+                    state[i][n] = state[i][n] + kf[NPT * lane + n] * delta;
+                    out += state[i][n] * qf[NPT * lane + n];
+                }
+                out = simd_sum(out);
+                if (lane == 0) yt[r] = static_cast<T>(out);
+                if (t == SPLIT - 1) {
+                    device float* cs = checkpoint_state + (h * DV + r) * DK;
+                    for (int n = 0; n < NPT; ++n) cs[NPT * lane + n] = state[i][n];
                 }
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // q and k: RMSNorm without weight (mlx's rms_single_row, 4 values per lane), times
-        // their scales. The decay and the update rate of the head.
-        if (sg < 2) {
-            const threadgroup T* x = raw + sg * DK;
-            float acc = 0;
-            float xs[DK / 32];
-            for (int i = 0; i < DK / 32; i++) {
-                xs[i] = x[lane * (DK / 32) + i];
-                acc += xs[i] * xs[i];
+            // The gated RMSNorm of the head: rms_single_row with weight, then out * sigmoid(z)
+            // in float32.
+            if (sg == 0) {
+                float acc = 0;
+                for (int i = 0; i < DV / 32; i++) {
+                    float x = yt[lane * (DV / 32) + i];
+                    acc += x * x;
+                }
+                acc = simd_sum(acc);
+                float inv = metal::precise::rsqrt(
+                    simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
+                for (int i = 0; i < DV / 32; i++) {
+                    int r = lane * (DV / 32) + i;
+                    T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[r]) * inv);
+                    float zg = mlx_sigmoid(static_cast<float>(z[(t * HV + h) * DV + r]));
+                    y[(t * HV + h) * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
+                }
             }
-            acc = simd_sum(acc);
-            float inv = metal::precise::rsqrt(simd_sum(lane == 0 ? acc : 0.0f) / DK + params[0]);
-            T scale = scales[sg];
-            threadgroup float* out = sg == 0 ? qf : kf;
-            for (int i = 0; i < DK / 32; i++) {
-                out[lane * (DK / 32) + i] = static_cast<float>(scale * static_cast<T>(xs[i] * inv));
-            }
-        } else if (sg == 2 && lane == 0) {
-            T sp = mlx_logaddexp(static_cast<T>(a[h] + dt_bias[h]), static_cast<T>(0));
-            gb[0] = metal::precise::exp(
-                -metal::precise::exp(static_cast<float>(a_log[h])) * static_cast<float>(sp));
-            gb[1] = static_cast<float>(mlx_sigmoid(b[h]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // mlx's gated_delta_seq for one step in float32: 4 dk values per lane, one dv row
-        // per simdgroup pass.
-        constexpr int NPT = DK / 32;
-        float g = gb[0];
-        float beta = gb[1];
-        for (int r = sg; r < DV; r += 32) {
-            const device float* is = state_in + (h * DV + r) * DK;
-            device float* os = state_out + (h * DV + r) * DK;
-            float state[NPT];
-            for (int i = 0; i < NPT; ++i) state[i] = is[NPT * lane + i];
-            float kv_mem = 0.0f;
-            for (int i = 0; i < NPT; ++i) {
-                auto s_idx = NPT * lane + i;
-                state[i] = state[i] * g;
-                kv_mem += state[i] * kf[s_idx];
-            }
-            kv_mem = simd_sum(kv_mem);
-            auto delta = (static_cast<float>(raw[2 * DK + r]) - kv_mem) * beta;
-            float out = 0.0f;
-            for (int i = 0; i < NPT; ++i) {
-                auto s_idx = NPT * lane + i;
-                state[i] = state[i] + kf[s_idx] * delta;
-                out += state[i] * qf[s_idx];
-            }
-            out = simd_sum(out);
-            if (lane == 0) yt[r] = static_cast<T>(out);
-            for (int i = 0; i < NPT; ++i) os[NPT * lane + i] = state[i];
+        for (int i = 0; i < ROWS; i++) {
+            device float* os = state_out + (h * DV + sg + 32 * i) * DK;
+            for (int n = 0; n < NPT; ++n) os[NPT * lane + n] = state[i][n];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // The gated RMSNorm of the head: rms_single_row with weight, then out * sigmoid(z)
-        // in float32.
-        if (sg == 0) {
-            float acc = 0;
-            for (int i = 0; i < DV / 32; i++) {
-                float x = yt[lane * (DV / 32) + i];
-                acc += x * x;
-            }
-            acc = simd_sum(acc);
-            float inv = metal::precise::rsqrt(simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
-            for (int i = 0; i < DV / 32; i++) {
-                int r = lane * (DV / 32) + i;
-                T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[r]) * inv);
-                float zg = mlx_sigmoid(static_cast<float>(z[h * DV + r]));
-                y[h * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
+        // The last KS - 1 rows of [conv_state, qkv], and those after the first SPLIT tokens.
+        if (stores) {
+            for (int j = 0; j < KS - 1; j++) {
+                int row = S + j;
+                new_conv_state[j * C + c] =
+                    row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
+                if (SPLIT > 0) {
+                    row = SPLIT + j;
+                    checkpoint_conv_state[j * C + c] =
+                        row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
+                }
             }
         }
     """
 
-/// Whether ``qwen4ExpGatedDeltaNetDecode(qkv:z:b:a:convState:convWeight:aLog:dtBias:state:normWeight:keyHeads:valueHeads:keyHeadDim:valueHeadDim:normEps:)``
-/// runs: one token whose unfused step takes mlx's fused gated delta kernel.
-func qwen4ExpSupportsGatedDeltaNetDecode(
+/// Whether ``qwen4ExpGatedDeltaNet(qkv:z:b:a:convState:convWeight:aLog:dtBias:state:normWeight:keyHeads:valueHeads:keyHeadDim:valueHeadDim:normEps:checkpointAfter:)``
+/// runs: up to ``qwen4ExpKernelRows`` tokens of one sequence whose unfused step takes mlx's
+/// fused gated delta kernel.
+func qwen4ExpSupportsGatedDeltaNet(
     qkv: MLXArray, convState: MLXArray, state: MLXArray, convWeight: MLXArray,
     parameters: [MLXArray], keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
     valueHeadDim: Int, sigmoidGate: Bool
 ) -> Bool {
     let dtype = qkv.dtype
     let kernelSize = convWeight.dim(1)
-    return runsDecodeKernels(dtype) && qkv.size == qkv.dim(-1) && sigmoidGate
-        && valueHeads % keyHeads == 0
+    return runsDecodeKernels(dtype) && qkv.dim(0) == 1 && qkv.dim(1) <= qwen4ExpKernelRows
+        && sigmoidGate && valueHeads % keyHeads == 0
         && hasFastGatedDelta(
             keyHeads: keyHeads, keyDim: keyHeadDim, valueHeads: valueHeads,
             valueDim: valueHeadDim)
@@ -399,19 +523,23 @@ func qwen4ExpSupportsGatedDeltaNetDecode(
         && parameters.allSatisfy { $0.dtype == dtype }
 }
 
-/// The Gated DeltaNet step of one token, from the input projections to the input of the
+/// The Gated DeltaNet step of a few tokens, from the input projections to the input of the
 /// output projection, in one kernel instead of about a dozen.
 ///
-/// - Returns: the gated output `[valueHeads * valueHeadDim]`, the conv state and the
-///   recurrent state.
-func qwen4ExpGatedDeltaNetDecode(
+/// - Parameter checkpointAfter: a token count; the states after those tokens come back too.
+/// - Returns: the gated output `[1, tokens, valueHeads * valueHeadDim]`, the conv state and
+///   the recurrent state, and with `checkpointAfter` the conv and recurrent checkpoint.
+func qwen4ExpGatedDeltaNet(
     qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
     convWeight: MLXArray, aLog: MLXArray, dtBias: MLXArray, state: MLXArray,
     normWeight: MLXArray, keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
-    valueHeadDim: Int, normEps: Float
-) -> (y: MLXArray, convState: MLXArray, state: MLXArray) {
+    valueHeadDim: Int, normEps: Float, checkpointAfter: Int? = nil
+) -> (y: MLXArray, convState: MLXArray, state: MLXArray, checkpoint: (MLXArray, MLXArray)?) {
     let dtype = qkv.dtype
+    let tokens = qkv.dim(1)
     let kernelSize = convWeight.dim(1)
+    let convShape = [1, kernelSize - 1, convState.dim(-1)]
+    let split = checkpointAfter ?? 0
     // As the unfused step scales q and k and sets the epsilon of their norms.
     let invScale = pow(Float(keyHeadDim), -0.5)
     let out = Qwen4ExpKernels.shared.gatedDeltaNet(
@@ -423,15 +551,16 @@ func qwen4ExpGatedDeltaNetDecode(
         ],
         template: [
             ("T", dtype), ("HK", keyHeads), ("HV", valueHeads), ("DK", keyHeadDim),
-            ("DV", valueHeadDim), ("KS", kernelSize),
+            ("DV", valueHeadDim), ("KS", kernelSize), ("S", tokens), ("SPLIT", split),
         ],
         grid: (1024 * valueHeads, 1, 1),
         threadGroup: (1024, 1, 1),
         outputShapes: [
-            [valueHeads * valueHeadDim], [1, kernelSize - 1, convState.dim(-1)], state.shape,
+            [1, tokens, valueHeads * valueHeadDim], convShape, state.shape,
+            split > 0 ? convShape : [1], split > 0 ? state.shape : [1],
         ],
-        outputDTypes: [dtype, dtype, .float32])
-    return (out[0], out[1], out[2])
+        outputDTypes: [dtype, dtype, .float32, dtype, .float32])
+    return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil)
 }
 
 // MARK: - MoE combine
