@@ -2150,23 +2150,3 @@ extension Inkling2 {
         lmHead(hidden)
     }
 }
-
-// MARK: - Drafter registration
-
-/// Registers the DSpark drafter that Inkling 2 checkpoints carry in `mtp.safetensors`.
-///
-/// The drafter loads from the target's own directory: its `config.json` holds the `mtp_config`.
-public enum Inkling2DSparkRegistration {
-    public static func register() async {
-        for modelType in ["inkling2", "inkling2_loop"] {
-            await MTPDrafterTypeRegistry.visionLanguage.registerModelType(
-                modelType,
-                creator: { data in
-                    let configuration = try JSONDecoder.json5().decode(
-                        Inkling2DSparkConfiguration.self, from: data)
-                    try configuration.validateModelConfiguration()
-                    return Inkling2DSparkDraftModel(configuration)
-                })
-        }
-    }
-}
