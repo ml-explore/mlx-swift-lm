@@ -754,32 +754,69 @@ final class Qwen4MoETests: XCTestCase {
     }
 
     /// Greedy decoding with MTP writes the tokens plain decoding writes, the drafts rejected
-    /// and rewound round after round, for the text and the vision target.
+    /// and rewound round after round, for the text and the vision target, and for a prompt
+    /// longer than one prefill chunk of the head.
     func testMTPDecodingWritesTheGreedyTokens() throws {
         let targets: [(String, any LanguageModel)] = [
             ("vlm", try referenceModel()), ("llm", try textModel()),
         ]
-        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) })
         let parameters = GenerateParameters(maxTokens: 16, temperature: 0)
-        for (label, target) in targets {
-            MLXRandom.seed(9)
-            let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
-            eval(drafter)
+        for length in [9, 600] {
+            let prompt = MLXArray((0 ..< length).map { Int32(200 + $0 * 31 % 9000) })
+            for (target, model) in targets {
+                let label = "\(target), \(length) tokens"
+                MLXRandom.seed(9)
+                let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
+                eval(drafter)
 
-            var plain = try TokenIterator(
-                input: LMInput(tokens: prompt), model: target, parameters: parameters)
-            var expected = [Int]()
-            while let token = plain.next() { expected.append(token) }
+                var plain = try TokenIterator(
+                    input: LMInput(tokens: prompt), model: model, parameters: parameters)
+                var expected = [Int]()
+                while let token = plain.next() { expected.append(token) }
 
-            var speculative = try MTPSpeculativeTokenIterator(
-                input: LMInput(tokens: prompt), mainModel: target, drafter: drafter,
-                parameters: parameters, blockSize: 2)
-            var tokens = [Int]()
-            while let token = speculative.next() { tokens.append(token) }
+                var speculative = try MTPSpeculativeTokenIterator(
+                    input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
+                    parameters: parameters, blockSize: 2)
+                var tokens = [Int]()
+                while let token = speculative.next() { tokens.append(token) }
 
-            XCTAssertEqual(tokens, expected, label)
-            XCTAssertGreaterThan(speculative.proposedDraftTokens, 0, label)
-            XCTAssertNil(speculative.passthroughReason, label)
+                XCTAssertEqual(tokens, expected, label)
+                XCTAssertGreaterThan(speculative.proposedDraftTokens, 0, label)
+                XCTAssertNil(speculative.passthroughReason, label)
+            }
+        }
+    }
+
+    /// A drafter's prompt prefill in chunks gives the streams of every row and the logits of
+    /// the last row of one forward, for the text and the vision target.
+    func testDrafterPrefillCollectsTheStreamsOfEveryChunk() throws {
+        let targets: [(String, any LanguageModel)] = [
+            ("vlm", try referenceModel()), ("llm", try textModel()),
+        ]
+        let prompt = MLXArray((0 ..< 11).map { Int32(200 + $0 * 31) })
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3)
+        for (label, model) in targets {
+            func prefill(_ parameters: PrefillParameters) throws -> LMOutput? {
+                let cache = try model.newCache(parameters: nil)
+                let result = try model.prepare(
+                    LMInput(tokens: prompt), cache: cache, state: state, prefill: parameters)
+                guard case .logits(let output) = result else { return nil }
+                return output
+            }
+            let whole = try XCTUnwrap(prefill(PrefillParameters(chunking: .unchunked)), label)
+            let chunked = try XCTUnwrap(prefill(PrefillParameters(stepSize: 4)), label)
+            XCTAssertEqual(whole.logits.shape, [1, 1, 10000], label)
+            XCTAssertEqual(chunked.logits.shape, whole.logits.shape, label)
+            let streams = [whole, chunked].compactMap { $0.state?[mtpLastHiddenStatesKey] }
+            XCTAssertEqual(streams.map(\.shape), [[1, 11, 4 * 64], [1, 11, 4 * 64]], label)
+            XCTAssertTrue(
+                allClose(chunked.logits, whole.logits, rtol: tolerance, atol: tolerance)
+                    .item(Bool.self), label)
+            XCTAssertTrue(
+                allClose(streams[1], streams[0], rtol: tolerance, atol: tolerance)
+                    .item(Bool.self), label)
         }
     }
 

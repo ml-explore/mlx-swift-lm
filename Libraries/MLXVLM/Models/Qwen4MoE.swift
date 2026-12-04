@@ -143,11 +143,7 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         }
         let (hidden, streams) = model.forward(
             tokens, cache: cache, checkpointAfter: state?[mtpCacheCheckpointIndexKey])
-        var state = state ?? LMOutput.State()
-        state[mtpLastHiddenStatesKey] = streams
-        // The head attends over its own caches: no target keys and values.
-        state[mtpSharedKVSourceIndicesKey] = [:]
-        return LMOutput(logits: logits(hidden), state: state)
+        return LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams))
     }
 
     private func vision() throws -> Qwen3VLVision.VisionModel {
@@ -251,6 +247,15 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
         _ text: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        // With an MTP drafter, the streams of every prompt row and the logits of the last.
+        if state?[mtpEmitFlagKey] == true, !cache.isEmpty, text.tokens.ndim == 1,
+            text.masksNothing
+        {
+            let (hidden, streams) = try model.prefillStreams(
+                text.tokens[.newAxis], cache: cache, prefill: prefill)
+            return .logits(
+                LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
+        }
         let stepSize = prefill.resolvedStepSize()
         let total = text.tokens.size
         guard !cache.isEmpty, total > stepSize else { return .tokens(text) }
