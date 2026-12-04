@@ -31,8 +31,11 @@ final class LFM3OmniSpeech: Module {
     }
 }
 
-final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
+final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel,
+    SuppressedTokensProviding
+{
     let config: LFM3OmniConfiguration
+    var suppressedTokenIds: Set<Int>
     @ModuleInfo(key: "language_model") var languageModel: LFM3VLLanguageModel
     @ModuleInfo(key: "vision_tower") private var vision: LFM3VisionModel?
     @ModuleInfo(key: "multi_modal_projector") private var projector: LFM3VisionProjector?
@@ -66,6 +69,11 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
             config.codebookSize == config.audioEndCode + 1
         else { throw VLMError.processing("LiquidCodec codebooks do not match the Omni model") }
         self.config = config
+        suppressedTokenIds = [
+            config.audioToken, config.audioOutputToken, config.audioStartToken,
+            config.mixedStartToken, config.visionLanguage.imageToken,
+            config.visionLanguage.videoToken,
+        ]
         _languageModel.wrappedValue = LFM3VLLanguageModel(config.visionLanguage.text)
         let vision = LFM3VLVision(config.visionLanguage)
         _vision.wrappedValue = vision.tower
@@ -211,16 +219,8 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
 
     private func textLogits(_ hidden: MLXArray) -> MLXArray {
         let projection: Module = languageModel.head ?? languageModel.model.embedTokens
-        let logits = languageModel.logits(
+        return languageModel.logits(
             quantizedVocabularyProjectionInput(hidden, projection: projection))
-        // Ordinary text generation cannot consume speech codebooks.
-        let suppressed = MLXArray([
-            config.audioToken, config.audioOutputToken, config.audioStartToken,
-            config.mixedStartToken, config.visionLanguage.imageToken,
-            config.visionLanguage.videoToken,
-        ])
-        logits[0..., 0..., suppressed] = MLXArray(-Float.infinity)
-        return logits
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -305,6 +305,27 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
             from: result, tiedWordEmbeddings: config.visionLanguage.text.tieWordEmbeddings)
     }
 
+}
+
+extension LFM3Omni: PreparedInputSplitting {
+    func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
+        let tokens = input.text.tokens
+        guard tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1),
+            tokens.dtype == .int32 || tokens.dtype == .int64,
+            prefixTokenCount > 0, prefixTokenCount < tokens.dim(-1),
+            input.text.masksNothing, input.multimodalTokenTypes == nil
+        else { return nil }
+        if let mask = input.text.mask, mask.shape != [1, tokens.dim(-1)] { return nil }
+        let placeholders: Set<Int> = [
+            config.visionLanguage.imageToken, config.visionLanguage.videoToken,
+            config.audioToken, config.audioOutputToken,
+        ]
+        let suffix = input.text[.ellipsis, prefixTokenCount...]
+        guard !suffix.tokens.asArray(Int.self).contains(where: placeholders.contains) else {
+            return nil
+        }
+        return LMInput(text: suffix)
+    }
 }
 
 extension LFM3Omni: ModelComponentsProviding, AdditionalWeightFilesProviding {

@@ -99,12 +99,16 @@ extension LFM3OmniDepthDecoder {
 
 extension LFM3Omni {
     func generateOmni(
-        input: LMInput, audioOutputCodes: MLXArray? = nil,
-        parameters: LFM3OmniGenerationParameters, stopTokens: Set<Int>,
+        input: LMInput, audioOutputCodes: MLXArray? = nil, cache: inout [KVCache],
+        parameters: LFM3OmniGenerationParameters,
+        generateParameters: GenerateParameters = .init(), stopTokens: Set<Int>,
+        suppressedTokens: Set<Int> = [],
         emit: (LFM3OmniGenerationEvent) throws -> Void
     ) throws -> LFM3OmniGenerationResult {
         try Task.checkCancellation()
         try parameters.validate(codebookSize: config.codebookSize)
+        let cachePlan = try generateParameters.kvCachePlan()
+        cache = try cachePlan.validated(cache)
         guard stopTokens.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else {
             throw VLMError.processing("Invalid LFM3-Omni stop token")
         }
@@ -141,8 +145,10 @@ extension LFM3Omni {
                     axis: 1)
             }
         }
-        let cache = try newCache(parameters: nil)
-        var hidden = try prefillHidden(embedded, cache: cache, prefill: .init())[0..., -1, 0...]
+        generateParameters.prefill.prefix?(0)
+        var hidden = try prefillHidden(
+            embedded, cache: cache, prefill: generateParameters.prefill)[0..., -1, 0...]
+        try cachePlan.applyAndValidate(to: &cache)
         let textSampler = GenerateParameters(
             temperature: parameters.textTemperature, seed: parameters.seed
         ).sampler()
@@ -152,13 +158,12 @@ extension LFM3Omni {
         ).sampler()
         let random =
             parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ 2) } ?? MLXRandom.RandomState()
-        let placeholderIDs = [
-            config.audioToken, config.audioOutputToken,
-            config.visionLanguage.imageToken, config.visionLanguage.videoToken,
-        ]
-        let suppressed =
-            parameters.mode == .text
-            ? placeholderIDs + [config.audioStartToken, config.mixedStartToken] : placeholderIDs
+        var suppressed = suppressedTokenIds
+        if parameters.mode != .text {
+            suppressed.subtract([config.audioStartToken, config.mixedStartToken])
+        }
+        suppressed.formUnion(suppressedTokens)
+        let suppressor = SuppressTokensProcessor(tokenIds: suppressed)
         var tokens = generatedPrefix
         var frames = [MLXArray]()
         var textHistory = [Int]()
@@ -195,8 +200,10 @@ extension LFM3Omni {
                 let scores = penalized(
                     languageModel.logits(hidden)[0], history: textHistory,
                     penalty: parameters.textRepetitionPenalty)
-                scores[MLXArray(suppressed)] = MLXArray(-Float.infinity)
-                let token = textSampler.sample(logits: scores.expandedDimensions(axis: 0)).item(
+                let logits = scores.expandedDimensions(axis: 0)
+                let token = textSampler.sample(
+                    logits: suppressor?.process(logits: logits) ?? logits
+                ).item(
                     Int.self)
                 textHistory.append(token)
                 if textHistory.count > 32 { textHistory.removeFirst() }
@@ -232,6 +239,7 @@ extension LFM3Omni {
                 }
             }
             hidden = languageModel.model(embeddings: next, cache: cache)[0..., -1, 0...]
+            cachePlan.apply(to: &cache)
             eval(hidden, cache)
         }
         let codes =

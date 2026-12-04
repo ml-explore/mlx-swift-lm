@@ -7,11 +7,11 @@ import XCTest
 @testable import MLXVLM
 
 final class LFM3OmniComponentTests: XCTestCase {
-    private func model() throws -> LFM3Omni {
+    private func model(headDim: Int = 8) throws -> LFM3Omni {
         let json = """
             {"text_config": {"model_type":"lfm3", "vocab_size":32,
               "hidden_size":16, "num_hidden_layers":2, "num_attention_heads":2,
-              "num_key_value_heads":1, "head_dim":8, "intermediate_size":24,
+              "num_key_value_heads":1, "head_dim":\(headDim), "intermediate_size":24,
               "layer_types":["conv","full_attention"]},
              "vision_config": {"hidden_size":16, "intermediate_size":24,
               "num_attention_heads":2, "num_key_value_heads":1, "patch_size":2,
@@ -124,6 +124,176 @@ final class LFM3OmniComponentTests: XCTestCase {
         XCTAssertEqual(logits.shape, [1, 3, 32])
         XCTAssertFalse(any(isNaN(logits)).item(Bool.self))
         XCTAssertFalse(model.onDemandComponents.contains { $0.isLoaded })
+    }
+
+    func testSplitDropsMediaOnlyPastTheLastPlaceholder() throws {
+        let model = try model()
+        let ids = [1, 10, 10, 11, 12, 12, 13, 2, 3]
+        for batched in [false, true] {
+            let tokens = batched ? MLXArray(ids).reshaped(1, -1) : MLXArray(ids)
+            let input = LMInput(
+                text: .init(tokens: tokens, mask: MLXArray.ones([1, ids.count], dtype: .int32)),
+                image: .init(pixels: MLXArray.zeros([4, 24])),
+                video: .init(pixels: MLXArray.zeros([4, 24])),
+                audio: .init(features: MLXArray.zeros([1, 16, 9])))
+            for cut in [-1, 0, 1, 2, 3, 4, 5, 6, ids.count, ids.count + 1] {
+                XCTAssertNil(model.splitPreparedInput(input, droppingFirst: cut))
+            }
+            let suffix = try XCTUnwrap(model.splitPreparedInput(input, droppingFirst: 7))
+            XCTAssertEqual(suffix.text.tokens.asArray(Int.self), [2, 3])
+            XCTAssertEqual(suffix.text.tokens.shape, batched ? [1, 2] : [2])
+            XCTAssertEqual(suffix.text.mask?.shape, [1, 2])
+            XCTAssertNil(suffix.image)
+            XCTAssertNil(suffix.video)
+            XCTAssertNil(suffix.audio)
+        }
+        let tokens = MLXArray([1, 10, 2, 3]).reshaped(1, -1)
+        for input in [
+            LMInput(text: .init(tokens: tokens, mask: MLXArray([1, 1, 1, 0]).reshaped(1, -1))),
+            LMInput(text: .init(tokens: tokens, mask: MLXArray.ones([4]))),
+            LMInput(text: .init(tokens: concatenated([tokens, tokens], axis: 0))),
+            LMInput(text: .init(tokens: tokens), multimodalTokenTypes: MLXArray.zeros([1, 4])),
+        ] {
+            XCTAssertNil(model.splitPreparedInput(input, droppingFirst: 3))
+        }
+    }
+
+    func testTextSuffixAfterMediaMatchesColdPrefill() throws {
+        let model = try model()
+        eval(model)
+        for token in [10, 11, 12] {
+            let prefix = token == 12 ? [1, token, token, 2] : [1, token, 2]
+            let image = LMInput.ProcessedImage(
+                pixels: MLXArray.ones([4, 24]), frames: [THW(1, 2, 2)])
+            let video = LMInput.ProcessedVideo(
+                pixels: MLXArray.ones([4, 24]), frames: [THW(1, 2, 2)])
+            let audio = LMInput.ProcessedAudio(
+                features: MLXArray.ones([1, 16, 9]), mask: MLXArray.ones([1, 9]))
+            func input(_ ids: [Int]) -> LMInput {
+                LMInput(
+                    text: .init(tokens: MLXArray(ids).reshaped(1, -1)),
+                    image: token == 10 ? image : nil, video: token == 11 ? video : nil,
+                    audio: token == 12 ? audio : nil)
+            }
+            func logits(_ input: LMInput, cache: [KVCache]) throws -> MLXArray {
+                guard
+                    case .logits(let result) = try model.prepare(
+                        input, cache: cache, state: nil, prefill: .init(stepSize: 2))
+                else { throw VLMError.processing("Expected Omni logits") }
+                return result.logits
+            }
+            let cache = try model.newCache(parameters: nil)
+            eval(try logits(input(prefix), cache: cache), cache)
+            let full = input(prefix + [3, 4])
+            let suffix = try XCTUnwrap(
+                model.splitPreparedInput(full, droppingFirst: prefix.count))
+            let warm = try logits(suffix, cache: cache)
+            let cold = try logits(full, cache: model.newCache(parameters: nil))
+            assertClose(warm, cold, atol: 1e-4, reducedAtol: 2e-2)
+            XCTAssertEqual(cache[1].offset, prefix.count + 2)
+        }
+    }
+
+    func testSuppressionPreservesRawModelLogProbabilities() throws {
+        let model = try model()
+        eval(model)
+        let input = LMInput(tokens: MLXArray([1, 2, 3]))
+        let raw = model(input.text.tokens.reshaped(1, -1), cache: nil)[0, -1]
+        XCTAssertTrue(all(isFinite(raw)).item(Bool.self))
+        let defaults = model.suppressedTokenIds
+        XCTAssertEqual(defaults, [10, 11, 12, 13, 14, 15])
+        mergeGenerationConfigSuppressedTokens(
+            .init(suppressTokens: IntOrIntArray([1, 4])), into: model)
+        XCTAssertEqual(model.suppressedTokenIds, defaults.union([1, 4]))
+        model.suppressedTokenIds.formUnion(Set(0 ..< model.vocabularySize).subtracting([2]))
+        for source in [LogProbabilitySource.model, .processed] {
+            var iterator = try TokenIterator(
+                input: input, model: model,
+                parameters: .init(
+                    maxTokens: 1, temperature: 0, logProbabilities: 32,
+                    logProbabilitySource: source, prefill: .init(chunking: .unchunked)))
+            XCTAssertEqual(iterator.next(), 2)
+            let probabilities = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+            let expected = source == .model ? logSoftmax(raw)[2].item(Float.self) : 0
+            XCTAssertEqual(probabilities.chosen.logProbability, expected, accuracy: 1e-5)
+            if source == .model {
+                XCTAssertTrue(
+                    probabilities.topLogProbabilities.allSatisfy { $0.logProbability.isFinite })
+            }
+        }
+    }
+
+    func testOmniGenerationAppliesDeferredCachePlanAfterPrefillAndDecode() throws {
+        let model = try model(headDim: 32)
+        eval(model)
+        model.suppressedTokenIds = Set(0 ..< model.vocabularySize).subtracting([2])
+        let input = LMInput(tokens: MLXArray([1, 2, 3]))
+        for start in [0, 4, 100] {
+            let parameters = GenerateParameters(kvBits: 4, kvGroupSize: 32, quantizedKVStart: start)
+            var cache = try model.newCache(parameters: parameters)
+            let result = try model.generateOmni(
+                input: input, cache: &cache,
+                parameters: .init(mode: .text, maxSteps: 2, textTemperature: 0),
+                generateParameters: parameters, stopTokens: start == 0 ? [2] : []
+            ) { _ in }
+            XCTAssertEqual(result.tokens, start == 0 ? [2] : [2, 2])
+            XCTAssertEqual(cache[1].offset, start == 0 ? 3 : 5)
+            XCTAssertTrue(cache[0] is MambaCache)
+            if start == 100 {
+                XCTAssertTrue(cache[1] is KVCacheSimple)
+            } else {
+                XCTAssertTrue(cache[1] is QuantizedKVCache)
+            }
+        }
+    }
+
+    func testOmniGenerationHonorsPrefillChunksAndCacheCapacity() throws {
+        final class Progress: @unchecked Sendable {
+            let lock = NSLock()
+            var positions = [Int]()
+            func append(_ position: Int) { lock.withLock { positions.append(position) } }
+        }
+        let model = try model()
+        eval(model)
+        let progress = Progress()
+        let parameters = GenerateParameters(
+            maxKVSize: 6,
+            prefill: .init(stepSize: 2, progress: { processed, _ in progress.append(processed) }))
+        var cache = try model.newCache(parameters: parameters)
+        _ = try model.generateOmni(
+            input: LMInput(tokens: MLXArray([1, 2, 3, 4, 5, 6, 7, 8, 9])), cache: &cache,
+            parameters: .init(mode: .text, maxSteps: 1, textTemperature: 0),
+            generateParameters: parameters, stopTokens: Set(0 ..< model.vocabularySize)
+        ) { _ in }
+        XCTAssertEqual(progress.positions, [2, 4, 6, 8, 9])
+        XCTAssertTrue(cache[1] is RotatingKVCache)
+        XCTAssertEqual(cache[1].maxSize, 6)
+        XCTAssertEqual(cache[1].offset, 9)
+        XCTAssertLessThanOrEqual(cache[1].state[0].dim(2), 6)
+    }
+
+    func testOmniSuppressionAllowsAutomaticSpeechButHonorsExplicitSuppression() throws {
+        let model = try model()
+        let head = Linear(16, 32, bias: true)
+        let bias = MLXArray.zeros([32])
+        bias[14] = MLXArray(Float(100))
+        bias[2] = MLXArray(Float(50))
+        try head.update(
+            parameters: .unflattened(["weight": MLXArray.zeros([32, 16]), "bias": bias]))
+        model.languageModel.head = head
+        eval(model)
+        for (mode, suppressed, expected) in [
+            (LFM3OmniGenerationMode.automatic, Set<Int>(), 14),
+            (.automatic, [14], 2), (.text, [], 2),
+        ] {
+            var cache = try model.newCache(parameters: nil)
+            let result = try model.generateOmni(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), cache: &cache,
+                parameters: .init(mode: mode, maxSteps: 1, textTemperature: 0),
+                stopTokens: [], suppressedTokens: suppressed
+            ) { _ in }
+            XCTAssertEqual(result.tokens, [expected])
+        }
     }
 
     func testComponentsLoadIndependentlyAndMatchImmediateLoading() throws {

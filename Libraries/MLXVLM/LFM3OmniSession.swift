@@ -95,9 +95,11 @@ public final class LFM3OmniSession: Sendable {
     ///
     /// For spoken history, append earlier responses' `content` as assistant messages and
     /// concatenate their `audioCodes` in message order. Cancellation throws `CancellationError`.
+    /// `generateParameters` controls cache and prefill; `parameters` controls sampling.
     public func respond(
         to input: consuming sending UserInput,
         audioOutputCodes: [[Int]] = [], parameters: LFM3OmniGenerationParameters = .init(),
+        generateParameters: GenerateParameters = .init(),
         onEvent: @escaping @Sendable (LFM3OmniEvent) -> Void = { _ in }
     ) async throws -> LFM3OmniResponse {
         let input = SendableBox(input)
@@ -126,9 +128,12 @@ public final class LFM3OmniSession: Sendable {
                     onEvent(.audio(samples))
                 }
             }
+            var cache = try state.model.newCache(parameters: generateParameters)
             let result = try state.model.generateOmni(
-                input: prepared, audioOutputCodes: history,
-                parameters: parameters, stopTokens: stop
+                input: prepared, audioOutputCodes: history, cache: &cache,
+                parameters: parameters, generateParameters: generateParameters, stopTokens: stop,
+                suppressedTokens: Set(
+                    state.context.configuration.generationConfig?.suppressTokens?.values ?? [])
             ) { event in
                 switch event {
                 case .token(let token):

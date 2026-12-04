@@ -591,6 +591,11 @@ for voice chat. `.automatic` allows the model to choose the response modality;
 `.text` forces text output. `maxSteps` counts both text tokens and speech frames.
 The optional seed controls codebook reveal order and sampling. Cancellation
 throws `CancellationError`; each response has independent language and codec caches.
+Pass `generateParameters: GenerateParameters(...)` to `respond` to configure the
+KV cache and prefill, including `kvCache`, `kvBits`, `kvScheme`, `quantizedKVStart`,
+`maxKVSize` and `prefill`. Sampling and response length still use
+`LFM3OmniGenerationParameters`. Ordinary `ChatSession` text turns can reuse the
+cache after media when the remaining prompt contains no media placeholders.
 
 For subsequent turns, append `response.content` as the assistant message and pass
 its `response.audioCodes` through `audioOutputCodes`. Concatenate codebook rows in

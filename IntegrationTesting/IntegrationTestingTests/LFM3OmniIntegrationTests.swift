@@ -127,6 +127,70 @@ final class LFM3OmniIntegrationTests: XCTestCase {
         }
     }
 
+    func testOfficialTextTurnAfterMediaReusesCache() async throws {
+        let container = try await VLMModelFactory.shared.loadContainer(
+            from: checkpoint(), using: #huggingFaceTokenizerLoader())
+        let image = CIImage(color: CIColor(red: 1, green: 0, blue: 0))
+            .cropped(to: CGRect(x: 0, y: 0, width: 256, height: 256))
+        var cases: [(String, [UserInput.Image], [UserInput.Audio], String)] = [
+            ("What color is this image? Answer with one word.", [.ciImage(image)], [], "red")
+        ]
+        if let path = ProcessInfo.processInfo.environment["MLX_LFM3_OMNI_AUDIO_SAMPLE"] {
+            cases.append(("Transcribe the audio.", [], [.url(URL(fileURLWithPath: path))], "sunny"))
+        }
+        for (prompt, images, audios, expected) in cases {
+            let session = ChatSession(
+                container, generateParameters: .init(maxTokens: 48, temperature: 0))
+            _ = try await session.respond(to: prompt, images: images, videos: [], audios: audios)
+            var answer = ""
+            var cached = 0
+            for try await event in session.streamDetails(
+                to: "What did you just describe? Reply briefly.")
+            {
+                if case .chunk(let text) = event { answer += text }
+                if case .info(let info) = event { cached = info.cachedPromptTokenCount }
+            }
+            print("Omni text after media: \(answer), cached positions: \(cached)")
+            XCTAssertGreaterThan(cached, 0)
+            XCTAssertTrue(answer.lowercased().contains(expected), answer)
+        }
+    }
+
+    func testOfficialSpeechHonorsCacheAndPrefillSettings() async throws {
+        final class Progress: @unchecked Sendable {
+            let lock = NSLock()
+            var positions = [Int]()
+            func append(_ position: Int) { lock.withLock { positions.append(position) } }
+        }
+        let context = try await VLMModelFactory.shared.load(
+            from: checkpoint(), using: #huggingFaceTokenizerLoader())
+        let session = try LFM3OmniSession(context: context)
+        for bounded in [false, true] {
+            let progress = Progress()
+            let parameters = GenerateParameters(
+                maxKVSize: bounded ? 256 : nil, kvBits: bounded ? nil : 8,
+                prefill: .init(
+                    stepSize: 8, progress: { processed, _ in progress.append(processed) }))
+            let response = try await session.respond(
+                to: .init(chat: [
+                    .system("Respond with interleaved text and audio."), .user("Say hello."),
+                ]),
+                parameters: .init(mode: .interleaved, maxSteps: 128, textTemperature: 0, seed: 42),
+                generateParameters: parameters)
+            XCTAssertTrue(response.text.lowercased().contains("hello"), response.text)
+            XCTAssertGreaterThan(response.audio.count, 2400)
+            XCTAssertTrue(response.audio.allSatisfy(\.isFinite))
+            XCTAssertEqual(response.stopReason, .stop)
+            XCTAssertGreaterThan(progress.positions.count, 1)
+            var previous = 0
+            for position in progress.positions {
+                XCTAssertGreaterThan(position, previous)
+                XCTAssertLessThanOrEqual(position - previous, 8)
+                previous = position
+            }
+        }
+    }
+
     func testOfficialInterleavedSessionAndSpeechHistory() async throws {
         let context = try await VLMModelFactory.shared.load(
             from: checkpoint(), using: #huggingFaceTokenizerLoader())
