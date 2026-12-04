@@ -224,6 +224,40 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
     }
 }
 
+// MARK: - Fused projection lifecycle
+
+private final class Qwen4ExpFusedProjectionSlot {
+    private struct WeakTrace {
+        weak var value: (any CompiledTraceInvalidating)?
+    }
+
+    let cache = FusedQuantizedLinearProjectionCache()
+    private let lock = NSLock()
+    private var traces: [ObjectIdentifier: WeakTrace] = [:]
+
+    var fused: QuantizedLinear? { cache.fused }
+    var isPrepared: Bool { cache.isPrepared }
+    var traceState: [Module] { cache.fused.map { [$0] } ?? [] }
+
+    func register(_ trace: any CompiledTraceInvalidating) {
+        lock.withLock {
+            traces[ObjectIdentifier(trace)] = WeakTrace(value: trace)
+        }
+    }
+
+    func invalidate() {
+        cache.invalidate()
+        let registered = lock.withLock {
+            let values = traces.values.compactMap(\.value)
+            traces.removeAll()
+            return values
+        }
+        for trace in registered {
+            trace.invalidate()
+        }
+    }
+}
+
 // MARK: - Norms
 
 /// RMSNorm, optionally per `groupSize` slice; `weight` holds the folded `1 + w`.
@@ -231,6 +265,7 @@ private final class Qwen4ExpRMSNorm: Module, UnaryLayer {
     let weight: MLXArray
     let eps: Float
     let groupSize: Int?
+    var fastHyperEnabled = qwen4ExpFastPathsEnabled
 
     init(dimensions: Int, groupSize: Int? = nil, eps: Float) {
         self.weight = MLXArray.ones([dimensions])
@@ -243,9 +278,8 @@ private final class Qwen4ExpRMSNorm: Module, UnaryLayer {
         guard let groupSize else {
             return MLXFast.rmsNorm(x, weight: weight, eps: eps)
         }
-        let shape = x.shape
-        let grouped = x.reshaped(Array(shape.dropLast()) + [-1, groupSize])
-        return MLXFast.rmsNorm(grouped, weight: .mlxNone, eps: eps).reshaped(shape) * weight
+        return qwen4GroupedRMSNorm(
+            x, weight: weight, groupSize: groupSize, eps: eps, enabled: fastHyperEnabled)
     }
 }
 
@@ -254,6 +288,7 @@ private final class Qwen4ExpRMSNormGated: Module {
     let weight: MLXArray
     let eps: Float
     let sigmoidGate: Bool
+    var fastGateEnabled = qwen4ExpFastPathsEnabled
 
     init(dimensions: Int, activation: String, eps: Float) {
         self.weight = MLXArray.ones([dimensions])
@@ -264,8 +299,8 @@ private final class Qwen4ExpRMSNormGated: Module {
 
     func callAsFunction(_ x: MLXArray, gate: MLXArray) -> MLXArray {
         let out = MLXFast.rmsNorm(x, weight: weight, eps: eps)
-        let gate = gate.asType(.float32)
-        return (out * (sigmoidGate ? sigmoid(gate) : silu(gate))).asType(x.dtype)
+        return qwen4GatedNormOutput(
+            out, gate: gate, sigmoidGate: sigmoidGate, enabled: fastGateEnabled)
     }
 }
 
@@ -309,6 +344,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     private var pooledCount = 0
     private var pooledRatio = 1
     private let step = 256
+    var lastAppendWidth = 0
 
     override init() {
         Self.register()
@@ -334,6 +370,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     /// Append `newKeys` `[B, S, D]` and return every key so far.
     func append(_ newKeys: MLXArray) -> MLXArray {
         let previous = offset
+        lastAppendWidth = newKeys.dim(1)
         keys = reserve(keys, used: previous, for: newKeys)
         offset += newKeys.dim(1)
         keys![0..., previous ..< offset, 0...] = newKeys
@@ -411,6 +448,12 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 }
 
+private enum Qwen4ExpQSASelection {
+    case denseMask(MLXArray)
+    case decodeTokens(MLXArray)
+    case verifySelection(tokens: MLXArray, valid: MLXArray)
+}
+
 /// Select, per query, a budget of compressed key blocks.
 private final class Qwen4ExpQSAIndexer: Module {
     let heads: Int
@@ -425,6 +468,8 @@ private final class Qwen4ExpQSAIndexer: Module {
     let rope: RoPE
     // Block n starts at position n * compress_ratio.
     let blockRope: RoPE
+    var sparseQSAEnabled = qwen4ExpFastPathsEnabled
+    var onProjectionInvalidated: (() -> Void)?
 
     init(_ args: Qwen4ExpTextConfiguration) {
         heads = args.indexerHeads
@@ -442,6 +487,36 @@ private final class Qwen4ExpQSAIndexer: Module {
         super.init()
     }
 
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let replacesProj = parameters.flattened().contains { $0.0.hasPrefix("index_qk_proj.") }
+        defer {
+            if replacesProj { onProjectionInvalidated?() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj = key == "index_qk_proj"
+        defer {
+            if replacesProj { onProjectionInvalidated?() }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    func splitProjectedQK(_ qk: MLXArray, batch B: Int, sequence S: Int) -> (
+        qNormed: MLXArray, rawK: MLXArray
+    ) {
+        let split = heads * headDim
+        let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
+        let rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
+        return (qLayerNorm(q).transposed(0, 2, 1, 3), rawK)
+    }
+
     /// Pool raw keys `[B, n * ratio, D]` into `[B, n, D]` blocks, the first being block `first`.
     private func pool(_ keys: MLXArray, first: Int) -> MLXArray {
         let blocks = keys.reshaped(keys.dim(0), -1, compressRatio, headDim)
@@ -449,22 +524,22 @@ private final class Qwen4ExpQSAIndexer: Module {
         return blockRope(kLayerNorm(pooled), offset: first)
     }
 
-    /// A boolean mask `[B, 1, S, keys]`, or `nil` when the causal mask is enough.
-    func callAsFunction(_ x: MLXArray, cache: Qwen4ExpIndexerKeyCache?) -> MLXArray? {
-        let B = x.dim(0)
-        let S = x.dim(1)
+    func select(
+        qNormed: MLXArray,
+        rawK: MLXArray,
+        cache: Qwen4ExpIndexerKeyCache?,
+        allowSparseGather: Bool
+    ) -> Qwen4ExpQSASelection? {
+        let B = qNormed.dim(0)
+        let S = qNormed.dim(2)
         let r = compressRatio
-        let qk = indexQKProj(x)
-        let split = heads * headDim
-        let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
-        // One key head (`indexer_kv_heads` is 1).
-        var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
 
         let offset = cache?.offset ?? 0
+        var allRawK = rawK
         if let cache {
-            rawK = cache.append(rawK)
+            allRawK = cache.append(rawK)
         }
-        let kvLength = rawK.dim(1)
+        let kvLength = allRawK.dim(1)
 
         // Every visible token fits in the budget: the causal mask is enough.
         if kvLength <= tokenBudget {
@@ -475,14 +550,58 @@ private final class Qwen4ExpQSAIndexer: Module {
         let blockCount = kvLength / r
         let pooled =
             cache?.pooledBlocks(ratio: r, pool: pool)
-            ?? pool(rawK[0..., ..<(blockCount * r), 0...], first: 0)
+            ?? pool(allRawK[0..., ..<(blockCount * r), 0...], first: 0)
 
-        let queries = rope(qLayerNorm(q).transposed(0, 2, 1, 3), offset: offset)
+        let queries = rope(qNormed, offset: offset)
+        var scores = qwen4QSAIndexerScores(
+            queries: queries, pooled: pooled, enabled: sparseQSAEnabled)
+        let k = Swift.min(blockTopK, blockCount)
 
-        // Per block: the sum over heads of relu(q.k).
-        var scores = einsum(
-            "bhsd,bnd->bsnh", queries.asType(.float32), pooled.asType(.float32))
-        scores = maximum(scores, 0).sum(axis: -1) / Float(headDim).squareRoot()
+        if sparseQSAEnabled, allowSparseGather {
+            if S == 1, offset + 1 == kvLength {
+                var top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
+                top = sorted(top, axis: -1)
+                var tokens =
+                    (top[.ellipsis, .newAxis].asType(.int32) * Int32(r)
+                    + MLXArray(Int32(0) ..< Int32(r)))
+                    .reshaped(B, 1, k * r)
+                let tailStart = blockCount * r
+                if tailStart < kvLength {
+                    let tail = broadcast(
+                        MLXArray(Int32(tailStart) ..< Int32(kvLength)),
+                        to: [B, 1, kvLength - tailStart])
+                    tokens = concatenated([tokens, tail], axis: -1)
+                }
+                return .decodeTokens(tokens)
+            }
+            if B == 1, S <= 16 {
+                let queryPositions = MLXArray(Int32(offset)) + MLXArray(Int32(0) ..< Int32(S))
+                let completeBlocks = floorDivide(maximum(queryPositions + 1, 0), r)
+                if offset + 1 < blockCount * r {
+                    let visible =
+                        MLXArray(Int32(0) ..< Int32(blockCount)) .< completeBlocks[0..., .newAxis]
+                    scores = MLX.where(
+                        expandedDimensions(visible, axis: 0), scores, MLXArray(-Float.infinity))
+                }
+                var top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
+                top = sorted(top, axis: -1)
+                let best = takeAlong(scores, top, axis: -1)
+                let completeB = broadcast(completeBlocks, to: [B, S])
+                let ids = concatenated(
+                    [top.asType(.int32), completeB[.ellipsis, .newAxis]], axis: -1)
+                let rawTokens =
+                    (ids[.ellipsis, .newAxis] * Int32(r) + MLXArray(Int32(0) ..< Int32(r)))
+                    .reshaped(B, S, -1)
+                let picked = concatenated(
+                    [best .> -Float.infinity, MLXArray.ones([B, S, 1], dtype: .bool)], axis: -1)
+                let queryColumns =
+                    MLXArray(Int32(kvLength - S) ..< Int32(kvLength))[0..., .newAxis]
+                let valid = stopGradient(
+                    repeated(picked, count: r, axis: -1) .&& (rawTokens .<= queryColumns))
+                return .verifySelection(
+                    tokens: minimum(rawTokens, Int32(kvLength - 1)), valid: valid)
+            }
+        }
 
         // Only blocks fully in the query's past.
         let queryPositions = MLXArray(Int32(offset)) + MLXArray(Int32(0) ..< Int32(S))
@@ -492,7 +611,6 @@ private final class Qwen4ExpQSAIndexer: Module {
             to: [B, S, blockCount])
         scores = MLX.where(visible, scores, MLXArray(-Float.infinity))
 
-        let k = Swift.min(blockTopK, blockCount)
         let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
         let picked = takeAlong(visible, top, axis: -1)
 
@@ -511,11 +629,17 @@ private final class Qwen4ExpQSAIndexer: Module {
         let columns = MLXArray(Int32(0) ..< Int32(kvLength))
         let queryColumns = MLXArray(Int32(kvLength - S) ..< Int32(kvLength))[0..., .newAxis]
         let own = (columns .>= ownStart[0..., .newAxis]) .&& (columns .<= queryColumns)
-        return expandedDimensions(keep .|| own, axis: 1)
+        return .denseMask(expandedDimensions(keep .|| own, axis: 1))
     }
 }
 
 private final class Qwen4ExpAttention: Module {
+    private enum FusedMode {
+        case none
+        case qkvOnly
+        case qkvAndIndexer
+    }
+
     let heads: Int
     let kvHeads: Int
     let headDim: Int
@@ -531,6 +655,11 @@ private final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpQSAIndexer
     let rope: RoPE
 
+    private let fusedProjection = Qwen4ExpFusedProjectionSlot()
+    private var fusedMode = FusedMode.none
+    private var installingFusedViews = false
+    var fusedProjectionsEnabled = qwen4ExpFastPathsEnabled
+
     init(_ args: Qwen4ExpTextConfiguration) {
         heads = args.attentionHeads
         kvHeads = args.kvHeads
@@ -543,18 +672,153 @@ private final class Qwen4ExpAttention: Module {
         _oProj.wrappedValue = Linear(heads * headDim, d, bias: false)
         _qNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
         _kNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
-        _indexer.wrappedValue = Qwen4ExpQSAIndexer(args)
+        let idx = Qwen4ExpQSAIndexer(args)
+        _indexer.wrappedValue = idx
         rope = RoPE(
             dimensions: Int(Float(args.headDim) * args.partialRotaryFactor), base: args.ropeTheta)
         super.init()
+        idx.onProjectionInvalidated = { [weak self] in
+            guard let self, !self.installingFusedViews else { return }
+            self.invalidateFusedProjection()
+        }
     }
 
-    func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?
-    ) -> MLXArray {
+    private func invalidateFusedProjection() {
+        fusedMode = .none
+        fusedProjection.invalidate()
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let prefixes = ["q_proj.", "k_proj.", "v_proj.", "indexer.index_qk_proj."]
+        let replacesProj = parameters.flattened().contains { key, _ in
+            prefixes.contains(where: key.hasPrefix)
+        }
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj =
+            key == "q_proj" || key == "k_proj" || key == "v_proj" || key == "indexer"
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    var hasFusedProjection: Bool { fusedProjection.isPrepared }
+    var fusedProjectionTraceState: [Module] { fusedProjection.traceState }
+
+    func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
+        fusedProjection.register(trace)
+    }
+
+    @discardableResult
+    func prepareFusedProjection() throws -> Bool {
+        guard fusedProjectionsEnabled else { return false }
+        if fusedProjection.isPrepared { return true }
+
+        installingFusedViews = true
+        defer { installingFusedViews = false }
+
+        if try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [qProj, kProj, vProj, indexer.indexQKProj],
+            installSourceModules: { views in
+                try update(
+                    modules: ModuleChildren(values: [
+                        "q_proj": .value(views[0]),
+                        "k_proj": .value(views[1]),
+                        "v_proj": .value(views[2]),
+                    ]), verify: [])
+                try indexer.update(
+                    modules: ModuleChildren(values: ["index_qk_proj": .value(views[3])]),
+                    verify: [])
+            })
+        {
+            fusedMode = .qkvAndIndexer
+            return true
+        }
+
+        fusedProjection.cache.invalidate()
+        if try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [qProj, kProj, vProj],
+            installSourceModules: { views in
+                try update(
+                    modules: ModuleChildren(values: [
+                        "q_proj": .value(views[0]),
+                        "k_proj": .value(views[1]),
+                        "v_proj": .value(views[2]),
+                    ]), verify: [])
+            })
+        {
+            fusedMode = .qkvOnly
+            return true
+        }
+        fusedMode = .none
+        return false
+    }
+
+    func projectPreRope(_ x: MLXArray) -> (
+        queries: MLXArray,
+        gate: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        indexQNormed: MLXArray,
+        indexRawK: MLXArray
+    ) {
         let B = x.dim(0)
         let S = x.dim(1)
-        // `cache` holds the attention keys and values, then the indexer keys.
+        let qOut: MLXArray
+        let kOut: MLXArray
+        let vOut: MLXArray
+        let idxOut: MLXArray
+
+        let qWidth = heads * headDim * 2
+        let kvWidth = kvHeads * headDim
+        if fusedProjectionsEnabled, let fused = fusedProjection.fused, fusedMode != .none {
+            let projected = fused(x)
+            let kEnd = qWidth + kvWidth
+            let vEnd = kEnd + kvWidth
+            qOut = projected[.ellipsis, ..<qWidth]
+            kOut = projected[.ellipsis, qWidth ..< kEnd]
+            vOut = projected[.ellipsis, kEnd ..< vEnd]
+            idxOut =
+                fusedMode == .qkvAndIndexer
+                ? projected[.ellipsis, vEnd...] : indexer.indexQKProj(x)
+        } else {
+            qOut = qProj(x)
+            kOut = kProj(x)
+            vOut = vProj(x)
+            idxOut = indexer.indexQKProj(x)
+        }
+
+        let qSplit = qOut.reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
+        let gate = qSplit[1].reshaped(B, S, -1)
+        let queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
+        let keys = kNorm(kOut.reshaped(B, S, kvHeads, -1)).transposed(0, 2, 1, 3)
+        let values = vOut.reshaped(B, S, kvHeads, -1).transposed(0, 2, 1, 3)
+        let (indexQNormed, indexRawK) = indexer.splitProjectedQK(idxOut, batch: B, sequence: S)
+        return (queries, gate, keys, values, indexQNormed, indexRawK)
+    }
+
+    func attend(
+        queries preRopeQueries: MLXArray,
+        keys preRopeKeys: MLXArray,
+        values: MLXArray,
+        indexQNormed: MLXArray,
+        indexRawK: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: CacheList?
+    ) -> MLXArray {
         let kvCache = cache?[0]
         let indexerCache = cache.map { list -> Qwen4ExpIndexerKeyCache in
             guard let keys = list[1] as? Qwen4ExpIndexerKeyCache else {
@@ -564,23 +828,92 @@ private final class Qwen4ExpAttention: Module {
             return keys
         }
 
-        let qSplit = qProj(x).reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
-        let gate = qSplit[1].reshaped(B, S, -1)
-        var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
-        var keys = kNorm(kProj(x).reshaped(B, S, kvHeads, -1)).transposed(0, 2, 1, 3)
-        let values = vProj(x).reshaped(B, S, kvHeads, -1).transposed(0, 2, 1, 3)
-
         let offset = kvCache?.ropeOffset
-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        let queries = applyRotaryPosition(rope, to: preRopeQueries, offset: offset)
+        let keys = applyRotaryPosition(rope, to: preRopeKeys, offset: offset)
 
-        // The sparse mask is causal and has no padding: it replaces `mask`.
-        let sparse = indexer(x, cache: indexerCache)
+        let canGather = !training && (kvCache.map(usesPlainAttentionCacheRoute) ?? true)
+        let selection = indexer.select(
+            qNormed: indexQNormed, rawK: indexRawK, cache: indexerCache,
+            allowSparseGather: canGather)
 
-        let output = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
-            mask: sparse.map { .array($0) } ?? mask)
-        return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+        switch selection {
+        case .none:
+            return attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
+                mask: mask)
+        case .denseMask(let sparseMask):
+            return attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
+                mask: .array(sparseMask))
+        case .decodeTokens(let tokens):
+            let (backingKeys, backingValues) = updateAndFetchContiguousKV(
+                keys: keys, values: values, cache: kvCache)
+            let B = queries.dim(0)
+            let capacity = backingKeys.dim(2)
+            let headBase = MLXArray(
+                stride(from: Int32(0), to: Int32(B * kvHeads * capacity), by: capacity)
+            ).reshaped(B, kvHeads, 1)
+            let rows = headBase + tokens
+            let gatheredK = take(backingKeys.reshaped(-1, headDim), rows, axis: 0)
+            let gatheredV = take(backingValues.reshaped(-1, headDim), rows, axis: 0)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: gatheredK, values: gatheredV, scale: scale, mask: .none)
+        case .verifySelection(let tokens, let valid):
+            let (backingKeys, backingValues) = updateAndFetchContiguousKV(
+                keys: keys, values: values, cache: kvCache)
+            let groupHeads = heads / kvHeads
+            let idx = tokens[0]
+            let validMask = valid[0, 0..., .newAxis, .newAxis]
+            var headOutputs: [MLXArray] = []
+            headOutputs.reserveCapacity(kvHeads)
+            for g in 0 ..< kvHeads {
+                let kg = take(backingKeys[0, g], idx, axis: 0)[0..., .newAxis, 0..., 0...]
+                let vg = take(backingValues[0, g], idx, axis: 0)[0..., .newAxis, 0..., 0...]
+                let qg =
+                    queries[0, (g * groupHeads) ..< ((g + 1) * groupHeads), 0..., 0...]
+                    .transposed(1, 0, 2)[0..., .newAxis, 0..., 0...]
+                headOutputs.append(
+                    MLXFast.scaledDotProductAttention(
+                        queries: qg, keys: kg, values: vg, scale: scale, mask: .array(validMask)))
+            }
+            return concatenated(headOutputs, axis: 2)[0..., 0, 0..., 0...]
+                .transposed(1, 0, 2)[.newAxis, 0..., 0..., 0...]
+        }
+    }
+
+    private func updateAndFetchContiguousKV(
+        keys: MLXArray, values: MLXArray, cache: KVCache?
+    ) -> (MLXArray, MLXArray) {
+        if let simple = cache as? KVCacheSimple,
+            ObjectIdentifier(type(of: simple)) == ObjectIdentifier(KVCacheSimple.self)
+        {
+            _ = simple.update(keys: keys, values: values)
+            let inner = simple.innerState()
+            return (inner[0], inner[1])
+        }
+        if let cache {
+            let (ck, cv) = cache.update(keys: keys, values: values)
+            return (contiguous(ck), contiguous(cv))
+        }
+        return (contiguous(keys), contiguous(values))
+    }
+
+    func mergeHeadsAndProject(attention: MLXArray, gate: MLXArray) -> MLXArray {
+        let B = attention.dim(0)
+        let S = attention.dim(2)
+        return oProj(attention.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+    }
+
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?
+    ) -> MLXArray {
+        let pre = projectPreRope(x)
+        let output = attend(
+            queries: pre.queries, keys: pre.keys, values: pre.values,
+            indexQNormed: pre.indexQNormed, indexRawK: pre.indexRawK,
+            mask: mask, cache: cache)
+        return mergeHeadsAndProject(attention: output, gate: pre.gate)
     }
 }
 
@@ -601,6 +934,12 @@ private func keepLast(_ x: MLXArray, n: Int, lengths: MLXArray?) -> MLXArray {
 }
 
 private final class Qwen4ExpGatedDeltaNet: Module {
+    private enum FusedMode {
+        case none
+        case qkvAndZ
+        case allFour
+    }
+
     let numValueHeads: Int
     let numKeyHeads: Int
     let keyHeadDim: Int
@@ -619,6 +958,12 @@ private final class Qwen4ExpGatedDeltaNet: Module {
     @ParameterInfo(key: "A_log") var aLog: MLXArray
     @ModuleInfo(key: "norm") var norm: Qwen4ExpRMSNormGated
     @ModuleInfo(key: "out_proj") var outProj: Linear
+
+    private let fusedProjection = Qwen4ExpFusedProjectionSlot()
+    private var fusedMode = FusedMode.none
+    private var installingFusedViews = false
+    var fusedProjectionsEnabled = qwen4ExpFastPathsEnabled
+    var compiledDecodeEnabled = qwen4ExpFastPathsEnabled
 
     init(_ args: Qwen4ExpTextConfiguration) {
         numValueHeads = args.linearNumValueHeads
@@ -646,25 +991,162 @@ private final class Qwen4ExpGatedDeltaNet: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
+    private func invalidateFusedProjection() {
+        fusedMode = .none
+        fusedProjection.invalidate()
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let prefixes = ["in_proj_qkv.", "in_proj_z.", "in_proj_b.", "in_proj_a."]
+        let replacesProj = parameters.flattened().contains { key, _ in
+            prefixes.contains(where: key.hasPrefix)
+        }
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj =
+            key == "in_proj_qkv" || key == "in_proj_z" || key == "in_proj_b" || key == "in_proj_a"
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    var hasFusedProjection: Bool { fusedProjection.isPrepared }
+    var fusedProjectionTraceState: [Module] { fusedProjection.traceState }
+
+    func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
+        fusedProjection.register(trace)
+    }
+
+    @discardableResult
+    func prepareFusedProjection() throws -> Bool {
+        guard fusedProjectionsEnabled else { return false }
+        if fusedProjection.isPrepared { return true }
+
+        installingFusedViews = true
+        defer { installingFusedViews = false }
+
+        if try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [inProjQKV, inProjZ, inProjB, inProjA],
+            installSourceModules: { views in
+                try update(
+                    modules: ModuleChildren(values: [
+                        "in_proj_qkv": .value(views[0]),
+                        "in_proj_z": .value(views[1]),
+                        "in_proj_b": .value(views[2]),
+                        "in_proj_a": .value(views[3]),
+                    ]), verify: [])
+            })
+        {
+            fusedMode = .allFour
+            return true
+        }
+
+        fusedProjection.cache.invalidate()
+        if try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [inProjQKV, inProjZ],
+            installSourceModules: { views in
+                try update(
+                    modules: ModuleChildren(values: [
+                        "in_proj_qkv": .value(views[0]),
+                        "in_proj_z": .value(views[1]),
+                    ]), verify: [])
+            })
+        {
+            fusedMode = .qkvAndZ
+            return true
+        }
+        fusedMode = .none
+        return false
+    }
+
+    private func projectInputs(_ x: MLXArray, batch B: Int, sequence S: Int) -> (
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+    ) {
+        guard fusedProjectionsEnabled, let fused = fusedProjection.fused, fusedMode != .none else {
+            return (
+                inProjQKV(x),
+                inProjZ(x).reshaped(B, S, numValueHeads, valueHeadDim),
+                inProjB(x),
+                inProjA(x)
+            )
+        }
+        let projected = fused(x)
+        let zEnd = convDim + valueDim
+        if fusedMode == .allFour {
+            let bEnd = zEnd + numValueHeads
+            return (
+                projected[.ellipsis, ..<convDim],
+                projected[.ellipsis, convDim ..< zEnd].reshaped(B, S, numValueHeads, valueHeadDim),
+                projected[.ellipsis, zEnd ..< bEnd],
+                projected[.ellipsis, bEnd...]
+            )
+        }
+        return (
+            projected[.ellipsis, ..<convDim],
+            projected[.ellipsis, convDim ..< zEnd].reshaped(B, S, numValueHeads, valueHeadDim),
+            inProjB(x),
+            inProjA(x)
+        )
+    }
+
+    private func decodeConv(convState: MLXArray, qkv: MLXArray) -> (conv: MLXArray, state: MLXArray)
+    {
+        var acc =
+            convState[0..., 0, 0...].asType(.float32) * conv1d.weight[0..., 0, 0].asType(.float32)
+        for tap in 1 ..< convKernelSize {
+            let row = tap < convKernelSize - 1 ? convState[0..., tap, 0...] : qkv[0..., 0, 0...]
+            acc = acc + row.asType(.float32) * conv1d.weight[0..., tap, 0].asType(.float32)
+        }
+        return (
+            acc.asType(qkv.dtype).reshaped(convState.dim(0), 1, convDim),
+            concatenated([convState[0..., 1..., 0...], qkv], axis: 1)
+        )
+    }
+
+    func forward(
+        _ x: MLXArray,
+        convState: MLXArray,
+        recState: MLXArray?,
+        mask: MLXArray?,
+        lengths: MLXArray? = nil
+    ) -> (output: MLXArray, convState: MLXArray, recState: MLXArray) {
         let B = x.dim(0)
         let S = x.dim(1)
-        var mixedQKV = inProjQKV(x)
-        let z = inProjZ(x).reshaped(B, S, numValueHeads, valueHeadDim)
-        let b = inProjB(x)
-        let a = inProjA(x)
+        var (mixedQKV, z, b, a) = projectInputs(x, batch: B, sequence: S)
 
-        let convState =
-            cache?[0] ?? MLXArray.zeros([B, convKernelSize - 1, convDim], dtype: x.dtype)
         if let mask {
             mixedQKV = MLX.where(
                 mask[.ellipsis, .newAxis], mixedQKV, MLXArray(0, dtype: mixedQKV.dtype))
         }
-        let convInput = concatenated([convState, mixedQKV], axis: 1)
-        if let cache {
-            cache[0] = keepLast(convInput, n: convKernelSize - 1, lengths: cache.currentLengths)
+
+        let convPre: MLXArray
+        let newConvState: MLXArray
+        if compiledDecodeEnabled,
+            S == 1,
+            mask == nil,
+            lengths == nil,
+            mixedQKV.dtype == .float16 || mixedQKV.dtype == .bfloat16
+        {
+            (convPre, newConvState) = decodeConv(convState: convState, qkv: mixedQKV)
+        } else {
+            let convInput = concatenated([convState, mixedQKV], axis: 1)
+            newConvState = keepLast(convInput, n: convKernelSize - 1, lengths: lengths)
+            convPre = conv1d(convInput)
         }
-        let convOut = silu(conv1d(convInput))
+        let convOut = silu(convPre)
 
         let qkv = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         var q = qkv[0].reshaped(B, S, numKeyHeads, keyHeadDim)
@@ -679,15 +1161,25 @@ private final class Qwen4ExpGatedDeltaNet: Module {
             * MLXFast.rmsNorm(q, weight: .mlxNone, eps: qkEps)
         k = MLXArray(invScale).asType(k.dtype) * MLXFast.rmsNorm(k, weight: .mlxNone, eps: qkEps)
 
-        let (out, state) = gatedDeltaUpdate(
+        let (out, newRecState) = gatedDeltaUpdate(
             q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
-            state: cache?[1], mask: mask, useKernel: !training)
-        if let cache {
-            cache[1] = state
-            cache.advance(S)
-        }
+            state: recState, mask: mask, useKernel: !training)
 
-        return outProj(norm(out, gate: z).reshaped(B, S, -1))
+        return (outProj(norm(out, gate: z).reshaped(B, S, -1)), newConvState, newRecState)
+    }
+
+    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
+        let convState =
+            cache?[0] ?? MLXArray.zeros([x.dim(0), convKernelSize - 1, convDim], dtype: x.dtype)
+        let (out, newConvState, newRecState) = forward(
+            x, convState: convState, recState: cache?[1], mask: mask,
+            lengths: cache?.currentLengths)
+        if let cache {
+            cache[0] = newConvState
+            cache[1] = newRecState
+            cache.advance(x.dim(1))
+        }
+        return out
     }
 }
 
@@ -697,12 +1189,36 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+    var onProjectionInvalidated: (() -> Void)?
 
     init(dimensions: Int, hiddenDimensions: Int) {
         _gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         _upProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         _downProj.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
         super.init()
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let replacesProj = parameters.flattened().contains { key, _ in
+            key.hasPrefix("gate_proj.") || key.hasPrefix("up_proj.")
+        }
+        defer {
+            if replacesProj { onProjectionInvalidated?() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj = key == "gate_proj" || key == "up_proj"
+        defer {
+            if replacesProj { onProjectionInvalidated?() }
+        }
+        try super.updateModule(key: key, value)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -712,33 +1228,135 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
 
 private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     let topK: Int
+    let sharedHidden: Int
 
     @ModuleInfo(key: "gate") var gate: Linear
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
     @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen4ExpMLP
     @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
 
+    private let fusedProjection = Qwen4ExpFusedProjectionSlot()
+    private var installingFusedViews = false
+    var fusedProjectionsEnabled = qwen4ExpFastPathsEnabled
+    var fastHyperEnabled = qwen4ExpFastPathsEnabled
+    var compiledDecodeEnabled = qwen4ExpFastPathsEnabled
+
     init(_ args: Qwen4ExpTextConfiguration) {
         topK = args.numExpertsPerTok
+        sharedHidden = args.sharedExpertIntermediateSize
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
         _switchMLP.wrappedValue = SwitchGLU(
             inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
             numExperts: args.numExperts)
-        _sharedExpert.wrappedValue = Qwen4ExpMLP(
+        let shared = Qwen4ExpMLP(
             dimensions: args.hiddenSize, hiddenDimensions: args.sharedExpertIntermediateSize)
+        _sharedExpert.wrappedValue = shared
         _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
         super.init()
+        shared.onProjectionInvalidated = { [weak self] in
+            guard let self, !self.installingFusedViews else { return }
+            self.invalidateFusedProjection()
+        }
+    }
+
+    private func invalidateFusedProjection() {
+        fusedProjection.invalidate()
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let prefixes = ["shared_expert.gate_proj.", "shared_expert.up_proj."]
+        let replacesProj = parameters.flattened().contains { key, _ in
+            prefixes.contains(where: key.hasPrefix)
+        }
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj = key == "shared_expert"
+        defer {
+            if replacesProj && !installingFusedViews { invalidateFusedProjection() }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    var hasFusedProjection: Bool { fusedProjection.isPrepared }
+    var fusedProjectionTraceState: [Module] { fusedProjection.traceState }
+
+    func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
+        fusedProjection.register(trace)
+    }
+
+    @discardableResult
+    func prepareFusedProjection() throws -> Bool {
+        guard fusedProjectionsEnabled else { return false }
+        if fusedProjection.isPrepared { return true }
+
+        installingFusedViews = true
+        defer { installingFusedViews = false }
+
+        return try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [sharedExpert.gateProj, sharedExpert.upProj],
+            installSourceModules: { views in
+                try sharedExpert.update(
+                    modules: ModuleChildren(values: [
+                        "gate_proj": .value(views[0]),
+                        "up_proj": .value(views[1]),
+                    ]), verify: [])
+            })
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let logits = gate(x.asType(.float32))
-        let indices = stopGradient(
-            argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+        let fastRouting = fastHyperEnabled || compiledDecodeEnabled
+        let indices: MLXArray
+        let topLogits: MLXArray
+        if fastRouting,
+            !training,
+            Device.defaultDevice().deviceType == .gpu,
+            supportsFusedRouterTopK(logits, k: topK)
+        {
+            (indices, topLogits) = fusedRouterTopK(
+                selection: logits, values: logits, k: topK, normalize: false, order: .descending)
+        } else {
+            indices = stopGradient(
+                argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+            topLogits = takeAlong(logits, indices, axis: -1)
+        }
         // The softmax of the top-k logits: the reference's renormalized top-k.
-        let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1)
-        let routed = (switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
-            .asType(x.dtype)
-        return routed + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
+        let weights = softmax(topLogits, axis: -1)
+        let tokenCount = x.size / x.dim(-1)
+        let routed: MLXArray
+        if fastRouting, !training, x.dtype == .bfloat16, tokenCount * topK >= 64 {
+            routed = switchMLP.callAndWeightedReduce(
+                x.reshaped(tokenCount, x.dim(-1)),
+                indices.reshaped(tokenCount, topK),
+                weights: weights.reshaped(tokenCount, topK).asType(.bfloat16),
+                fuseSortedReduction: true
+            ).reshaped(x.shape)
+        } else {
+            routed = qwen4WeightedExpertSum(
+                outputs: switchMLP(x, indices), weights: weights, enabled: fastRouting)
+        }
+
+        let sharedOut: MLXArray
+        if fusedProjectionsEnabled, let fused = fusedProjection.fused {
+            let projected = fused(x)
+            let gatePart = projected[.ellipsis, ..<sharedHidden]
+            let upPart = projected[.ellipsis, sharedHidden...]
+            sharedOut = sharedExpert.downProj(swiGLU(gatePart, upPart))
+        } else {
+            sharedOut = sharedExpert(x)
+        }
+        return routed + sigmoid(sharedExpertGate(x)) * sharedOut
     }
 }
 
@@ -754,6 +1372,9 @@ private final class Qwen4ExpGatedResidual: Module {
     // The last hc rows are the checkpoint's block inject: one matmul for both.
     @ModuleInfo(key: "input_mix_weight_down") var inputMixWeightDown: Linear
     @ModuleInfo(key: "input_mix_weight_up") var inputMixWeightUp: Linear
+    var fastHyperEnabled = qwen4ExpFastPathsEnabled {
+        didSet { hcNorm.fastHyperEnabled = fastHyperEnabled }
+    }
 
     init(_ args: Qwen4ExpTextConfiguration, useCombine: Bool = true) {
         hc = args.hcCount
@@ -769,25 +1390,25 @@ private final class Qwen4ExpGatedResidual: Module {
         super.init()
     }
 
-    /// The mixed streams `[..., d]` and, with `useCombine`, the per-stream inject `[..., hc]`.
-    func callAsFunction(_ hyper: MLXArray) -> (mixed: MLXArray, inject: MLXArray?) {
+    /// Mixed stream `[..., d]` and, with `useCombine`, raw unactivated inject `[..., hc]`.
+    func callAsFunction(_ hyper: MLXArray) -> (mixed: MLXArray, rawInject: MLXArray?) {
         let normed = hcNorm(hyper)
         let down = inputMixWeightDown(normed)
-        var w = silu(down[.ellipsis, ..<lowrank] / Float(hc))
-        w = sigmoid(inputMixWeightUp(w))
-        let prefix = Array(w.shape.dropLast())
-        w = w.reshaped(prefix + [hc, d])
-        let mixed = (w * normed.reshaped(prefix + [hc, d])).mean(axis: -2)
+        let wDown = qwen4HyperScaledSilu(
+            down[.ellipsis, ..<lowrank], hc: hc, enabled: fastHyperEnabled)
+        let mixed = qwen4HyperStreamMix(
+            up: inputMixWeightUp(wDown), normed: normed, hc: hc, d: d, enabled: fastHyperEnabled)
         guard useCombine else { return (mixed, nil) }
-        return (mixed, 2 * sigmoid(down[.ellipsis, lowrank...] / Float(hc)))
+        return (mixed, down[.ellipsis, lowrank...])
     }
 }
 
-/// Add `x` to every hyper-connection stream, scaled per stream.
-private func injectResidual(_ hyper: MLXArray, _ x: MLXArray, _ inject: MLXArray) -> MLXArray {
-    hyper
-        + (x[.ellipsis, .newAxis, 0...] * inject[.ellipsis, .newAxis])
-        .reshaped(Array(x.shape.dropLast()) + [-1])
+/// Add `x` to every hyper-connection stream, scaled per stream by `2 * sigmoid(rawInject / hc)`.
+private func injectResidual(
+    _ hyper: MLXArray, _ x: MLXArray, _ rawInject: MLXArray, hc: Int, enabled: Bool
+) -> MLXArray {
+    qwen4HyperInjectResidual(
+        hyper: hyper, x: x, rawInject: rawInject, hc: hc, enabled: enabled)
 }
 
 // MARK: - N-gram embedding (PLE)
@@ -899,18 +1520,18 @@ private final class Qwen4ExpNGramEmbedding: Module {
         return tokens
     }
 
-    func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
+    func forward(
+        _ ids: MLXArray, previousNgramState: MLXArray?, lengths: MLXArray?
+    ) -> (embedding: MLXArray, ngramState: MLXArray) {
         let n = ngramSize
         // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
         // zeros that batching puts in a new row read as EOS (no tokens yet).
         let previous =
-            cache?[3].map { $0 ^ eosTokenId }
+            previousNgramState.map { $0 ^ eosTokenId }
             ?? MLXArray.full(
                 [ids.dim(0), n - 1], values: MLXArray(eosTokenId), dtype: ids.dtype)
         let history = concatenated([previous, ids], axis: 1)
-        if let cache {
-            cache[3] = keepLast(history, n: n - 1, lengths: cache.currentLengths) ^ eosTokenId
-        }
+        let newState = keepLast(history, n: n - 1, lengths: lengths) ^ eosTokenId
 
         let tokens = ngramTokens(history.asType(.int64))
 
@@ -924,9 +1545,19 @@ private final class Qwen4ExpNGramEmbedding: Module {
         }
         let hashed = concatenated(rows, axis: -1)
 
-        return concatenated(
+        let embedding = concatenated(
             ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
             axis: -1)
+        return (embedding, newState)
+    }
+
+    func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
+        let (embedding, newState) = forward(
+            ids, previousNgramState: cache?[3], lengths: cache?.currentLengths)
+        if let cache {
+            cache[3] = newState
+        }
+        return embedding
     }
 
     /// The constant a checkpoint stores under `name`, rebuilt from the config.
@@ -953,6 +1584,10 @@ private final class Qwen4ExpPLELayer: Module {
     @ModuleInfo(key: "norm_conv") var normConv: Qwen4ExpRMSNorm
     @ModuleInfo(key: "conv1d") var conv1d: Conv1d
 
+    private let fusedProjection = Qwen4ExpFusedProjectionSlot()
+    private var installingFusedViews = false
+    var fusedProjectionsEnabled = qwen4ExpFastPathsEnabled
+
     init(_ args: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
         d = args.hiddenSize
         hc = args.hcCount
@@ -975,29 +1610,85 @@ private final class Qwen4ExpPLELayer: Module {
         super.init()
     }
 
-    private func shortConv(_ x: MLXArray, cache: ArraysCache?) -> MLXArray {
-        let n = shortConvStateLength
-        let state = cache?[2] ?? MLXArray.zeros([x.dim(0), n, x.dim(-1)], dtype: x.dtype)
-        let full = concatenated([state, x], axis: 1)
-        if let cache {
-            cache[2] = keepLast(full, n: n, lengths: cache.currentLengths)
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let replacesProj = parameters.flattened().contains { key, _ in
+            key.hasPrefix("key_proj.") || key.hasPrefix("value_proj.")
         }
-        return silu(conv1d(full))
+        defer {
+            if replacesProj && !installingFusedViews { fusedProjection.invalidate() }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
-    func callAsFunction(
-        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?
-    ) -> MLXArray {
+    override func updateModule(key: String, _ value: Any) throws {
+        let replacesProj = key == "key_proj" || key == "value_proj"
+        defer {
+            if replacesProj && !installingFusedViews { fusedProjection.invalidate() }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    var hasFusedProjection: Bool { fusedProjection.isPrepared }
+    var fusedProjectionTraceState: [Module] { fusedProjection.traceState }
+
+    func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
+        fusedProjection.register(trace)
+    }
+
+    @discardableResult
+    func prepareFusedProjection() throws -> Bool {
+        guard fusedProjectionsEnabled else { return false }
+        if fusedProjection.isPrepared { return true }
+
+        installingFusedViews = true
+        defer { installingFusedViews = false }
+
+        return try fusedProjection.cache.prepare(
+            enabled: true,
+            linears: [keyProj, valueProj],
+            installSourceModules: { views in
+                try update(
+                    modules: ModuleChildren(values: [
+                        "key_proj": .value(views[0]),
+                        "value_proj": .value(views[1]),
+                    ]), verify: [])
+            })
+    }
+
+    func forward(
+        _ hidden: MLXArray,
+        ids: MLXArray,
+        convState: MLXArray?,
+        ngramState: MLXArray?,
+        mask: MLXArray?,
+        lengths: MLXArray?
+    ) -> (output: MLXArray, convState: MLXArray, ngramState: MLXArray) {
         var ids = ids
         if let mask {
             // Padding reads as EOS, like the start of a prompt.
             ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
         }
-        let embedding = pleEmbedding(ids, cache: cache)
+        let (embedding, newNgramState) = pleEmbedding.forward(
+            ids, previousNgramState: ngramState, lengths: lengths)
 
         let prefix = Array(hidden.shape.dropLast())
-        let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
-        let value = valueProj(embedding)
+        let hcDim = hc * d
+        let keyOut: MLXArray
+        let value: MLXArray
+        if fusedProjectionsEnabled, let fused = fusedProjection.fused {
+            let projected = fused(embedding)
+            keyOut = projected[.ellipsis, ..<hcDim]
+            value = projected[.ellipsis, hcDim...]
+        } else {
+            keyOut = keyProj(embedding)
+            value = valueProj(embedding)
+        }
+        let key = normKey(keyOut).reshaped(prefix + [hc, d])
         let query = normQuery(hidden).reshaped(prefix + [hc, d])
 
         var gate = (key * query).sum(axis: -1, keepDims: true) / Float(d).squareRoot()
@@ -1007,7 +1698,27 @@ private final class Qwen4ExpPLELayer: Module {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray(0, dtype: gated.dtype))
         }
 
-        return gated + shortConv(normConv(gated), cache: cache)
+        let normedConv = normConv(gated)
+        let n = shortConvStateLength
+        let state =
+            convState
+            ?? MLXArray.zeros([normedConv.dim(0), n, normedConv.dim(-1)], dtype: normedConv.dtype)
+        let full = concatenated([state, normedConv], axis: 1)
+        let newConvState = keepLast(full, n: n, lengths: lengths)
+        return (gated + silu(conv1d(full)), newConvState, newNgramState)
+    }
+
+    func callAsFunction(
+        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?
+    ) -> MLXArray {
+        let (out, newConv, newNgram) = forward(
+            hidden, ids: ids, convState: cache?[2], ngramState: cache?[3], mask: mask,
+            lengths: cache?.currentLengths)
+        if let cache {
+            cache[2] = newConv
+            cache[3] = newNgram
+        }
+        return out
     }
 }
 
@@ -1015,6 +1726,7 @@ private final class Qwen4ExpPLELayer: Module {
 
 private final class Qwen4ExpDecoderLayer: Module {
     let isLinear: Bool
+    let hc: Int
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4ExpGatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -1022,9 +1734,11 @@ private final class Qwen4ExpDecoderLayer: Module {
     @ModuleInfo(key: "ple") var ple: Qwen4ExpPLELayer?
     @ModuleInfo(key: "attn_hyper_connection") var attnHyperConnection: Qwen4ExpGatedResidual
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
+    var fastHyperEnabled = qwen4ExpFastPathsEnabled
 
     init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int) {
         isLinear = args.layerTypes[layerIndex] == "linear_attention"
+        hc = args.hcCount
         if isLinear {
             _linearAttn.wrappedValue = Qwen4ExpGatedDeltaNet(args)
         } else {
@@ -1038,6 +1752,112 @@ private final class Qwen4ExpDecoderLayer: Module {
         _attnHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
         _mlpHyperConnection.wrappedValue = Qwen4ExpGatedResidual(args)
         super.init()
+    }
+
+    var fusedProjectionTraceState: [Module] {
+        (linearAttn?.fusedProjectionTraceState ?? [])
+            + (selfAttn?.fusedProjectionTraceState ?? [])
+            + mlp.fusedProjectionTraceState
+            + (ple?.fusedProjectionTraceState ?? [])
+    }
+
+    func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
+        linearAttn?.registerFusedProjectionTrace(trace)
+        selfAttn?.registerFusedProjectionTrace(trace)
+        mlp.registerFusedProjectionTrace(trace)
+        ple?.registerFusedProjectionTrace(trace)
+    }
+
+    func applyOptions(_ options: Qwen4ExpFastPathOptions) {
+        fastHyperEnabled = options.hyperConnections
+        attnHyperConnection.fastHyperEnabled = options.hyperConnections
+        mlpHyperConnection.fastHyperEnabled = options.hyperConnections
+        if let linearAttn {
+            linearAttn.fusedProjectionsEnabled = options.fusedProjections
+            linearAttn.compiledDecodeEnabled = options.hyperConnections || options.compiledDecode
+            linearAttn.norm.fastGateEnabled = options.hyperConnections
+        }
+        if let selfAttn {
+            selfAttn.fusedProjectionsEnabled = options.fusedProjections
+            selfAttn.indexer.sparseQSAEnabled = options.sparseQSA
+        }
+        mlp.fusedProjectionsEnabled = options.fusedProjections
+        mlp.fastHyperEnabled = options.hyperConnections
+        mlp.compiledDecodeEnabled = options.compiledDecode
+        if let ple {
+            ple.fusedProjectionsEnabled = options.fusedProjections
+            ple.normKey.fastHyperEnabled = options.hyperConnections
+            ple.normQuery.fastHyperEnabled = options.hyperConnections
+            ple.normConv.fastHyperEnabled = options.hyperConnections
+        }
+    }
+
+    func prepareFusedProjections() throws {
+        _ = try linearAttn?.prepareFusedProjection()
+        _ = try selfAttn?.prepareFusedProjection()
+        _ = try mlp.prepareFusedProjection()
+        _ = try ple?.prepareFusedProjection()
+    }
+
+    func linearLayerBody(
+        h: MLXArray,
+        ids: MLXArray?,
+        convState: MLXArray,
+        recState: MLXArray,
+        pleConvState: MLXArray?,
+        pleNgramState: MLXArray?
+    ) -> (
+        h: MLXArray,
+        convState: MLXArray,
+        recState: MLXArray,
+        pleConvState: MLXArray?,
+        pleNgramState: MLXArray?
+    ) {
+        var h = h
+        var newPleConv: MLXArray?
+        var newPleNgram: MLXArray?
+        if let ple, let ids {
+            let pleOut = ple.forward(
+                h, ids: ids, convState: pleConvState, ngramState: pleNgramState, mask: nil,
+                lengths: nil)
+            h = h + pleOut.output
+            newPleConv = pleOut.convState
+            newPleNgram = pleOut.ngramState
+        }
+        let (xAttn, attnInject) = attnHyperConnection(h)
+        let (attnOut, newConv, newRec) = linearAttn!.forward(
+            xAttn, convState: convState, recState: recState, mask: nil, lengths: nil)
+        h = injectResidual(h, attnOut, attnInject!, hc: hc, enabled: fastHyperEnabled)
+
+        let (xMLP, mlpInject) = mlpHyperConnection(h)
+        h = injectResidual(h, mlp(xMLP), mlpInject!, hc: hc, enabled: fastHyperEnabled)
+        return (h, newConv, newRec, newPleConv, newPleNgram)
+    }
+
+    func attentionPreBody(h: MLXArray) -> (
+        rawInject: MLXArray,
+        queries: MLXArray,
+        gate: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        indexQNormed: MLXArray,
+        indexRawK: MLXArray
+    ) {
+        let (x, rawInject) = attnHyperConnection(h)
+        let pre = selfAttn!.projectPreRope(x)
+        return (
+            rawInject!, pre.queries, pre.gate, pre.keys, pre.values, pre.indexQNormed,
+            pre.indexRawK
+        )
+    }
+
+    func attentionPostBody(
+        h: MLXArray, rawInject: MLXArray, attention: MLXArray, gate: MLXArray
+    ) -> MLXArray {
+        let attnOut = selfAttn!.mergeHeadsAndProject(attention: attention, gate: gate)
+        let afterAttn = injectResidual(h, attnOut, rawInject, hc: hc, enabled: fastHyperEnabled)
+        let (xMLP, mlpInject) = mlpHyperConnection(afterAttn)
+        return injectResidual(afterAttn, mlp(xMLP), mlpInject!, hc: hc, enabled: fastHyperEnabled)
     }
 
     func callAsFunction(
@@ -1060,7 +1880,9 @@ private final class Qwen4ExpDecoderLayer: Module {
                 h = h + ple(h, ids: ids, cache: cache, mask: convMask)
             }
             let (x, inject) = attnHyperConnection(h)
-            h = injectResidual(h, linearAttn!(x, mask: convMask, cache: cache), inject!)
+            h = injectResidual(
+                h, linearAttn!(x, mask: convMask, cache: cache), inject!,
+                hc: hc, enabled: fastHyperEnabled)
         } else {
             let cache = cache.map { cache -> CacheList in
                 guard let list = cache as? CacheList else {
@@ -1070,11 +1892,13 @@ private final class Qwen4ExpDecoderLayer: Module {
                 return list
             }
             let (x, inject) = attnHyperConnection(h)
-            h = injectResidual(h, selfAttn!(x, mask: mask, cache: cache), inject!)
+            h = injectResidual(
+                h, selfAttn!(x, mask: mask, cache: cache), inject!,
+                hc: hc, enabled: fastHyperEnabled)
         }
 
         let (x, inject) = mlpHyperConnection(h)
-        return injectResidual(h, mlp(x), inject!)
+        return injectResidual(h, mlp(x), inject!, hc: hc, enabled: fastHyperEnabled)
     }
 }
 
@@ -1088,18 +1912,234 @@ private final class Qwen4ExpModelInner: Module {
     // No final norm: the mixer normalizes the streams before it merges them.
     @ModuleInfo(key: "hyper_connection_mixer") var hyperConnectionMixer: Qwen4ExpGatedResidual
 
+    private let decodeSegments: [CompiledDecodeSegment]
+    private let segmentNeedsExtraIds: [Bool]
+    private let compiledSegments: CompiledDecodeSegmentCache<Qwen4ExpModelInner>
+    var compiledDecodeEnabled = qwen4ExpFastPathsEnabled
+
     init(_ args: Qwen4ExpTextConfiguration) {
         hc = args.hcCount
         firstAttention = args.layerTypes.firstIndex(of: "full_attention")!
         firstLinear = args.layerTypes.firstIndex(of: "linear_attention")!
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
-        layers = (0 ..< args.hiddenLayers).map { Qwen4ExpDecoderLayer(args, layerIndex: $0) }
+        let builtLayers = (0 ..< args.hiddenLayers).map {
+            Qwen4ExpDecoderLayer(args, layerIndex: $0)
+        }
+        layers = builtLayers
         _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(args, useCombine: false)
+
+        let segments = CompiledDecodeSegment.schedule(linearLayers: builtLayers.map(\.isLinear))
+        decodeSegments = segments
+        segmentNeedsExtraIds = segments.enumerated().map { index, segment in
+            index > 0 && segment.linearLayers.contains { builtLayers[$0].ple != nil }
+        }
+        compiledSegments = CompiledDecodeSegmentCache(
+            count: segments.count,
+            state: { model, index in
+                var modules = model.traceState(forLayers: segments[index].layerIndices)
+                if index == 0 {
+                    modules.append(model.embedTokens)
+                }
+                if index == segments.count - 1 {
+                    modules.append(model.hyperConnectionMixer)
+                }
+                return modules
+            },
+            body: { model, index, arguments in
+                model.segmentBody(at: index, arguments)
+            })
         super.init()
     }
 
+    var compiledDecodeSegmentCount: Int { compiledSegments.compiledCount }
+
+    private func traceState(forLayers indices: [Int]) -> [Module] {
+        indices.flatMap { index -> [Module] in
+            let layer = layers[index]
+            layer.registerFusedProjectionTrace(compiledSegments)
+            return [layer] + layer.fusedProjectionTraceState
+        }
+    }
+
+    private func segmentBody(at index: Int, _ args: [MLXArray]) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var cursor = 1
+        var h: MLXArray
+        let segmentIds: MLXArray?
+
+        if index == 0 {
+            let ids = args[0]
+            segmentIds = ids
+            h = tiled(embedTokens(ids), repetitions: [1, 1, hc])
+        } else {
+            h = args[0]
+            if let post = segment.attentionPostLayer {
+                h = layers[post].attentionPostBody(
+                    h: h, rawInject: args[cursor], attention: args[cursor + 1],
+                    gate: args[cursor + 2])
+                cursor += 3
+            }
+            if segmentNeedsExtraIds[index] {
+                segmentIds = args[cursor]
+                cursor += 1
+            } else {
+                segmentIds = nil
+            }
+        }
+
+        var updatedStates: [MLXArray] = []
+        for layerIndex in segment.linearLayers {
+            let layer = layers[layerIndex]
+            let convState = args[cursor]
+            let recState = args[cursor + 1]
+            cursor += 2
+            let pleConvState: MLXArray?
+            let pleNgramState: MLXArray?
+            if layer.ple != nil {
+                pleConvState = args[cursor]
+                pleNgramState = args[cursor + 1]
+                cursor += 2
+            } else {
+                pleConvState = nil
+                pleNgramState = nil
+            }
+            let result = layer.linearLayerBody(
+                h: h, ids: segmentIds, convState: convState, recState: recState,
+                pleConvState: pleConvState, pleNgramState: pleNgramState)
+            h = result.h
+            updatedStates.append(result.convState)
+            updatedStates.append(result.recState)
+            if let newPleConv = result.pleConvState, let newPleNgram = result.pleNgramState {
+                updatedStates.append(newPleConv)
+                updatedStates.append(newPleNgram)
+            }
+        }
+
+        if let pre = segment.attentionPreLayer {
+            let out = layers[pre].attentionPreBody(h: h)
+            return [h] + updatedStates + [
+                out.rawInject, out.queries, out.gate, out.keys, out.values,
+                out.indexQNormed, out.indexRawK,
+            ]
+        }
+
+        if index == decodeSegments.count - 1 {
+            h = hyperConnectionMixer(h).mixed
+        }
+        return [h] + updatedStates
+    }
+
+    private func decodeStep(_ ids: MLXArray, _ cache: [KVCache]?) -> MLXArray? {
+        guard compiledDecodeEnabled,
+            !training,
+            Device.defaultDevice().deviceType == .gpu,
+            ids.ndim == 2,
+            ids.dim(1) == 1,
+            let cache,
+            cache.count == layers.count
+        else {
+            return nil
+        }
+
+        if (cache[firstLinear] as? ArraysCache)?.makeMask(N: 1) != nil {
+            return nil
+        }
+        guard let firstAttnList = cache[firstAttention] as? CacheList,
+            case .none = createAttentionMask(h: ids, cache: firstAttnList[0])
+        else {
+            return nil
+        }
+
+        var linearCaches = [ArraysCache?](repeating: nil, count: layers.count)
+        var attentionCaches = [CacheList?](repeating: nil, count: layers.count)
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let arrays = cache[i] as? ArraysCache,
+                    arrays[0] != nil,
+                    arrays[1] != nil,
+                    layer.ple == nil || (arrays[2] != nil && arrays[3] != nil)
+                else {
+                    return nil
+                }
+                linearCaches[i] = arrays
+            } else {
+                guard let list = cache[i] as? CacheList,
+                    usesPlainAttentionCacheRoute(list[0]),
+                    list[1] is Qwen4ExpIndexerKeyCache
+                else {
+                    return nil
+                }
+                attentionCaches[i] = list
+            }
+        }
+
+        if let firstIdx = attentionCaches[firstAttention]?[1] as? Qwen4ExpIndexerKeyCache,
+            firstIdx.lastAppendWidth > 1
+        {
+            asyncEval(cache)
+        }
+
+        var carry = ids
+        var pendingAttention: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var args: [MLXArray] = [carry] + pendingAttention
+            if segmentNeedsExtraIds[segmentIndex] {
+                args.append(ids)
+            }
+            for layerIndex in segment.linearLayers {
+                let arrays = linearCaches[layerIndex]!
+                args.append(arrays[0]!)
+                args.append(arrays[1]!)
+                if layers[layerIndex].ple != nil {
+                    args.append(arrays[2]!)
+                    args.append(arrays[3]!)
+                }
+            }
+
+            let outputs = compiledSegments(self, at: segmentIndex, args)
+            carry = outputs[0]
+
+            var outCursor = 1
+            for layerIndex in segment.linearLayers {
+                let arrays = linearCaches[layerIndex]!
+                arrays[0] = outputs[outCursor]
+                arrays[1] = outputs[outCursor + 1]
+                outCursor += 2
+                if layers[layerIndex].ple != nil {
+                    arrays[2] = outputs[outCursor]
+                    arrays[3] = outputs[outCursor + 1]
+                    outCursor += 2
+                }
+                arrays.advance(1)
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                let rawInject = outputs[outCursor]
+                let queries = outputs[outCursor + 1]
+                let gate = outputs[outCursor + 2]
+                let keys = outputs[outCursor + 3]
+                let values = outputs[outCursor + 4]
+                let indexQNormed = outputs[outCursor + 5]
+                let indexRawK = outputs[outCursor + 6]
+                let attention = layers[pre].selfAttn!.attend(
+                    queries: queries, keys: keys, values: values,
+                    indexQNormed: indexQNormed, indexRawK: indexRawK,
+                    mask: .none, cache: attentionCaches[pre])
+                pendingAttention = [rawInject, attention, gate]
+            }
+        }
+
+        return carry
+    }
+
     func callAsFunction(_ ids: MLXArray, cache: [KVCache]?) -> MLXArray {
+        if let decoded = decodeStep(ids, cache) {
+            return decoded
+        }
+
         var h = embedTokens(ids)
 
         // Each kind of layer shares the mask of its first layer.
@@ -1124,6 +2164,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     let configuration: Qwen4ExpTextConfiguration
     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
+    private var fastPathOptions = Qwen4ExpFastPathOptions.processDefault
 
     public init(_ args: Qwen4ExpConfiguration) {
         let text = args.text
@@ -1137,14 +2178,58 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         // Prompt cache files name the indexer key cache.
         Qwen4ExpIndexerKeyCache.register()
         super.init()
+        applyFastPathOptions(fastPathOptions, invalidateTraces: false)
+    }
+
+    package var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    package var fusedProjectionCount: Int {
+        model.layers.reduce(0) { count, layer in
+            count
+                + (layer.linearAttn?.hasFusedProjection == true ? 1 : 0)
+                + (layer.selfAttn?.hasFusedProjection == true ? 1 : 0)
+                + (layer.mlp.hasFusedProjection ? 1 : 0)
+                + (layer.ple?.hasFusedProjection == true ? 1 : 0)
+        }
+    }
+
+    package func setFastPathOptions(_ options: Qwen4ExpFastPathOptions) {
+        applyFastPathOptions(options, invalidateTraces: true)
+    }
+
+    private func applyFastPathOptions(
+        _ options: Qwen4ExpFastPathOptions, invalidateTraces: Bool
+    ) {
+        fastPathOptions = options
+        model.compiledDecodeEnabled = options.compiledDecode
+        model.hyperConnectionMixer.fastHyperEnabled = options.hyperConnections
+        for layer in model.layers {
+            layer.applyOptions(options)
+        }
+        if invalidateTraces {
+            invalidateCompiledTraces()
+        }
+    }
+
+    public func prepare() throws {
+        for layer in model.layers {
+            try layer.prepareFusedProjections()
+        }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let out = model(inputs, cache: cache)
-        if let lmHead {
-            return lmHead(out)
+        projectLogits(hiddenStates(inputs, cache: cache))
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        var hidden = hiddenStates(input.tokens, cache: cache)
+        if fastPathOptions.fusedProjections {
+            let projection: Module = lmHead ?? model.embedTokens
+            hidden = quantizedVocabularyProjectionInput(hidden, projection: projection)
         }
-        return model.embedTokens.asLinear(out)
+        return LMOutput(logits: projectLogits(hidden))
     }
 
     /// Attention layers keep a `CacheList` of their keys and values, then the indexer keys.
@@ -1378,6 +2463,18 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             start = end
         }
         return tables
+    }
+}
+
+// MARK: - HiddenStateLanguageModel
+
+extension Qwen4ExpModel: HiddenStateLanguageModel {
+    package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        model(inputs, cache: cache)
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        lmHead?(hiddenStates) ?? model.embedTokens.asLinear(hiddenStates)
     }
 }
 
