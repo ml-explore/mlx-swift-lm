@@ -262,6 +262,16 @@ open class SwitchGLU: Module {
         return MLX.squeezed(projected.output, axis: -2)
     }
 
+    /// The expert outputs in route-sorted order `[routes, 1, outputDims]` and the inverse order
+    /// that ``callAsFunction(_:_:)`` unsorts them with, or `nil` when it does not sort.
+    package func sortedExpertOutputs(_ x: MLXArray, _ indices: MLXArray) -> (
+        output: MLXArray, inverseOrder: MLXArray
+    )? {
+        let projected = projectExperts(x, indices)
+        guard let inverseOrder = projected.inverseOrder else { return nil }
+        return (projected.output, inverseOrder)
+    }
+
     /// Project and combine selected experts, directly reducing sorted
     /// production prefill rows when requested and eligible.
     ///
