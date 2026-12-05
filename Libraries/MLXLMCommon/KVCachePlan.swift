@@ -188,6 +188,23 @@ package final class KVCacheStorage {
         lastRound = nil
     }
 
+    /// Commit the positions the leaves hold past the timeline.
+    ///
+    /// A prefill commits its tokens only when it returns, but each chunk writes every leaf. A
+    /// prefill that stops between chunks, as a cancelled one does, leaves those chunks out of
+    /// the timeline. A staged round is out of step on purpose, so this commits nothing while one
+    /// is open.
+    ///
+    /// - Returns: the number of positions committed.
+    @discardableResult
+    package func commitWrittenPositions() -> Int {
+        guard !roundIsOpen else { return 0 }
+        let written = Self.inferProcessedTokenCount(from: cache) - processedTokenCount
+        guard written > 0 else { return 0 }
+        commitProcessedTokens(written)
+        return written
+    }
+
     /// Trim cache state and the shared logical timeline atomically.
     @discardableResult
     package func trim(_ count: Int) -> Int {
