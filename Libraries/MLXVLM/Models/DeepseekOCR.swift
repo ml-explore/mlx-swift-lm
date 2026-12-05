@@ -662,7 +662,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         }
 
         // Clamp before scale so bicubic edge taps don't sample empty (→ washed borders).
-        let resized = resampleClamped(srgb, to: contained)
+        let resized = srgb.resampled(to: contained, clampToExtent: true)
         // PIL ImageOps.pad uses color=tuple(int(mean*255) for mean in ...)
         // i.e. 127/255 for mean 0.5 — not exact 0.5 (normalize residual ~-0.00392).
         func pilMeanByte(_ mean: CGFloat) -> CGFloat {
@@ -697,28 +697,6 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
             .asMLXArray()
             .asType(.bfloat16)
-    }
-
-    /// Bicubic resize with edge clamp — CI's default samples empty outside the
-    /// extent, which washes tile borders (local crop corners were ~0.70 not 1.0).
-    private func resampleClamped(_ image: CIImage, to size: CGSize) -> CIImage {
-        let extent = image.extent
-        let yScale = size.height / extent.height
-        let xScale = size.width / extent.width
-        let filter = CIFilter.bicubicScaleTransform()
-        filter.inputImage = image.clampedToExtent()
-        filter.scale = Float(yScale)
-        filter.aspectRatio = Float(xScale / yScale)
-        let scaled = filter.outputImage!
-        let target = CGRect(
-            x: extent.origin.x * xScale,
-            y: extent.origin.y * yScale,
-            width: size.width,
-            height: size.height)
-        return
-            scaled
-            .cropped(to: target)
-            .transformed(by: CGAffineTransform(translationX: -target.minX, y: -target.minY))
     }
 
     private func imageTokenId() -> Int {
@@ -844,8 +822,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
         let targetWidth = tileSize * tilesWide
         let targetHeight = tileSize * tilesHigh
-        let resized = resampleClamped(
-            image, to: .init(width: targetWidth, height: targetHeight))
+        let resized = image.resampled(
+            to: .init(width: targetWidth, height: targetHeight), clampToExtent: true)
 
         var processed = [MLXArray]()
         for block in 0 ..< (tilesWide * tilesHigh) {
