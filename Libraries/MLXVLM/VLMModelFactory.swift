@@ -111,6 +111,7 @@ public enum VLMTypeRegistry {
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
+        "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
@@ -160,6 +161,12 @@ public enum VLMProcessorTypeRegistry {
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
         "Glm46VProcessor": create(
             GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+        "DeepseekOCRProcessor": create(DeepseekOCRProcessorConfiguration.self) {
+            DeepseekOCRProcessor($0, tokenizer: $1)
+        },
+        "DeepseekVLV2Processor": create(DeepseekOCRProcessorConfiguration.self) {
+            DeepseekOCRProcessor($0, tokenizer: $1)
+        },
         "MuseGlimmerProcessor": create(
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
@@ -310,6 +317,21 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    /// DeepSeek-OCR.
+    ///
+    /// > Note: For both OCR entries below the prompt acts as a **mode selector**
+    /// > rather than an instruction — the decoder is a transcription specialist,
+    /// > and the prompt picks which transcription mode to run. A general-VLM
+    /// > default such as "Describe the image in English" would ask it to caption
+    /// > instead, which is why each entry defaults to its own family's mode
+    /// > string. Other DeepSeek-OCR modes include
+    /// > `"<|grounding|>Convert the document to markdown."`; see
+    /// > ``DeepseekOCRSpecialTokens`` for the grounding prompt builders.
+    static public let deepseekOCR5bit = ModelConfiguration(
+        id: "mlx-community/DeepSeek-OCR-5bit",
+        defaultPrompt: "Free OCR."
+    )
+
     static public let bonsai2_27B_ternary_2bit = ModelConfiguration(
         id: "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
         defaultPrompt: "Describe the image in English",
@@ -346,6 +368,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_5_35B_A3B_4bit,
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
+            deepseekOCR5bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
         ]
