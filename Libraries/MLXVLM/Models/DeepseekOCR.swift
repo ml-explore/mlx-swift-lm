@@ -1127,6 +1127,8 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        var tokens = input.text.tokens
+        if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
         let pixels = input.image?.pixels.asType(samModel.patchEmbed.proj.weight.dtype)
         let embeddings: MLXArray
         if let pixels {
@@ -1138,9 +1140,9 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
                 localPixels: localPixels,
                 tileGrids: input.image?.frames ?? [])
             embeddings = mergeInputIdsWithImageFeatures(
-                inputIds: input.text.tokens, imageFeatures: imageFeatures)
+                inputIds: tokens, imageFeatures: imageFeatures)
         } else {
-            embeddings = languageModel.embedTokens(input.text.tokens)
+            embeddings = languageModel.embedTokens(tokens)
         }
         // mlx-vlm's schedule: chunks of exactly `stepSize` (`.balanced` strides too), then the
         // last prompt position alone. `.unchunked` is one forward.
