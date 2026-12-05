@@ -510,7 +510,8 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertEqual(dtypes(iterator.cache), dtypes(prefilled))
     }
 
-    /// The hyper-connection kernels against the mlx operations they replace, bit for bit.
+    /// The hyper-connection kernels against the mlx operations they replace, bit for bit, each
+    /// token as the operations compute it alone.
     func testHyperConnectionKernelsMatchTheOperations() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The hyper-connection kernels need a Metal GPU")
@@ -538,15 +539,22 @@ final class Qwen4MoETests: XCTestCase {
                         hyper, normWeight: normWeight, eps: 1e-6, down: quantizedDown,
                         up: quantizedUp, streams: streams, lowrank: lowrank)
 
-                    let grouped = hyper.reshaped(1, rows, streams, d)
-                    let normed =
-                        MLXFast.rmsNorm(grouped, weight: .mlxNone, eps: 1e-6).reshaped(
-                            1, rows, streams * d) * normWeight
-                    let expectedDown = quantizedDown(normed)
-                    let gate = silu(expectedDown[.ellipsis, ..<lowrank] / Float(streams))
-                    let expectedMixed =
-                        (sigmoid(quantizedUp(gate)).reshaped(1, rows, streams, d)
-                        * normed.reshaped(1, rows, streams, d)).mean(axis: -2)
+                    // Each token as the operations compute it alone.
+                    let expected = (0 ..< rows).map { row -> (MLXArray, MLXArray) in
+                        let normed =
+                            MLXFast.rmsNorm(
+                                hyper[0..., row ..< (row + 1)].reshaped(1, 1, streams, d),
+                                weight: .mlxNone, eps: 1e-6
+                            ).reshaped(1, 1, streams * d) * normWeight
+                        let down = quantizedDown(normed)
+                        let gate = silu(down[.ellipsis, ..<lowrank] / Float(streams))
+                        let mixed =
+                            (sigmoid(quantizedUp(gate)).reshaped(1, 1, streams, d)
+                            * normed.reshaped(1, 1, streams, d)).mean(axis: -2)
+                        return (down, mixed)
+                    }
+                    let expectedDown = concatenated(expected.map(\.0), axis: 1)
+                    let expectedMixed = concatenated(expected.map(\.1), axis: 1)
                     let label = "\(dtype) group \(groupSize) rows \(rows) scale \(scale)"
                     XCTAssertTrue(
                         arrayEqual(projected.reshaped(-1), expectedDown.reshaped(-1)).item(
@@ -712,8 +720,9 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
-    /// The one-token hyper-connection step against the compiled inject, then the mixer
-    /// operations, bit for bit: the new streams, the down projection and the mixed streams.
+    /// The hyper-connection step against the compiled inject, then the mixer operations, bit
+    /// for bit, each token as the operations compute it alone: the new streams, the down
+    /// projection and the mixed streams.
     func testHyperConnectionStepMatchesInjectThenMixer() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The hyper-connection kernels need a Metal GPU")
@@ -735,10 +744,10 @@ final class Qwen4MoETests: XCTestCase {
             let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: 4)
             let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
             let normWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d]).asType(dtype)
-            for scale: Float in [0.05, 1, 40] {
-                let hyper = (MLXRandom.normal([1, 1, streams * d]) * scale).asType(dtype)
-                let y = MLXRandom.normal([1, 1, d]).asType(dtype)
-                let inject = (MLXRandom.normal([1, 1, streams]) * 3).asType(dtype)
+            for (tokens, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1)] {
+                let hyper = (MLXRandom.normal([1, tokens, streams * d]) * scale).asType(dtype)
+                let y = MLXRandom.normal([1, tokens, d]).asType(dtype)
+                let inject = (MLXRandom.normal([1, tokens, streams]) * 3).asType(dtype)
                 XCTAssertTrue(
                     qwen4ExpSupportsHyperConnectionStep(
                         hyper, injecting: y, inject: inject, normWeight: normWeight,
@@ -748,19 +757,26 @@ final class Qwen4MoETests: XCTestCase {
                     down: quantizedDown, up: quantizedUp, streams: streams, lowrank: lowrank)
 
                 let updated = injectStreams(
-                    hyper.reshaped(1, 1, streams, d), expandedDimensions(y, axis: -2),
+                    hyper.reshaped(1, tokens, streams, d), expandedDimensions(y, axis: -2),
                     expandedDimensions(inject, axis: -1)
-                ).reshaped(1, 1, streams * d)
-                let normed =
-                    MLXFast.rmsNorm(
-                        updated.reshaped(1, 1, streams, d), weight: .mlxNone, eps: 1e-6
-                    ).reshaped(1, 1, streams * d) * normWeight
-                let expectedDown = quantizedDown(normed)
-                let gate = silu(expectedDown[.ellipsis, ..<lowrank] / Float(streams))
-                let expectedMixed =
-                    (sigmoid(quantizedUp(gate)).reshaped(1, 1, streams, d)
-                    * normed.reshaped(1, 1, streams, d)).mean(axis: -2)
-                let label = "\(dtype) d \(d) group \(groupSize) scale \(scale)"
+                ).reshaped(1, tokens, streams * d)
+                // Each token as the operations compute it alone.
+                let expected = (0 ..< tokens).map { token -> (MLXArray, MLXArray) in
+                    let normed =
+                        MLXFast.rmsNorm(
+                            updated[0..., token ..< (token + 1)].reshaped(1, 1, streams, d),
+                            weight: .mlxNone, eps: 1e-6
+                        ).reshaped(1, 1, streams * d) * normWeight
+                    let down = quantizedDown(normed)
+                    let gate = silu(down[.ellipsis, ..<lowrank] / Float(streams))
+                    let mixed =
+                        (sigmoid(quantizedUp(gate)).reshaped(1, 1, streams, d)
+                        * normed.reshaped(1, 1, streams, d)).mean(axis: -2)
+                    return (down, mixed)
+                }
+                let expectedDown = concatenated(expected.map(\.0), axis: 1)
+                let expectedMixed = concatenated(expected.map(\.1), axis: 1)
+                let label = "\(dtype) d \(d) group \(groupSize) \(tokens)x scale \(scale)"
                 XCTAssertTrue(arrayEqual(step.hyper, updated).item(Bool.self), label)
                 XCTAssertTrue(
                     arrayEqual(step.down.reshaped(-1), expectedDown.reshaped(-1)).item(Bool.self),
@@ -772,7 +788,8 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
-    /// The one-token router kernel against the float32 router it replaces, bit for bit.
+    /// The router kernel against the float32 router it replaces, bit for bit, each token as the
+    /// router computes it alone.
     func testRouterKernelMatchesTheFloat32Router() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The router kernel needs a Metal GPU")
@@ -783,25 +800,30 @@ final class Qwen4MoETests: XCTestCase {
             MLXRandom.seed(UInt64(experts))
             let weight = (MLXRandom.normal([experts, hidden]) * 0.05).asType(dtype)
             let router = Linear(weight: weight.asType(.float32))
-            for scale: Float in [0.1, 1, 30] {
-                let x = (MLXRandom.normal([1, 1, hidden]) * scale).asType(dtype)
+            for (tokens, scale): (Int, Float) in [(1, 0.1), (1, 1), (1, 30), (3, 1)] {
+                let x = (MLXRandom.normal([1, tokens, hidden]) * scale).asType(dtype)
                 XCTAssertTrue(qwen4ExpSupportsRouterLogits(x, weight: weight))
+                // Each token as the router computes it alone.
+                let expected = concatenated(
+                    (0 ..< tokens).map { router(x[0..., $0 ..< ($0 + 1)].asType(.float32)) },
+                    axis: 1)
                 XCTAssertTrue(
-                    arrayEqual(
-                        qwen4ExpRouterLogits(x, weight: weight), router(x.asType(.float32))
-                    ).item(Bool.self), "\(dtype) \(experts)x\(hidden) scale \(scale)")
+                    arrayEqual(qwen4ExpRouterLogits(x, weight: weight), expected).item(Bool.self),
+                    "\(dtype) \(experts)x\(hidden) \(tokens)x scale \(scale)")
             }
         }
     }
 
-    /// The one-token MoE kernels against the expert gathers, the shared expert and the combine
-    /// kernel with its inject, bit for bit.
+    /// The MoE decode kernels against the expert gathers, the shared expert and the combine
+    /// kernel with its inject, bit for bit, each token as one-token decoding computes it.
     func testMoEDecodeKernelsMatchTheOperations() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The MoE decode kernels need a Metal GPU")
         }
         let (hidden, intermediate, experts, streams) = (512, 512, 16, 4)
-        for (dtype, k) in [(DType.bfloat16, 8), (.float16, 8), (.bfloat16, 4)] {
+        for (dtype, k, tokens) in [
+            (DType.bfloat16, 8, 1), (.float16, 8, 1), (.bfloat16, 4, 1), (.bfloat16, 8, 3),
+        ] {
             MLXRandom.seed(UInt64(k + 11))
             let switchGLU = SwitchGLU(
                 inputDims: hidden, hiddenDims: intermediate, numExperts: experts)
@@ -824,11 +846,14 @@ final class Qwen4MoETests: XCTestCase {
                     sharedGate: shared[0], sharedUp: shared[1], sharedDown: shared[2],
                     sharedExpertGate: shared[3], dtype: dtype))
 
-            let x = MLXRandom.normal([1, 1, hidden]).asType(dtype)
-            let indices = MLXRandom.permutation(experts)[..<k].asType(.uint32).reshaped(1, 1, k)
-            let logits = MLXRandom.normal([1, 1, k]) * 3
-            let hyper = MLXRandom.normal([1, 1, streams * hidden]).asType(dtype)
-            let inject = (MLXRandom.normal([1, 1, streams]) * 3).asType(dtype)
+            let x = MLXRandom.normal([1, tokens, hidden]).asType(dtype)
+            let indices = concatenated(
+                (0 ..< tokens).map { _ in
+                    MLXRandom.permutation(experts)[..<k].asType(.uint32).reshaped(1, 1, k)
+                }, axis: 1)
+            let logits = MLXRandom.normal([1, tokens, k]) * 3
+            let hyper = MLXRandom.normal([1, tokens, streams * hidden]).asType(dtype)
+            let inject = (MLXRandom.normal([1, tokens, streams]) * 3).asType(dtype)
             XCTAssertTrue(
                 qwen4ExpSupportsMoEDecode(
                     x, indices: indices, logits: logits, hyper: hyper, inject: inject,
@@ -837,13 +862,23 @@ final class Qwen4MoETests: XCTestCase {
                 x, indices: indices, logits: logits, weights: weights, hyper: hyper,
                 inject: inject, streams: streams)
 
-            let routed = switchGLU(x, indices)
-            let sharedOut = shared[2](swiGLU(shared[0](x), shared[1](x)))
-            let expected = qwen4ExpMoECombine(
-                sorted: routed.reshaped(k, 1, hidden),
-                inverseOrder: MLXArray.arange(0, k, dtype: .uint32), logits: logits,
-                sharedGate: shared[3](x), shared: sharedOut, residual: (hyper, inject, streams))
-            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "\(dtype) top \(k)")
+            // Each token as one-token decoding computes it.
+            let expected = concatenated(
+                (0 ..< tokens).map { t -> MLXArray in
+                    let x = x[0..., t ..< (t + 1)]
+                    let routed = switchGLU(x, indices[0..., t ..< (t + 1)])
+                    let sharedOut = shared[2](swiGLU(shared[0](x), shared[1](x)))
+                    return qwen4ExpMoECombine(
+                        sorted: routed.reshaped(k, 1, hidden),
+                        inverseOrder: MLXArray.arange(0, k, dtype: .uint32),
+                        logits: logits[0..., t ..< (t + 1)], sharedGate: shared[3](x),
+                        shared: sharedOut,
+                        residual: (
+                            hyper[0..., t ..< (t + 1)], inject[0..., t ..< (t + 1)], streams
+                        ))
+                }, axis: 1)
+            XCTAssertTrue(
+                arrayEqual(actual, expected).item(Bool.self), "\(dtype) top \(k) \(tokens)x")
         }
     }
 
