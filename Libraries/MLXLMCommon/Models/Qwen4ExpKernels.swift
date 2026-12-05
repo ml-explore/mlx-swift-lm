@@ -1210,7 +1210,7 @@ private final class Qwen4ExpQSAKernels: Sendable {
 
     private init() {
         scores = MLXFast.metalKernel(
-            name: "qwen4_exp_qsa_block_scores", inputNames: ["q", "keys"],
+            name: "qwen4_exp_qsa_block_scores", inputNames: ["q", "keys", "params"],
             outputNames: ["scores"], source: qsaScoresSource)
         partials = MLXFast.metalKernel(
             name: "qwen4_exp_qsa_decode_partials",
@@ -1222,28 +1222,36 @@ private final class Qwen4ExpQSAKernels: Sendable {
     }
 }
 
-/// Per block, the sum over the indexer heads of relu(q . k), over sqrt(DK), in float32.
-/// A simdgroup per block.
+/// Per query row and block, the sum over the indexer heads of relu(q . k), over sqrt(DK), in
+/// float32; -inf for blocks the row cannot see: row s, at position `first + s`, sees the blocks
+/// complete before it. A simdgroup per block, rows along y.
 private let qsaScoresSource = """
         uint lane = thread_index_in_simdgroup;
         uint block = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
-        if (block >= threads_per_grid.x / 32) return;
-        constexpr int P = DK / 32;
-        float k[P];
-        for (int i = 0; i < P; i++) k[i] = static_cast<float>(keys[block * DK + lane * P + i]);
-        float total = 0;
-        for (int h = 0; h < HQ; h++) {
-            float dot = 0;
-            for (int i = 0; i < P; i++) dot += static_cast<float>(q[h * DK + lane * P + i]) * k[i];
-            dot = simd_sum(dot);
-            total += metal::max(dot, 0.0f);
+        uint row = threadgroup_position_in_grid.y;
+        uint blocks = threads_per_grid.x / 32;
+        if (block >= blocks) return;
+        float score = -INFINITY;
+        if (int(block) < (params[0] + int(row) + 1) / R) {
+            constexpr int P = DK / 32;
+            float k[P];
+            for (int i = 0; i < P; i++) k[i] = static_cast<float>(keys[block * DK + lane * P + i]);
+            float total = 0;
+            for (int h = 0; h < HQ; h++) {
+                const device T* qh = q + (h * S + row) * DK + lane * P;
+                float dot = 0;
+                for (int i = 0; i < P; i++) dot += static_cast<float>(qh[i]) * k[i];
+                dot = simd_sum(dot);
+                total += metal::max(dot, 0.0f);
+            }
+            score = total / metal::sqrt(static_cast<float>(DK));
         }
-        if (lane == 0) scores[block] = total / metal::sqrt(static_cast<float>(DK));
+        if (lane == 0) scores[row * blocks + block] = score;
     """
 
-/// Online-softmax attention of each query head over one chunk of the selected tokens: the
-/// R tokens of each of the KB top blocks, then the query's own block up to `length`. A
-/// threadgroup per (chunk, kv head), a simdgroup per query head of the group.
+/// Online-softmax attention of each query head over one chunk of the tokens its row selects:
+/// the R tokens of each of the row's KB top blocks it can see, then its own block up to its
+/// position. A threadgroup per (chunk, kv head, row), a simdgroup per query head of the group.
 private let qsaPartialsSource = """
         constexpr int G = H / KVH;
         constexpr int P = D / 32;
@@ -1253,13 +1261,18 @@ private let qsaPartialsSource = """
         uint sg = simdgroup_index_in_threadgroup;
         int chunk = threadgroup_position_in_grid.x;
         int kvh = threadgroup_position_in_grid.y;
+        int row = threadgroup_position_in_grid.z;
         int h = kvh * G + sg;
-        int own = params[0];
-        int length = params[1];
+        int length = params[0] + row + 1;
+        int own = length / R;
         int capacity = k_shape[2];
+        top += row * KB;
+        int out = (row * H + h) * C + chunk;
 
         float qv[P];
-        for (int i = 0; i < P; i++) qv[i] = static_cast<float>(q[h * D + lane * P + i]) * scale[0];
+        for (int i = 0; i < P; i++) {
+            qv[i] = static_cast<float>(q[(h * S + row) * D + lane * P + i]) * scale[0];
+        }
         float m = -INFINITY;
         float l = 0;
         float acc[P];
@@ -1268,7 +1281,7 @@ private let qsaPartialsSource = """
         for (int i = chunk * CH; i < end; i++) {
             int b = i / R < KB ? int(top[i / R]) : own;
             int t = b * R + i % R;
-            if (t >= length) continue;
+            if ((i / R < KB && b >= own) || t >= length) continue;
             const device T* kr = k + (long(kvh) * capacity + t) * D + lane * P;
             float s = 0;
             for (int j = 0; j < P; j++) s += qv[j] * static_cast<float>(kr[j]);
@@ -1282,14 +1295,14 @@ private let qsaPartialsSource = """
             m = mn;
         }
         if (lane == 0) {
-            pm[h * C + chunk] = m;
-            pl[h * C + chunk] = l;
+            pm[out] = m;
+            pl[out] = l;
         }
-        for (int j = 0; j < P; j++) po[(long(h) * C + chunk) * D + lane * P + j] = acc[j];
+        for (int j = 0; j < P; j++) po[long(out) * D + lane * P + j] = acc[j];
     """
 
-/// The chunks' partial softmaxes of each head merged: a threadgroup per head, one thread per
-/// dimension; the first simdgroup weighs the chunks once.
+/// The chunks' partial softmaxes of each (row, head) merged: a threadgroup per (row, head),
+/// one thread per dimension; the first simdgroup weighs the chunks once.
 private let qsaReduceSource = """
         constexpr int L = (KB + 1) * R;
         constexpr int C = (L + CH - 1) / CH;
@@ -1297,43 +1310,52 @@ private let qsaReduceSource = """
         threadgroup float total;
         uint d = thread_position_in_threadgroup.x;
         uint lane = thread_index_in_simdgroup;
-        uint h = threadgroup_position_in_grid.x;
+        uint rh = threadgroup_position_in_grid.x;
         if (simdgroup_index_in_threadgroup == 0) {
             float m = -INFINITY;
-            for (int c = lane; c < C; c += 32) m = metal::max(m, pm[h * C + c]);
+            for (int c = lane; c < C; c += 32) m = metal::max(m, pm[rh * C + c]);
             m = simd_max(m);
             float l = 0;
             for (int c = lane; c < C; c += 32) {
-                float mc = pm[h * C + c];
+                float mc = pm[rh * C + c];
                 float w = mc == -INFINITY ? 0.0f : metal::exp(mc - m);
                 weights[c] = w;
-                l += pl[h * C + c] * w;
+                l += pl[rh * C + c] * w;
             }
             l = simd_sum(l);
             if (lane == 0) total = l;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float o = 0;
-        for (int c = 0; c < C; c++) o += po[(long(h) * C + c) * D + d] * weights[c];
-        out[h * D + d] = static_cast<T>(o / total);
+        for (int c = 0; c < C; c++) o += po[(long(rh) * C + c) * D + d] * weights[c];
+        uint row = rh / H;
+        uint h = rh % H;
+        out[(h * S + row) * D + d] = static_cast<T>(o / total);
     """
 
-/// The QSA block scores of one query: `[blocks]` float32, the sum over heads of
-/// relu(q . k) over sqrt(dims), for `queries` `[heads, dims]` and pooled `keys` `[blocks, dims]`.
-func qwen4ExpQSABlockScores(queries: MLXArray, keys: MLXArray) -> MLXArray {
+/// The QSA block scores `[rows, blocks]` float32 of a few queries at positions `first`,
+/// `first + 1`, ...: the sum over heads of relu(q . k) over sqrt(dims), for `queries`
+/// `[heads, rows, dims]` and pooled `keys` `[blocks, dims]`; -inf for the blocks a row cannot
+/// see yet.
+func qwen4ExpQSABlockScores(queries: MLXArray, keys: MLXArray, first: Int, ratio: Int)
+    -> MLXArray
+{
     let blocks = keys.dim(0)
-    let dims = keys.dim(1)
+    let rows = queries.dim(1)
     return Qwen4ExpQSAKernels.shared.scores(
-        [queries, keys],
-        template: [("HQ", queries.dim(0)), ("DK", dims)],
-        grid: (32 * blocks, 1, 1),
+        [queries, keys, MLXArray([Int32(first)])],
+        template: [
+            ("T", queries.dtype), ("HQ", queries.dim(0)), ("S", rows), ("DK", keys.dim(1)),
+            ("R", ratio),
+        ],
+        grid: (32 * blocks, rows, 1),
         threadGroup: (256, 1, 1),
-        outputShapes: [[blocks]],
+        outputShapes: [[rows, blocks]],
         outputDTypes: [.float32])[0]
 }
 
-/// Whether ``qwen4ExpQSADecodeAttention(queries:keys:values:top:ownBlock:length:ratio:scale:)``
-/// runs for these shapes.
+/// Whether ``qwen4ExpQSADecodeAttention(queries:keys:values:top:first:ratio:scale:)`` runs for
+/// these shapes.
 func qwen4ExpSupportsQSADecode(heads: Int, kvHeads: Int, dims: Int, indexerDims: Int, dtype: DType)
     -> Bool
 {
@@ -1341,40 +1363,41 @@ func qwen4ExpSupportsQSADecode(heads: Int, kvHeads: Int, dims: Int, indexerDims:
         && dims % 32 == 0 && dims <= 1024 && indexerDims % 32 == 0
 }
 
-/// One query's attention `[1, heads, 1, dims]` over the tokens QSA selects for it: the `ratio`
-/// tokens of each block in `top`, then those of `ownBlock` before `length`. Reads the rows from
-/// the cache buffers `keys` and `values` `[1, kvHeads, capacity, dims]` by index.
+/// The attention `[1, heads, rows, dims]` of a few queries at positions `first`, `first + 1`,
+/// ... over the tokens QSA selects for each: the `ratio` tokens of each block in its row of
+/// `top` `[rows, picks]` it can see, then those of its own block up to its position. Reads the
+/// keys and values by index from the cache buffers `[1, kvHeads, capacity, dims]`.
 func qwen4ExpQSADecodeAttention(
-    queries: MLXArray, keys: MLXArray, values: MLXArray, top: MLXArray, ownBlock: Int,
-    length: Int, ratio: Int, scale: Float
+    queries: MLXArray, keys: MLXArray, values: MLXArray, top: MLXArray, first: Int, ratio: Int,
+    scale: Float
 ) -> MLXArray {
     let heads = queries.dim(1)
+    let rows = queries.dim(2)
     let dims = queries.dim(-1)
     let kvHeads = keys.dim(1)
-    let picks = top.size
+    let picks = top.dim(-1)
     let chunk = 32
     let chunks = ((picks + 1) * ratio + chunk - 1) / chunk
     let template: [(String, any KernelTemplateArg)] = [
         ("T", queries.dtype), ("H", heads), ("KVH", kvHeads), ("D", dims), ("R", ratio),
-        ("KB", picks), ("CH", chunk),
+        ("KB", picks), ("CH", chunk), ("S", rows),
     ]
     let kernels = Qwen4ExpQSAKernels.shared
     let partials = kernels.partials(
-        [
-            queries.reshaped(-1), keys, values, top.reshaped(-1),
-            MLXArray([Int32(ownBlock), Int32(length)]), MLXArray([scale]),
-        ],
+        [queries, keys, values, top, MLXArray([Int32(first)]), MLXArray([scale])],
         template: template,
-        grid: (32 * (heads / kvHeads) * chunks, kvHeads, 1),
+        grid: (32 * (heads / kvHeads) * chunks, kvHeads, rows),
         threadGroup: (32 * (heads / kvHeads), 1, 1),
-        outputShapes: [[heads * chunks], [heads * chunks], [heads * chunks * dims]],
+        outputShapes: [
+            [rows * heads * chunks], [rows * heads * chunks], [rows * heads * chunks * dims],
+        ],
         outputDTypes: [.float32, .float32, .float32])
     return kernels.reduce(
         partials, template: template,
-        grid: (dims * heads, 1, 1),
+        grid: (dims * heads * rows, 1, 1),
         threadGroup: (dims, 1, 1),
-        outputShapes: [[heads * dims]],
-        outputDTypes: [queries.dtype])[0].reshaped(1, heads, 1, dims)
+        outputShapes: [[1, heads, rows, dims]],
+        outputDTypes: [queries.dtype])[0]
 }
 
 // MARK: - Router

@@ -710,22 +710,22 @@ private final class Qwen4ExpQSAIndexer: Module {
         return (queries, pooled, offset, kvLength)
     }
 
-    /// The blocks one decoded token of one row reads, for ``qwen4ExpQSADecodeAttention``, or
-    /// `nil` when the causal mask is enough. Every complete block is in the token's past.
+    /// The blocks a few decoded tokens of one row read, for ``qwen4ExpQSADecodeAttention``, or
+    /// `nil` when the causal mask is enough.
     func decodeBlocks(
         _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
         rotary position: Qwen4ExpRotary
     ) -> Qwen4ExpBlockSelection? {
         guard
-            let (queries, pooled, _, kvLength) = prepare(
+            let (queries, pooled, offset, _) = prepare(
                 x, projected: projected, cache: cache, rotary: position)
         else { return nil }
         let blockCount = pooled.dim(1)
-        let scores = qwen4ExpQSABlockScores(queries: queries[0, 0..., 0], keys: pooled[0])
+        let scores = qwen4ExpQSABlockScores(
+            queries: queries[0], keys: pooled[0], first: offset, ratio: compressRatio)
         let k = Swift.min(blockTopK, blockCount)
-        let top = argPartition(scores, kth: blockCount - k)[(blockCount - k)...]
-        return Qwen4ExpBlockSelection(
-            top: stopGradient(top), ownBlock: kvLength / compressRatio, length: kvLength)
+        let top = argPartition(scores, kth: blockCount - k, axis: -1)[0..., (blockCount - k)...]
+        return Qwen4ExpBlockSelection(top: stopGradient(top), first: offset)
     }
 
     /// The key positions each query reads, or `nil` when the causal mask is enough.
@@ -781,12 +781,11 @@ private final class Qwen4ExpQSAIndexer: Module {
     }
 }
 
-/// The blocks one decoded token reads: the picked complete blocks `top`, then its own block,
-/// whose tokens before `length` it reads.
+/// The blocks a few decoded tokens at positions `first`, `first + 1`, ... read: each token's
+/// row of picked blocks `top`, then its own block up to its position.
 private struct Qwen4ExpBlockSelection {
     let top: MLXArray
-    let ownBlock: Int
-    let length: Int
+    let first: Int
 }
 
 /// The key positions `[B, S, K]` each query reads, and which of them are valid.
@@ -897,7 +896,8 @@ private final class Qwen4ExpAttention: Module {
         queries = rotary(queries, position, offset: offset)
         keys = rotary(keys, position, offset: offset)
 
-        if S == 1, B == 1, let indexerCache, let cache = kvCache as? KVCacheSimple,
+        if S <= qwen4ExpKernelRows, B == 1, let indexerCache,
+            let cache = kvCache as? KVCacheSimple,
             type(of: cache) == KVCacheSimple.self,
             qwen4ExpSupportsQSADecode(
                 heads: heads, kvHeads: kvHeads, dims: headDim, indexerDims: indexer.headDim,
@@ -907,12 +907,12 @@ private final class Qwen4ExpAttention: Module {
             if let blocks = indexer.decodeBlocks(
                 x, projected: projected?[3], cache: indexerCache, rotary: position)
             {
-                // Decode reads only the selected keys, by index, from the cache buffers.
+                // A few decoded tokens read only their selected keys, by index, from the cache
+                // buffers.
                 _ = cache.update(keys: keys, values: values)
                 output = qwen4ExpQSADecodeAttention(
                     queries: queries, keys: cache.keys!, values: cache.values!, top: blocks.top,
-                    ownBlock: blocks.ownBlock, length: blocks.length,
-                    ratio: indexer.compressRatio, scale: scale)
+                    first: blocks.first, ratio: indexer.compressRatio, scale: scale)
             } else {
                 output = attentionWithCacheUpdate(
                     queries: queries, keys: keys, values: values, cache: cache, scale: scale,

@@ -928,7 +928,7 @@ final class Qwen4MoETests: XCTestCase {
     }
 
     /// The QSA decode kernels against the block scores and softmax attention over the
-    /// gathered rows they replace.
+    /// gathered rows they replace, for one and for a few query rows.
     func testQSADecodeKernelsMatchGatheredAttention() throws {
         let (heads, kvHeads, dims, indexerHeads, indexerDims) = (16, 2, 256, 4, 128)
         guard
@@ -938,46 +938,73 @@ final class Qwen4MoETests: XCTestCase {
         else {
             throw XCTSkip("The QSA decode kernels need a Metal GPU")
         }
-        MLXRandom.seed(4)
-        let (ratio, capacity, length, picks) = (4, 768, 530, 40)
+        let (ratio, capacity, picks) = (4, 768, 40)
+        for (rows, first) in [(1, 529), (3, 526)] {
+            MLXRandom.seed(UInt64(rows))
+            let blockCount = (first + rows) / ratio
 
-        let indexerQueries = MLXRandom.normal([indexerHeads, indexerDims]).asType(.bfloat16)
-        let pooled = MLXRandom.normal([length / ratio, indexerDims]).asType(.bfloat16)
-        let scores = qwen4ExpQSABlockScores(queries: indexerQueries, keys: pooled)
-        let expectedScores =
-            maximum(matmul(indexerQueries.asType(.float32), pooled.asType(.float32).T), 0)
-            .sum(axis: 0) / Float(indexerDims).squareRoot()
-        XCTAssertTrue(allClose(scores, expectedScores, rtol: 1e-5, atol: 1e-5).item(Bool.self))
+            // Scores: row s sees the blocks complete before position first + s.
+            let indexerQueries = MLXRandom.normal([indexerHeads, rows, indexerDims]).asType(
+                .bfloat16)
+            let pooled = MLXRandom.normal([blockCount, indexerDims]).asType(.bfloat16)
+            let scores = qwen4ExpQSABlockScores(
+                queries: indexerQueries, keys: pooled, first: first, ratio: ratio)
+            for row in 0 ..< rows {
+                let visible = (first + row + 1) / ratio
+                let expected =
+                    maximum(
+                        matmul(
+                            indexerQueries[0..., row].asType(.float32),
+                            pooled[..<visible].asType(.float32).T), 0
+                    ).sum(axis: 0) / Float(indexerDims).squareRoot()
+                XCTAssertTrue(
+                    allClose(scores[row, ..<visible], expected, rtol: 1e-5, atol: 1e-5).item(
+                        Bool.self), "scores row \(row)")
+                if visible < blockCount {
+                    XCTAssertEqual(scores[row, visible...].max().item(Float.self), -.infinity)
+                }
+            }
 
-        let queries = MLXRandom.normal([1, heads, 1, dims]).asType(.bfloat16)
-        let keys = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
-        let values = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
-        let ownBlock = length / ratio
-        let top = MLXRandom.permutation(ownBlock)[..<picks].asType(.uint32)
-        let scale = 1 / Float(dims).squareRoot()
-        let actual = qwen4ExpQSADecodeAttention(
-            queries: queries, keys: keys, values: values, top: top, ownBlock: ownBlock,
-            length: length, ratio: ratio, scale: scale)
+            let queries = MLXRandom.normal([1, heads, rows, dims]).asType(.bfloat16)
+            let keys = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
+            let values = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
+            // Each row picks among all blocks; a pick it cannot see yet is skipped.
+            let top = concatenated(
+                (0 ..< rows).map { _ in
+                    MLXRandom.permutation(blockCount)[..<picks].asType(.uint32).reshaped(1, picks)
+                }, axis: 0)
+            let scale = 1 / Float(dims).squareRoot()
+            let actual = qwen4ExpQSADecodeAttention(
+                queries: queries, keys: keys, values: values, top: top, first: first,
+                ratio: ratio, scale: scale)
 
-        // The rows of the picked blocks, then the own block's rows before `length`.
-        let blocks = concatenated([top.asType(.int32), MLXArray([Int32(ownBlock)])])
-        let tokens =
-            (expandedDimensions(blocks, axis: -1) * Int32(ratio)
-            + MLXArray.arange(0, ratio, dtype: .int32)).reshaped(-1)
-        let valid = tokens .< Int32(length)
-        let rows = MLX.where(valid, tokens, 0)
-        let group = heads / kvHeads
-        let expected = concatenated(
-            (0 ..< kvHeads).map { g -> MLXArray in
-                let k = take(keys[0, g], rows, axis: 0).asType(.float32)
-                let v = take(values[0, g], rows, axis: 0).asType(.float32)
-                let q = queries[0, (g * group) ..< ((g + 1) * group), 0].asType(.float32)
-                let s = MLX.where(valid, matmul(q, k.T) * scale, MLXArray(-Float.infinity))
-                return matmul(softmax(s, axis: -1), v)
-            }, axis: 0
-        ).reshaped(1, heads, 1, dims)
-        let difference = abs(actual.asType(.float32) - expected).max().item(Float.self)
-        XCTAssertLessThan(difference, 2e-2)
+            let group = heads / kvHeads
+            for row in 0 ..< rows {
+                let length = first + row + 1
+                let own = length / ratio
+                // The rows of the picked blocks it can see, then its own block up to it.
+                let blocks = concatenated([top[row].asType(.int32), MLXArray([Int32(own)])])
+                let tokens =
+                    (expandedDimensions(blocks, axis: -1) * Int32(ratio)
+                    + MLXArray.arange(0, ratio, dtype: .int32)).reshaped(-1)
+                let valid =
+                    tokens .< Int32(length)
+                    .&& repeated(blocks .<= Int32(own), count: ratio)
+                let rowsRead = MLX.where(valid, tokens, 0)
+                let expected = concatenated(
+                    (0 ..< kvHeads).map { g -> MLXArray in
+                        let k = take(keys[0, g], rowsRead, axis: 0).asType(.float32)
+                        let v = take(values[0, g], rowsRead, axis: 0).asType(.float32)
+                        let q = queries[0, (g * group) ..< ((g + 1) * group), row].asType(
+                            .float32)
+                        let s = MLX.where(valid, matmul(q, k.T) * scale, MLXArray(-Float.infinity))
+                        return matmul(softmax(s, axis: -1), v)
+                    }, axis: 0)
+                let difference = abs(actual[0, 0..., row].asType(.float32) - expected).max().item(
+                    Float.self)
+                XCTAssertLessThan(difference, 2e-2, "\(rows) rows, row \(row)")
+            }
+        }
     }
 
     // MARK: - MTP
