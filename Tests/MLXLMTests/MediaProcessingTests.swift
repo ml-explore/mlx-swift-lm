@@ -1,6 +1,7 @@
 // Copyright © 2024 Apple Inc.
 
 import AVFoundation
+import CoreImage.CIFilterBuiltins
 import CoreMedia
 import Foundation
 import MLX
@@ -22,6 +23,71 @@ public class MediaProcesingTests: XCTestCase {
         let output = MediaProcessing.resampleBicubic(input, to: target)
 
         XCTAssertEqual(output.extent.size, target)
+    }
+
+    /// `clampToExtent` repeats edge pixels before the bicubic scale. On an image with a
+    /// non-zero origin it gives the edge-clamped resize DeepSeek-OCR used to carry, and the
+    /// default output does not change.
+    func testResampleBicubicClampToExtent() {
+        let gradient = CIFilter.linearGradient()
+        gradient.point0 = CGPoint(x: 7, y: 3)
+        gradient.point1 = CGPoint(x: 44, y: 26)
+        gradient.color0 = CIColor(red: 0.9, green: 0.2, blue: 0.1)
+        gradient.color1 = CIColor(red: 0.1, green: 0.6, blue: 0.8)
+        let input = gradient.outputImage!.cropped(to: CGRect(x: 7, y: 3, width: 37, height: 23))
+        let target = CGSize(width: 64, height: 40)
+
+        func pixels(_ image: CIImage) -> MLXArray { image.asMLXArray() }
+
+        let clamped = MediaProcessing.resampleBicubic(input, to: target, clampToExtent: true)
+        XCTAssertEqual(clamped.extent, CGRect(origin: .zero, size: target))
+        XCTAssertTrue(
+            arrayEqual(pixels(clamped), pixels(Self.edgeClampedResize(input, to: target)))
+                .item(Bool.self))
+        XCTAssertTrue(
+            arrayEqual(
+                pixels(input.resampled(to: target, clampToExtent: true)), pixels(clamped)
+            ).item(Bool.self))
+
+        let solid = CIImage(color: .red).cropped(to: CGRect(x: 5, y: 5, width: 20, height: 12))
+        let size = CGSize(width: 50, height: 30)
+        let corner = pixels(MediaProcessing.resampleBicubic(solid, to: size, clampToExtent: true))
+        XCTAssertEqual(corner[0, 0, 0, 0].item(Float.self), 1, accuracy: 1e-3)
+        let washed = pixels(MediaProcessing.resampleBicubic(solid, to: size))
+        XCTAssertLessThan(washed[0, 0, 0, 0].item(Float.self), 0.99, "the default keeps its edges")
+
+        XCTAssertTrue(
+            arrayEqual(
+                pixels(MediaProcessing.resampleBicubic(input, to: target)),
+                pixels(Self.unclampedResize(input, to: target))
+            ).item(Bool.self))
+    }
+
+    /// DeepSeek-OCR's former private `resampleClamped`.
+    private static func edgeClampedResize(_ image: CIImage, to size: CGSize) -> CIImage {
+        let extent = image.extent
+        let yScale = size.height / extent.height
+        let xScale = size.width / extent.width
+        let filter = CIFilter.bicubicScaleTransform()
+        filter.inputImage = image.clampedToExtent()
+        filter.scale = Float(yScale)
+        filter.aspectRatio = Float(xScale / yScale)
+        let target = CGRect(
+            x: extent.origin.x * xScale, y: extent.origin.y * yScale,
+            width: size.width, height: size.height)
+        return filter.outputImage!.cropped(to: target)
+            .transformed(by: CGAffineTransform(translationX: -target.minX, y: -target.minY))
+    }
+
+    /// `resampleBicubic` before `clampToExtent` existed.
+    private static func unclampedResize(_ image: CIImage, to size: CGSize) -> CIImage {
+        let yScale = size.height / image.extent.height
+        let xScale = size.width / image.extent.width
+        let filter = CIFilter.bicubicScaleTransform()
+        filter.inputImage = image
+        filter.scale = Float(yScale)
+        filter.aspectRatio = Float(xScale / yScale)
+        return filter.outputImage!.cropped(to: CGRect(origin: .zero, size: size))
     }
 
     func testVideoFileAsSimpleProcessedSequence() async throws {
