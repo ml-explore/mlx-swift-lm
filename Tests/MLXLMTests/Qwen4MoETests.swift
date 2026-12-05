@@ -1185,7 +1185,7 @@ final class Qwen4MoETests: XCTestCase {
     }
 
     /// A head checkpoint keeps the head's tensors, its zero-centred norms as `1 + w` unless
-    /// converted, and refuses the transformers expert layout.
+    /// converted, and splits the transformers expert layout.
     func testMTPCheckpointKeepsTheHeadWithItsNorms() throws {
         let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
         let weights = [
@@ -1211,9 +1211,20 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertEqual(
             converted["mtp.layers.0.self_attn.q_norm.weight"]?.asArray(Float.self), [0, 0, 0, 0])
 
-        XCTAssertThrowsError(
-            try drafter.prepareCheckpoint(
-                .init(weights: ["mtp.layers.0.mlp.experts.gate_up_proj": MLXArray.ones([4])])))
+        // The transformers expert layout: gate, then up, in one tensor.
+        let experts = try drafter.prepareCheckpoint(
+            .init(weights: [
+                "mtp.layers.0.mlp.experts.gate_up_proj": MLXArray(0 ..< 12, [1, 4, 3]),
+                "mtp.layers.0.mlp.experts.down_proj": MLXArray.ones([1, 3, 2]),
+            ])
+        ).weights
+        XCTAssertEqual(
+            experts["mtp.layers.0.mlp.switch_mlp.gate_proj.weight"]?.asArray(Int32.self),
+            Array(0 ..< 6))
+        XCTAssertEqual(
+            experts["mtp.layers.0.mlp.switch_mlp.up_proj.weight"]?.asArray(Int32.self),
+            Array(6 ..< 12))
+        XCTAssertNotNil(experts["mtp.layers.0.mlp.switch_mlp.down_proj.weight"])
     }
 
     /// Logits of a prefill, then of decoding the rest of `tokens` one at a time.
