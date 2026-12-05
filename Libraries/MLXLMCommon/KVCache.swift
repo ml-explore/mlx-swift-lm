@@ -1361,9 +1361,9 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
 /// ``KVCacheSimple`` so KV quantization never treats it as a plain growable
 /// cache — quantizing would freeze the ring slots and break in-place overwrite.
 ///
-/// Multi-token steps before the first single-token step are treated as
-/// (possibly chunked) prefill and extend the retained reference prefix; the
-/// prefix boundary is marked by the first single-token decode step.
+/// The model fixes the prefix with ``beginPrefill(promptLength:)`` before a
+/// chunked prefill. Otherwise the first update marks it at `offset + length`,
+/// as mlx-vlm's language model does on a fresh cache.
 ///
 /// Do **not** substitute ``RotatingKVCache`` — that cache keeps leading tokens and
 /// rotates from the start, which is a different sliding-window semantics.
@@ -1469,12 +1469,7 @@ public class RingSlidingKVCache: BaseKVCache, CustomDebugStringConvertible {
         let seqLen = keys.dim(2)
 
         if prefillLength == nil {
-            // Multi-token prefill: grow like a standard cache; defer marking
-            // prefill length until the first single-token decode step.
-            if seqLen > 1 {
-                return appendGrowing(keys: keys, values: values)
-            }
-            prefillLength = offset
+            prefillLength = offset + seqLen
         }
 
         let prefill = prefillLength!
@@ -1676,10 +1671,9 @@ public class RingSlidingKVCache: BaseKVCache, CustomDebugStringConvertible {
         guard isTrimmable else { return 0 }
         let trimmed = min(offset, n)
         offset -= trimmed
-        if let prefill = prefillLength, offset <= prefill {
-            // Trimmed to (or below) the marked reference prefix: unmark it so
-            // the cache grows as prefill again and the boundary is re-marked
-            // by the next single-token step.
+        if let prefill = prefillLength, offset < prefill {
+            // Trimmed into the prefix: unmark it, so the next update marks it again.
+            // Trimming back to the boundary keeps it, so retried tokens stay out of the prefix.
             prefillLength = nil
             ringPos = 0
         }

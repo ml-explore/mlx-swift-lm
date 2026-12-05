@@ -207,6 +207,31 @@ import Testing
         #expect(estimate.layers.map(\.capacity) == [8, nil, 8, nil])
     }
 
+    /// A ring keeps the whole prompt, so the two-token probe must not set its capacity.
+    @Test func ringSlidingLayersGrowWithThePrompt() throws {
+        let model = DeepseekOCR(
+            try decode(
+                DeepseekOCRConfiguration.self,
+                """
+                {
+                 "model_type": "deepseekocr", "sliding_window_size": 8,
+                 "vision_config": {
+                  "hidden_size": 768, "output_channels": 256, "num_hidden_layers": 12,
+                  "num_attention_heads": 12, "image_size": 1024, "patch_size": 16,
+                  "global_attn_indexes": [2, 5, 8, 11], "mlp_dim": 3072
+                 },
+                 "language_config": {
+                  "vocab_size": 32, "hidden_size": 32, "intermediate_size": 64,
+                  "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 4,
+                  "max_position_embeddings": 32
+                 }
+                }
+                """))
+        let estimate = try expectEstimateMatchesGeneration(
+            model, parameters: .init(), allowingStepSlack: true, tokens: 64)
+        #expect(estimate.layers.map(\.capacity) == [nil])
+    }
+
     @Test func recurrentStateDoesNotGrow() throws {
         let estimate = try expectEstimateMatchesGeneration(qwen3Next(), parameters: .init())
         let recurrent = estimate.layers.filter { $0.kind == .stateSpace }

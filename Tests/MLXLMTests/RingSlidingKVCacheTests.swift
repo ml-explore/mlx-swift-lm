@@ -29,7 +29,7 @@ final class RingSlidingKVCacheTests: XCTestCase {
 
         let (pk, pv) = prefill(length: prefillLen)
         let (k0, v0) = cache.update(keys: pk, values: pv)
-        XCTAssertNil(cache.prefillLength)
+        XCTAssertEqual(cache.prefillLength, prefillLen)
         XCTAssertEqual(cache.offset, prefillLen)
         XCTAssertEqual(k0.dim(2), prefillLen)
         XCTAssertEqual(v0.dim(2), prefillLen)
@@ -269,7 +269,7 @@ final class RingSlidingKVCacheTests: XCTestCase {
         XCTAssertEqual(k2[0, 0, prefillLen + 3, 0].item(Float.self), 17)
     }
 
-    /// Trimming back to (or below) the marked reference prefix must unmark it —
+    /// Trimming below the marked reference prefix must unmark it —
     /// otherwise a later long step computes a mask narrower than the returned
     /// keys (prompt-cache reuse trims exactly like this).
     func testTrimBelowPrefillUnmarksReferencePrefix() {
@@ -288,8 +288,8 @@ final class RingSlidingKVCacheTests: XCTestCase {
         XCTAssertEqual(cache.offset, 2)
         XCTAssertNil(cache.prefillLength)
 
-        // A long follow-up step is plain prefill growth again: symbolic causal
-        // mask, and update returns the matching full width.
+        // A long follow-up step is plain prefill growth again and marks the new
+        // prompt: symbolic causal mask, and update returns the matching full width.
         let mode = cache.makeMask(n: 7, windowSize: nil, returnArray: false)
         if case .array = mode {
             XCTFail("Expected symbolic causal mask after trim, got \(mode)")
@@ -298,15 +298,81 @@ final class RingSlidingKVCacheTests: XCTestCase {
         let (k, _) = cache.update(keys: bk, values: bv)
         XCTAssertEqual(k.dim(2), 9)
         XCTAssertEqual(cache.offset, 9)
-        XCTAssertNil(cache.prefillLength)
+        XCTAssertEqual(cache.prefillLength, 9)
+    }
+
+    /// With no `beginPrefill`, the first update is the prompt, whatever its length: mlx-vlm's
+    /// language model sets `prefill_length = offset + length` on a fresh cache.
+    func testFirstUpdateOfAnyLengthMarksThePrompt() {
+        for length in [1, 6] {
+            let cache = RingSlidingKVCache(windowSize: 4)
+            let (pk, pv) = prefill(length: length)
+            _ = cache.update(keys: pk, values: pv)
+            XCTAssertEqual(cache.prefillLength, length)
+        }
+    }
+
+    /// Speculative decoding verifies `numDraft + 1` tokens per round and never sends one alone.
+    /// The prompt stays the prefix, the retained state stays within `prefill + window`, and
+    /// each returned width matches its mask. Adapted from the reviewer's repro.
+    func testMultiTokenOnlyDecodeStaysBoundedAndMatchesItsMask() throws {
+        let window = 4
+        let prompt = 10
+        let cache = RingSlidingKVCache(windowSize: window)
+        let (pk, pv) = prefill(length: prompt)
+        _ = cache.update(keys: pk, values: pv)
+
+        for round in 0 ..< 20 {
+            let mask = cache.makeMask(n: 3, windowSize: nil, returnArray: false)
+            let start = Float(20 + 3 * round)
+            let (bk, bv) = tokenBatch(values: [start, start + 1, start + 2])
+            let (keys, _) = cache.update(keys: bk, values: bv)
+            switch mask {
+            case .array(let array):
+                XCTAssertEqual(array.dim(-1), keys.dim(2), "round \(round)")
+            default:
+                XCTAssertEqual(keys.dim(2), cache.offset, "round \(round)")
+            }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(cache.state.first).dim(2), prompt + window)
+        }
+        XCTAssertEqual(cache.prefillLength, prompt)
+    }
+
+    /// A rejected verify batch trimmed back to the prompt boundary keeps the prompt marked, so
+    /// the retried tokens go to the ring instead of being pinned as prompt.
+    func testTrimToThePromptBoundaryKeepsThePrefix() {
+        let window = 4
+        let cache = RingSlidingKVCache(windowSize: window)
+        let (pk, pv) = prefill(length: 5)
+        _ = cache.update(keys: pk, values: pv)
+        let (bk, bv) = tokenBatch(values: [20, 21, 22])
+        _ = cache.update(keys: bk, values: bv)
+
+        XCTAssertEqual(cache.trim(3), 3)
+        XCTAssertEqual(cache.offset, 5)
+        XCTAssertEqual(cache.prefillLength, 5)
+
+        let (rk, rv) = tokenBatch(values: [30, 31])
+        _ = cache.update(keys: rk, values: rv)
+        XCTAssertEqual(cache.prefillLength, 5, "the retried batch is not pinned as prompt")
+
+        for value in [Float(32), 33, 34] {
+            _ = cache.update(keys: token(value: value).0, values: token(value: value).1)
+        }
+        let (k, _) = cache.update(keys: token(value: 35).0, values: token(value: 35).1)
+        XCTAssertEqual(cache.prefillLength, 5)
+        XCTAssertEqual(k.dim(2), 5 + window)
+        XCTAssertEqual(k[0, 0, 4, 0].item(Float.self), 1, "the prompt is kept")
     }
 
     func testIsTrimmablePredictsWhetherAppendWouldFillRing() {
         let cache = RingSlidingKVCache(windowSize: 4)
+        XCTAssertTrue(cache.isTrimmable(after: 100), "an unmarked cache remains rewindable")
+
         let (pk, pv) = prefill(length: 3)
         _ = cache.update(keys: pk, values: pv)
-
-        XCTAssertTrue(cache.isTrimmable(after: 100), "unmarked prefill remains rewindable")
+        XCTAssertTrue(cache.isTrimmable(after: 3))
+        XCTAssertFalse(cache.isTrimmable(after: 4))
 
         let (dk, dv) = token(value: 10)
         _ = cache.update(keys: dk, values: dv)
