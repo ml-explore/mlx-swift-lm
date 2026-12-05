@@ -712,6 +712,222 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    /// The one-token hyper-connection step against the compiled inject, then the mixer
+    /// operations, bit for bit: the new streams, the down projection and the mixed streams in
+    /// both dtypes.
+    func testHyperConnectionStepMatchesInjectThenMixer() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The hyper-connection kernels need a Metal GPU")
+        }
+        let streams = 4
+        let injectStreams = compile(shapeless: true) {
+            (hyper: MLXArray, x: MLXArray, inject: MLXArray) in
+            hyper + x * (2 * sigmoid(inject / Float(4)))
+        }
+        for (d, lowrank, groupSize, dtype) in [
+            (256, 64, 32, DType.bfloat16), (256, 64, 64, .float16), (2048, 256, 64, .bfloat16),
+        ] {
+            MLXRandom.seed(UInt64(d + groupSize))
+            let down = Linear(streams * d, lowrank + streams, bias: false)
+            let up = Linear(lowrank, streams * d, bias: false)
+            for linear in [down, up] {
+                linear.update(parameters: linear.mapParameters { $0.asType(dtype) })
+            }
+            let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: 4)
+            let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
+            let normWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d]).asType(dtype)
+            for scale: Float in [0.05, 1, 40] {
+                let hyper = (MLXRandom.normal([1, 1, streams * d]) * scale).asType(dtype)
+                let y = MLXRandom.normal([1, 1, d]).asType(dtype)
+                let inject = (MLXRandom.normal([1, 1, streams]) * 3).asType(dtype)
+                XCTAssertTrue(
+                    qwen4ExpSupportsHyperConnectionStep(
+                        hyper, injecting: y, inject: inject, normWeight: normWeight,
+                        down: quantizedDown, up: quantizedUp, streams: streams, lowrank: lowrank))
+                let step = qwen4ExpHyperConnectionStep(
+                    hyper, injecting: y, inject: inject, normWeight: normWeight, eps: 1e-6,
+                    down: quantizedDown, up: quantizedUp, streams: streams, lowrank: lowrank)
+
+                let updated = injectStreams(
+                    hyper.reshaped(1, 1, streams, d), expandedDimensions(y, axis: -2),
+                    expandedDimensions(inject, axis: -1)
+                ).reshaped(1, 1, streams * d)
+                let normed =
+                    MLXFast.rmsNorm(
+                        updated.reshaped(1, 1, streams, d), weight: .mlxNone, eps: 1e-6
+                    ).reshaped(1, 1, streams * d) * normWeight
+                let expectedDown = quantizedDown(normed)
+                let gate = silu(expectedDown[.ellipsis, ..<lowrank] / Float(streams))
+                let expectedMixed =
+                    (sigmoid(quantizedUp(gate)).reshaped(1, 1, streams, d)
+                    * normed.reshaped(1, 1, streams, d)).mean(axis: -2)
+                let label = "\(dtype) d \(d) group \(groupSize) scale \(scale)"
+                XCTAssertTrue(arrayEqual(step.hyper, updated).item(Bool.self), label)
+                XCTAssertTrue(
+                    arrayEqual(step.down.reshaped(-1), expectedDown.reshaped(-1)).item(Bool.self),
+                    label)
+                XCTAssertTrue(
+                    arrayEqual(step.mixed.reshaped(-1), expectedMixed.reshaped(-1)).item(Bool.self),
+                    label)
+                XCTAssertTrue(
+                    arrayEqual(
+                        step.mixedFloat32.reshaped(-1), expectedMixed.reshaped(-1).asType(.float32)
+                    ).item(Bool.self), label)
+            }
+        }
+    }
+
+    /// The one-token MoE kernels against the expert gathers, the shared expert and the combine
+    /// kernel with its inject, bit for bit.
+    func testMoEDecodeKernelsMatchTheOperations() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The MoE decode kernels need a Metal GPU")
+        }
+        let (hidden, intermediate, experts, streams) = (512, 512, 16, 4)
+        for (dtype, k) in [(DType.bfloat16, 8), (.float16, 8), (.bfloat16, 4)] {
+            MLXRandom.seed(UInt64(k + 11))
+            let switchGLU = SwitchGLU(
+                inputDims: hidden, hiddenDims: intermediate, numExperts: experts)
+            let sharedGate = Linear(hidden, intermediate, bias: false)
+            let sharedUp = Linear(hidden, intermediate, bias: false)
+            let sharedDown = Linear(intermediate, hidden, bias: false)
+            let sharedExpertGate = Linear(hidden, 1, bias: false)
+            for module in [switchGLU, sharedGate, sharedUp, sharedDown, sharedExpertGate]
+                as [Module]
+            {
+                module.update(parameters: module.mapParameters { $0.asType(dtype) * 0.5 })
+            }
+            quantize(model: switchGLU, groupSize: 64, bits: 4)
+            let shared = [sharedGate, sharedUp, sharedDown, sharedExpertGate].map {
+                QuantizedLinear($0, groupSize: 64, bits: 4)
+            }
+            let weights = try XCTUnwrap(
+                Qwen4ExpMoEDecodeWeights(
+                    gate: switchGLU.gateProj, up: switchGLU.upProj, down: switchGLU.downProj,
+                    sharedGate: shared[0], sharedUp: shared[1], sharedDown: shared[2],
+                    sharedExpertGate: shared[3], dtype: dtype))
+
+            let x = MLXRandom.normal([1, 1, hidden]).asType(dtype)
+            let indices = MLXRandom.permutation(experts)[..<k].asType(.uint32).reshaped(1, 1, k)
+            let logits = MLXRandom.normal([1, 1, k]) * 3
+            let hyper = MLXRandom.normal([1, 1, streams * hidden]).asType(dtype)
+            let inject = (MLXRandom.normal([1, 1, streams]) * 3).asType(dtype)
+            XCTAssertTrue(
+                qwen4ExpSupportsMoEDecode(
+                    x, indices: indices, logits: logits, hyper: hyper, inject: inject,
+                    streams: streams))
+            let actual = qwen4ExpMoEDecode(
+                x, indices: indices, logits: logits, weights: weights, hyper: hyper,
+                inject: inject, streams: streams)
+
+            let routed = switchGLU(x, indices)
+            let sharedOut = shared[2](swiGLU(shared[0](x), shared[1](x)))
+            let expected = qwen4ExpMoECombine(
+                sorted: routed.reshaped(k, 1, hidden),
+                inverseOrder: MLXArray.arange(0, k, dtype: .uint32), logits: logits,
+                sharedGate: shared[3](x), shared: sharedOut, residual: (hyper, inject, streams))
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self), "\(dtype) top \(k)")
+        }
+    }
+
+    /// The n-gram embedding kernel against the int64 hash and the table lookups it replaces,
+    /// bit for bit, with EOS tokens that cut the n-grams.
+    func testNGramEmbeddingKernelMatchesTheOperations() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The n-gram embedding kernel needs a Metal GPU")
+        }
+        let (ngramSize, headsPerNgram, eos, dims) = (3, 2, 7, 64)
+        let sizes = [1009, 1013, 1019, 1021]
+        let multipliers: [Int64] = [1_000_003, 998_244_353, 3_000_017]
+        for dtype in [DType.bfloat16, .float16] {
+            MLXRandom.seed(9)
+            let tables = sizes.map { rows -> Embedding in
+                let table = Embedding(embeddingCount: rows, dimensions: dims)
+                table.update(parameters: table.mapParameters { $0.asType(dtype) })
+                return QuantizedEmbedding(table, groupSize: 32, bits: 4)
+            }
+            XCTAssertTrue(qwen4ExpSupportsNGramEmbedding(tables, headsPerNgram: headsPerNgram))
+            for (batch, length) in [(1, 1), (1, 9), (2, 33)] {
+                var history = MLXRandom.randInt(
+                    low: 0, high: 5000, [batch, ngramSize - 1 + length], type: Int32.self)
+                history = MLX.where(
+                    MLXRandom.uniform(0 ..< 1, history.shape) .< 0.2, MLXArray(Int32(eos)),
+                    history)
+                let actual = qwen4ExpNGramEmbedding(
+                    history: history, tables: tables, multipliers: multipliers, sizes: sizes,
+                    ngramSize: ngramSize, headsPerNgram: headsPerNgram, eos: eos)
+
+                // x[t], x[t-1], x[t-2]; past an EOS, older tokens read as EOS.
+                let h = history.asType(.int64)
+                let t0 = h[0..., 2...]
+                let t1 = h[0..., 1 ..< (1 + length)]
+                let t2 = MLX.where(t1 .== eos, MLXArray(Int64(eos)), h[0..., 0 ..< length])
+                let bigram = (t0 * multipliers[0]) ^ (t1 * multipliers[1])
+                let trigram = bigram ^ (t2 * multipliers[2])
+                let rows = [bigram, bigram, trigram, trigram].enumerated().map { i, hash in
+                    hash % Int64(sizes[i])
+                }
+                let expected = concatenated(
+                    zip(tables, rows).map { table, row in table(row) }, axis: -1)
+                XCTAssertTrue(
+                    arrayEqual(actual, expected).item(Bool.self), "\(dtype) \(batch)x\(length)")
+            }
+        }
+    }
+
+    /// The QSA decode kernels against the block scores and softmax attention over the
+    /// gathered rows they replace.
+    func testQSADecodeKernelsMatchGatheredAttention() throws {
+        let (heads, kvHeads, dims, indexerHeads, indexerDims) = (16, 2, 256, 4, 128)
+        guard
+            qwen4ExpSupportsQSADecode(
+                heads: heads, kvHeads: kvHeads, dims: dims, indexerDims: indexerDims,
+                dtype: .bfloat16)
+        else {
+            throw XCTSkip("The QSA decode kernels need a Metal GPU")
+        }
+        MLXRandom.seed(4)
+        let (ratio, capacity, length, picks) = (4, 768, 530, 40)
+
+        let indexerQueries = MLXRandom.normal([indexerHeads, indexerDims]).asType(.bfloat16)
+        let pooled = MLXRandom.normal([length / ratio, indexerDims]).asType(.bfloat16)
+        let scores = qwen4ExpQSABlockScores(queries: indexerQueries, keys: pooled)
+        let expectedScores =
+            maximum(matmul(indexerQueries.asType(.float32), pooled.asType(.float32).T), 0)
+            .sum(axis: 0) / Float(indexerDims).squareRoot()
+        XCTAssertTrue(allClose(scores, expectedScores, rtol: 1e-5, atol: 1e-5).item(Bool.self))
+
+        let queries = MLXRandom.normal([1, heads, 1, dims]).asType(.bfloat16)
+        let keys = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
+        let values = MLXRandom.normal([1, kvHeads, capacity, dims]).asType(.bfloat16)
+        let ownBlock = length / ratio
+        let top = MLXRandom.permutation(ownBlock)[..<picks].asType(.uint32)
+        let scale = 1 / Float(dims).squareRoot()
+        let actual = qwen4ExpQSADecodeAttention(
+            queries: queries, keys: keys, values: values, top: top, ownBlock: ownBlock,
+            length: length, ratio: ratio, scale: scale)
+
+        // The rows of the picked blocks, then the own block's rows before `length`.
+        let blocks = concatenated([top.asType(.int32), MLXArray([Int32(ownBlock)])])
+        let tokens =
+            (expandedDimensions(blocks, axis: -1) * Int32(ratio)
+            + MLXArray.arange(0, ratio, dtype: .int32)).reshaped(-1)
+        let valid = tokens .< Int32(length)
+        let rows = MLX.where(valid, tokens, 0)
+        let group = heads / kvHeads
+        let expected = concatenated(
+            (0 ..< kvHeads).map { g -> MLXArray in
+                let k = take(keys[0, g], rows, axis: 0).asType(.float32)
+                let v = take(values[0, g], rows, axis: 0).asType(.float32)
+                let q = queries[0, (g * group) ..< ((g + 1) * group), 0].asType(.float32)
+                let s = MLX.where(valid, matmul(q, k.T) * scale, MLXArray(-Float.infinity))
+                return matmul(softmax(s, axis: -1), v)
+            }, axis: 0
+        ).reshaped(1, heads, 1, dims)
+        let difference = abs(actual.asType(.float32) - expected).max().item(Float.self)
+        XCTAssertLessThan(difference, 2e-2)
+    }
+
     // MARK: - MTP
 
     private func textModel() throws -> Qwen4ExpModel {
