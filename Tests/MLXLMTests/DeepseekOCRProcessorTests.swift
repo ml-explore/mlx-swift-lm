@@ -238,6 +238,74 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         XCTAssertEqual(lmInput.text.mask?.asArray(Int8.self), [1, 1, 1, 1])
     }
 
+    /// Both packs drop the template's trailing separator: DeepSeek's `process_one` does under
+    /// `inference_mode`, and mlx-vlm and the authors end the Unlimited prompt at the text.
+    func testBothPacksDropTheTemplateSeparator() async throws {
+        let input = UserInput(prompt: "document parsing.")
+
+        let deepseek = try await makeProcessor().prepare(input: input)
+        let unlimited = try await makeUnlimitedProcessor().prepare(input: input)
+
+        let deepseekIds = deepseek.text.tokens.asArray(Int32.self).map(Int.init)
+        XCTAssertEqual(deepseekIds, [0, 20, 900, 22])
+        XCTAssertEqual(unlimited.text.tokens.asArray(Int32.self).map(Int.init), deepseekIds)
+    }
+
+    /// mlx-vlm 0.8.0 ends the Unlimited image prompt at `parsing.` with no separator id.
+    func testUnlimitedImagePromptEndsAtThePromptText() async throws {
+        let input = UserInput(
+            prompt: "document parsing.",
+            images: [.ciImage(makeSolidImage(width: 200, height: 200, color: .red))],
+            additionalContext: DeepseekOCRProcessor.modeContext(.base))
+
+        let prepared = try await makeUnlimitedProcessor().internalPrepare(input: input)
+
+        // `<image>document parsing.`: the lattice's last image id, then `document`, a space
+        // and `parsing.`, as in the probe's `..., 34030, 76466, 16`.
+        let ids = prepared.inputIds.asArray(Int32.self).map(Int.init)
+        XCTAssertEqual(Array(ids.suffix(4)), [999, 21, DeterministicTokenizer.whitespaceId, 23])
+    }
+
+    /// The trim drops only a whitespace separator: a template that renders no trailing space
+    /// keeps its last token in both packs.
+    func testTemplateWithoutTrailingSpaceKeepsItsLastToken() async throws {
+        let tokenizer = DeterministicTokenizer(templateSeparator: "")
+        let input = UserInput(prompt: "document parsing.")
+
+        for processor in [
+            try makeProcessor(tokenizer: tokenizer),
+            try makeUnlimitedProcessor(tokenizer: tokenizer),
+        ] {
+            let prepared = try await processor.prepare(input: input)
+            XCTAssertEqual(prepared.text.tokens.asArray(Int32.self), [0, 20, 900, 22])
+        }
+    }
+
+    /// `processing_unlimitedocr.py:175` passes `max_num=32`, so an Unlimited caller who names
+    /// no cap still gets 32.
+    func testUnlimitedTilesAtItsOwnCapWhenTheCallerNamesNone() async throws {
+        // A 1:10 strip: capped at 9 tiles it cannot cover the page, at 32 it can.
+        let strip = makeSolidImage(width: 640, height: 6400, color: .gray)
+        let input = UserInput(prompt: "document parsing.", images: [.ciImage(strip)])
+
+        let deepseek = try await makeProcessor().internalPrepare(input: input)
+        let unlimited = try await makeUnlimitedProcessor().internalPrepare(input: input)
+
+        XCTAssertEqual(
+            deepseek.localCrops.shape[0], 9,
+            "DeepSeek-OCR's own cap is 9")
+        XCTAssertEqual(
+            unlimited.localCrops.shape[0], 10,
+            "Unlimited-OCR covers the 1:10 strip with ten tiles; DeepSeek's cap stops at nine")
+
+        // The caller still wins over the pack default, in both directions.
+        let capped = UserInput(
+            prompt: "document parsing.", images: [.ciImage(strip)],
+            additionalContext: [DeepseekOCRProcessor.maxNumTilesContextKey: 9])
+        let unlimitedCapped = try await makeUnlimitedProcessor().internalPrepare(input: capped)
+        XCTAssertEqual(unlimitedCapped.localCrops.shape[0], 9)
+    }
+
     func testPrepareRejectsVideoInputInsteadOfDroppingIt() async throws {
         let processor = try makeProcessor()
         let input = UserInput(
@@ -378,6 +446,79 @@ final class DeepseekOCRProcessorTests: XCTestCase {
                 prompt: "before<image>after",
                 images: [.ciImage(makeSolidImage(width: 8, height: 8, color: .red))]))
         XCTAssertEqual(explicit[0]["content"] as? String, "before<image>after")
+    }
+
+    /// The processor the `UnlimitedOCRProcessor` registry key builds carries the single
+    /// placeholder; the DeepSeek keys carry the per-image newline. Same config, same
+    /// tokenizer — only the key tells them apart, so the key must decide.
+    func testProcessorRegistryKeysPickThePackPlaceholder() async throws {
+        let config = Data(Self.processorConfigJSON.utf8)
+        let unlimited = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: config, processorType: "UnlimitedOCRProcessor",
+            tokenizer: DeterministicTokenizer())
+        XCTAssertEqual(
+            try XCTUnwrap(unlimited as? DeepseekOCRProcessor).imagePlaceholder, .single)
+        XCTAssertEqual(
+            try XCTUnwrap(unlimited as? DeepseekOCRProcessor).defaultMaxNumTiles, 32,
+            "`processing_unlimitedocr.py` hard-codes max_num=32 at its own call site")
+
+        for key in ["DeepseekVLV2Processor", "DeepseekOCRProcessor"] {
+            let deepseek = try await VLMProcessorTypeRegistry.shared.createModel(
+                configuration: config, processorType: key, tokenizer: DeterministicTokenizer())
+            XCTAssertEqual(
+                try XCTUnwrap(deepseek as? DeepseekOCRProcessor).imagePlaceholder,
+                .perImageWithNewline, key)
+            XCTAssertEqual(
+                try XCTUnwrap(deepseek as? DeepseekOCRProcessor).defaultMaxNumTiles, 9, key)
+        }
+    }
+
+    /// The `.unlimited` factory carries Unlimited-OCR's two pack rules and the plain init
+    /// carries DeepSeek-OCR's, without going through the registry.
+    func testUnlimitedFactoryAndPlainInitCarryTheirPackRules() throws {
+        let unlimited = try makeUnlimitedProcessor()
+        XCTAssertEqual(unlimited.imagePlaceholder, .single)
+        XCTAssertEqual(unlimited.defaultMaxNumTiles, 32)
+
+        let deepseek = try makeProcessor()
+        XCTAssertEqual(deepseek.imagePlaceholder, .perImageWithNewline)
+        XCTAssertEqual(deepseek.defaultMaxNumTiles, 9)
+    }
+
+    /// `chatTemplateTokens` hands the processor's own `imagePlaceholder` to the message
+    /// generator, so the pack that built the processor decides the prompt shape. The spy
+    /// tokenizer sees the rendered prompt before the lattice fan-out, where a `.single`
+    /// processor spells two pages as exactly one `<image>` -- not `<image><image>`, which
+    /// the token-count deltas below could not tell apart from it. Those deltas then pin
+    /// that the choice survives to the prepared ids: exactly the two newline tokens the
+    /// DeepSeek shape carries and Unlimited's does not.
+    func testProcessorPassesItsPlaceholderToTheGenerator() async throws {
+        let input = UserInput(
+            prompt: "Multi page parsing.",
+            images: [
+                .ciImage(makeSolidImage(width: 800, height: 400, color: .red)),
+                .ciImage(makeSolidImage(width: 640, height: 480, color: .blue)),
+            ],
+            additionalContext: DeepseekOCRProcessor.modeContext(.base))
+
+        let spy = PromptRecordingTokenizer()
+        let unlimited = try await makeUnlimitedProcessor(tokenizer: spy).internalPrepare(
+            input: input)
+        let deepseek = try await makeProcessor().internalPrepare(input: input)
+
+        XCTAssertEqual(
+            spy.renderedContents.map { $0.components(separatedBy: "<image>").count - 1 }, [1],
+            "one template render, carrying exactly one <image> for two pages")
+        XCTAssertEqual(unlimited.pixelValues.shape, [2, 3, 1024, 1024])
+        XCTAssertEqual(unlimited.imagesSeqMask.asType(.int32).sum().item(Int.self), 546)
+        // The DeepSeek shape adds one newline token per page; both packs drop the separator.
+        XCTAssertEqual(
+            deepseek.inputIds.shape[1] - unlimited.inputIds.shape[1], 2,
+            "the two DeepSeek newline tokens")
+        let whitespace = { (ids: MLXArray) in
+            ids.asArray(Int32.self).count(where: { $0 == DeterministicTokenizer.whitespaceId })
+        }
+        XCTAssertEqual(whitespace(deepseek.inputIds) - whitespace(unlimited.inputIds), 2)
     }
 
     /// The registry default prompt carries no trailing space: the pack template appends
@@ -685,6 +826,15 @@ final class DeepseekOCRProcessorTests: XCTestCase {
             DeepseekOCRProcessorConfiguration.self,
             from: Data(Self.processorConfigJSON.utf8))
         return DeepseekOCRProcessor(config, tokenizer: tokenizer)
+    }
+
+    private func makeUnlimitedProcessor(tokenizer: any Tokenizer = DeterministicTokenizer())
+        throws -> DeepseekOCRProcessor
+    {
+        let config = try JSONDecoder().decode(
+            UnlimitedOCRProcessorConfiguration.self,
+            from: Data(Self.processorConfigJSON.utf8))
+        return DeepseekOCRProcessor.unlimited(config, tokenizer: tokenizer)
     }
 
     private func makeSolidImage(width: CGFloat, height: CGFloat, color: CIColor) -> CIImage {

@@ -112,6 +112,8 @@ public enum VLMTypeRegistry {
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
+        "unlimited_ocr": create(UnlimitedOCRConfiguration.self, UnlimitedOCR.init),
+        "unlimited-ocr": create(UnlimitedOCRConfiguration.self, UnlimitedOCR.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
@@ -167,6 +169,8 @@ public enum VLMProcessorTypeRegistry {
         "DeepseekVLV2Processor": create(DeepseekOCRProcessorConfiguration.self) {
             DeepseekOCRProcessor($0, tokenizer: $1)
         },
+        "UnlimitedOCRProcessor": create(
+            UnlimitedOCRProcessorConfiguration.self, DeepseekOCRProcessor.unlimited),
         "MuseGlimmerProcessor": create(
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
@@ -332,6 +336,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Free OCR."
     )
 
+    /// Unlimited-OCR (DeepSeek-OCR encoder + decoder with R-SWA attention).
+    static public let unlimitedOCR6bit = ModelConfiguration(
+        id: "mlx-community/Unlimited-OCR-6bit",
+        defaultPrompt: "document parsing."
+    )
+
     static public let bonsai2_27B_ternary_2bit = ModelConfiguration(
         id: "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
         defaultPrompt: "Describe the image in English",
@@ -369,6 +379,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
             deepseekOCR5bit,
+            unlimitedOCR6bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
         ]

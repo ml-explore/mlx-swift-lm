@@ -279,8 +279,8 @@ final class DeepseekOCRLanguageTests: XCTestCase {
         return output.logits
     }
 
-    /// One dense layer, so a chunk boundary cannot flip an expert choice; a window gives it
-    /// ring caches.
+    /// One dense layer, so a chunk boundary cannot flip an expert choice; a window makes it an
+    /// `UnlimitedOCR` with ring caches.
     private func makeDenseModel(slidingWindowSize: Int? = nil) throws -> DeepseekOCR {
         var json = Self.configJSON.replacingOccurrences(
             of: "\"first_k_dense_replace\": 0", with: "\"first_k_dense_replace\": 1")
@@ -292,7 +292,7 @@ final class DeepseekOCRLanguageTests: XCTestCase {
         }
         let config = try JSONDecoder().decode(
             DeepseekOCRConfiguration.self, from: Data(json.utf8))
-        return DeepseekOCR(config)
+        return slidingWindowSize == nil ? DeepseekOCR(config) : UnlimitedOCR(config)
     }
 
     private func makeMoEModel(
