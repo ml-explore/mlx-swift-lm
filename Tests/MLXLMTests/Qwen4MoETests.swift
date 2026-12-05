@@ -713,8 +713,7 @@ final class Qwen4MoETests: XCTestCase {
     }
 
     /// The one-token hyper-connection step against the compiled inject, then the mixer
-    /// operations, bit for bit: the new streams, the down projection and the mixed streams in
-    /// both dtypes.
+    /// operations, bit for bit: the new streams, the down projection and the mixed streams.
     func testHyperConnectionStepMatchesInjectThenMixer() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The hyper-connection kernels need a Metal GPU")
@@ -769,10 +768,28 @@ final class Qwen4MoETests: XCTestCase {
                 XCTAssertTrue(
                     arrayEqual(step.mixed.reshaped(-1), expectedMixed.reshaped(-1)).item(Bool.self),
                     label)
+            }
+        }
+    }
+
+    /// The one-token router kernel against the float32 router it replaces, bit for bit.
+    func testRouterKernelMatchesTheFloat32Router() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The router kernel needs a Metal GPU")
+        }
+        for (dtype, experts, hidden) in [
+            (DType.bfloat16, 256, 2048), (.float16, 64, 512), (.bfloat16, 30, 128),
+        ] {
+            MLXRandom.seed(UInt64(experts))
+            let weight = (MLXRandom.normal([experts, hidden]) * 0.05).asType(dtype)
+            let router = Linear(weight: weight.asType(.float32))
+            for scale: Float in [0.1, 1, 30] {
+                let x = (MLXRandom.normal([1, 1, hidden]) * scale).asType(dtype)
+                XCTAssertTrue(qwen4ExpSupportsRouterLogits(x, weight: weight))
                 XCTAssertTrue(
                     arrayEqual(
-                        step.mixedFloat32.reshaped(-1), expectedMixed.reshaped(-1).asType(.float32)
-                    ).item(Bool.self), label)
+                        qwen4ExpRouterLogits(x, weight: weight), router(x.asType(.float32))
+                    ).item(Bool.self), "\(dtype) \(experts)x\(hidden) scale \(scale)")
             }
         }
     }

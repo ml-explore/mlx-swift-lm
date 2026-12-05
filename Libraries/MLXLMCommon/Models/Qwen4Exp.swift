@@ -1242,12 +1242,15 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 
     /// With `residual`, the hyper-connection streams `hyper` with the output injected, as
     /// `connection.injectResidual(hyper, forward(x), inject)` gives them.
-    /// `routerInput`, when given, is `x` in float32.
     func forward(
-        _ x: MLXArray, routerInput: MLXArray? = nil,
+        _ x: MLXArray,
         residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?
     ) -> MLXArray {
-        let logits = (router.ready(for: gate) ?? gate)(routerInput ?? x.asType(.float32))
+        let logits =
+            type(of: gate) == Linear.self && gate.bias == nil
+                && qwen4ExpSupportsRouterLogits(x, weight: gate.weight)
+            ? qwen4ExpRouterLogits(x, weight: gate.weight)
+            : (router.ready(for: gate) ?? gate)(x.asType(.float32))
         let indices: MLXArray
         let topLogits: MLXArray
         if Device.defaultDevice().deviceType == .gpu, supportsFusedRouterTopK(logits, k: topK) {
@@ -1474,9 +1477,9 @@ private final class Qwen4ExpGatedResidual: Module {
     }
 
     /// ``injectResidual(_:_:_:)``, then ``callAsFunction(_:)`` on the new streams, which
-    /// come back too; for one token, also the mixed streams in float32.
+    /// come back too.
     func injectAndMix(_ hyper: MLXArray, _ x: MLXArray, _ inject: MLXArray) -> (
-        hyper: MLXArray, mixed: MLXArray, inject: MLXArray?, mixedFloat32: MLXArray?
+        hyper: MLXArray, mixed: MLXArray, inject: MLXArray?
     ) {
         if useCombine, blockInjectWeight == nil,
             qwen4ExpSupportsHyperConnectionStep(
@@ -1489,13 +1492,12 @@ private final class Qwen4ExpGatedResidual: Module {
                 down: inputMixWeightDown, up: inputMixWeightUp, streams: hc, lowrank: lowrank)
             return (
                 step.hyper, step.mixed.reshaped(prefix + [d]),
-                step.down[0..., lowrank...].reshaped(prefix + [hc]),
-                step.mixedFloat32.reshaped(prefix + [d])
+                step.down[0..., lowrank...].reshaped(prefix + [hc])
             )
         }
         let updated = injectResidual(hyper, x, inject)
         let (mixed, newInject) = self(updated)
-        return (updated, mixed, newInject, nil)
+        return (updated, mixed, newInject)
     }
 
     /// Add `x` to every stream of `hyper`, scaled per stream by `2 * sigmoid(inject / hc)`.
@@ -1949,9 +1951,8 @@ private final class Qwen4ExpDecoderLayer: Module {
     private func mlpBlock(_ hyper: MLXArray, injecting out: MLXArray, _ inject: MLXArray)
         -> MLXArray
     {
-        let (h, x, mlpInject, routerInput) = mlpHyperConnection.injectAndMix(hyper, out, inject)
-        return mlp.forward(
-            x, routerInput: routerInput, residual: (h, mlpInject!, mlpHyperConnection))
+        let (h, x, mlpInject) = mlpHyperConnection.injectAndMix(hyper, out, inject)
+        return mlp.forward(x, residual: (h, mlpInject!, mlpHyperConnection))
     }
 
     /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
