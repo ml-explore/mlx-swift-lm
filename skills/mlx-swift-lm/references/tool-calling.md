@@ -336,8 +336,10 @@ With no `dispatch` options, calls run one at a time after the model step ends.
   sum. Use it only when no call depends on another's side effects.
 - `.prefillResult` prefills each result as soon as it returns, while later
   calls still run, so the next step prefills only the last result. It is skipped
-  for media, speculative decoding, Harmony/Onyx, and caches that can neither
-  trim nor return to a checkpoint. Rotating and hybrid caches use a checkpoint.
+  for media, Harmony/Onyx, and caches that can neither trim nor return to a
+  checkpoint. Rotating and hybrid caches use a checkpoint. Under speculative
+  decoding it also prefills the draft cache or the MTP drafter's state;
+  a stateful MTP drafter must conform to `PrefillableMTPDrafterModel`.
 - Results always enter the transcript in call order, after the model step that
   wrote the calls. The KV cache only grows at its end, also with
   `.prefillResult`.

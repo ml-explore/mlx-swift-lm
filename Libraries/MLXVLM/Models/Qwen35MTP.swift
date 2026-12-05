@@ -79,7 +79,7 @@ final class Qwen35VLMNextNPredictor: Module {
     }
 }
 
-public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+public final class Qwen35VLMNextNDraftModel: Module, PrefillableMTPDrafterModel {
     public let configuration: Qwen35Configuration.TextConfiguration
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
@@ -230,6 +230,38 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: target.languageModel.lmHead, sampler: sampler)
         state.proposalAppended = 0
+        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+    }
+
+    public func prefillDrafterState(
+        target: any LanguageModel,
+        suffixTokens: MLXArray,
+        suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool {
+        guard let target = target as? Qwen35 else { return false }
+        let suffix = normalizedMTPTokenBatch(suffixTokens)
+        let suffixLength = suffix.dim(-1)
+        guard suffixLength > 0,
+            suffixTargetHidden.dim(1) >= suffixLength,
+            targetBoundaryHidden.dim(1) == 1,
+            state.proposalAppended == 0,
+            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        else { return false }
+
+        // Each token pairs with the hidden state before it, so the last row bridges the next suffix.
+        let inputEmbedding = mtp.embedTokens ?? target.languageModel.model.embedTokens
+        let hiddens = concatenated(
+            [targetBoundaryHidden, suffixTargetHidden[0..., ..<(suffixLength - 1), 0...]], axis: 1)
+        _ = mtp(
+            inputsEmbeds: inputEmbedding(suffix), hiddenStates: hiddens,
+            cache: state.cache, positionOffset: state.nextPosition,
+            positionDeltas: positionDeltas)
+        state.nextPosition += suffixLength
+        state.seedToken = nil
+        state.seedHidden = nil
         return state.cache.allSatisfy { $0.offset == state.nextPosition }
     }
 

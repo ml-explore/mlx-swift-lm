@@ -309,17 +309,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
-        var mtpPrefill = parameters.prefill
-        let preservesChunking =
-            (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
-        if (drafter.requiresPromptPrefill || continuationToResume != nil) && !preservesChunking {
-            // The target must expose one hidden row per prompt token so a
-            // private MTP cache can be filled or resumed over the suffix.
-            // Until model-specific chunk aggregation is available, use the
-            // reference single-forward computation for this architecture.
-            mtpPrefill.stepSize = Int.max
-            mtpPrefill.chunking = .unchunked
-        }
+        let mtpPrefill =
+            drafter.requiresPromptPrefill || continuationToResume != nil
+            ? parameters.prefill.unchunked(for: mainModel) : parameters.prefill
         try prepare(input: input, prefill: mtpPrefill)
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
 
@@ -1203,6 +1195,62 @@ extension MTPSpeculativeTokenIterator {
     /// accumulated didSample log).
     @_spi(Testing) public var _processorForTesting: LogitProcessor? {
         processor
+    }
+}
+
+extension PrefillParameters {
+    /// These parameters in one pass, unless `target` emits one hidden row per token across chunks.
+    func unchunked(for target: any LanguageModel) -> PrefillParameters {
+        let preservesChunking =
+            (target as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
+        guard !preservesChunking else { return self }
+        // The target must expose one hidden row per prompt token so a
+        // private MTP cache can be filled or resumed over the suffix.
+        // Until model-specific chunk aggregation is available, use the
+        // reference single-forward computation for this architecture.
+        var parameters = self
+        parameters.stepSize = Int.max
+        parameters.chunking = .unchunked
+        return parameters
+    }
+}
+
+extension LanguageModel {
+    /// Evaluates `input` into `cache` without sampling, and `drafter`'s state with it.
+    ///
+    /// - Parameter continuation: the drafter's state where `cache` ends
+    /// - Returns: the model state to continue from, without MTP exchange values, and the
+    ///   drafter's state where `cache` now ends, or `nil` when the drafter cannot follow it
+    package func prefill(
+        _ input: LMInput, into cache: KVCacheStorage, state: LMOutput.State?,
+        drafter: any PrefillableMTPDrafterModel, continuation: MTPDrafterContinuation,
+        parameters: PrefillParameters
+    ) throws -> (state: LMOutput.State?, continuation: MTPDrafterContinuation?) {
+        var emitting = persistentTargetState(from: state) ?? LMOutput.State()
+        emitting[mtpEmitFlagKey] = true
+        emitting[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+        let output = try prefill(
+            input, into: cache, state: emitting, parameters: parameters.unchunked(for: self))
+        let state = persistentTargetState(from: output)
+
+        let length = input.text.tokens.dim(-1)
+        var drafterState = continuation.state
+        guard let hidden = output?[mtpLastHiddenStatesKey], hidden.dim(1) >= length,
+            drafter.prefillDrafterState(
+                target: self, suffixTokens: input.text.tokens,
+                suffixTargetHidden: hidden[0..., ..<length, 0...],
+                targetBoundaryHidden: continuation.targetBoundaryHidden,
+                positionDeltas: output?[mtpPositionDeltasKey], state: &drafterState)
+        else { return (state, nil) }
+
+        let boundary = hidden[0..., (length - 1) ..< length, 0...]
+        eval([boundary] + drafterState.cache.flatMap(\.state))
+        return (
+            state,
+            MTPDrafterContinuation(
+                state: drafterState, targetBoundaryHidden: boundary,
+                targetProcessedTokenCount: cache.processedTokenCount)
+        )
     }
 }
 
