@@ -602,6 +602,33 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         XCTAssertTrue(allClose(output.logits, direct.logits).item(Bool.self))
     }
 
+    /// Callers that skip the processor can hand `prepare` rank-1 tokens. They must give the
+    /// rank-2 logits, text-only and with an image.
+    func testPrepareTreatsRankOneTokensAsOneBatch() throws {
+        let model = try makeModel()
+        eval(model)
+        let ids = MLXArray([Int32(0), Int32(20), Int32(21)])
+        let page = LMInput.ProcessedImage(
+            pixels: zeros([1, 3, 1024, 1024]), frames: [THW(1, 1, 1)])
+
+        for image in [nil, page] {
+            func logits(_ tokens: MLXArray) throws -> MLXArray {
+                let result = try model.prepare(
+                    LMInput(text: .init(tokens: tokens), image: image),
+                    cache: try model.newCache(parameters: nil), state: nil, prefill: .init())
+                guard case .logits(let output) = result else {
+                    struct UnexpectedPrepareResult: Error {}
+                    throw UnexpectedPrepareResult()
+                }
+                return output.logits
+            }
+            let rank2 = try logits(ids.reshaped(1, 3))
+            let rank1 = try logits(ids)
+            XCTAssertEqual(rank1.shape, rank2.shape)
+            XCTAssertTrue(allClose(rank1, rank2).item(Bool.self), "image: \(image != nil)")
+        }
+    }
+
     func testModeContextHelpers() {
         XCTAssertEqual(
             DeepseekOCRProcessor.mode(from: DeepseekOCRProcessor.modeContext(.base)), .base)
