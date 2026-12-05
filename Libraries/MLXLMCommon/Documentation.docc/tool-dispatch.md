@@ -58,15 +58,22 @@ prefill, and the results prefill after the step as before, when:
 - the response format keeps tokens in the cache that the template does not
   render, as Harmony and Onyx do;
 - the conversation carries images, videos, or audio;
-- the session uses speculative decoding;
 - the KV cache can neither trim the prefilled tokens nor return to a
-  checkpoint before them.
+  checkpoint before them;
+- a stateful MTP drafter, such as Qwen 3.5's, does not conform to
+  ``PrefillableMTPDrafterModel``.
+
+Under speculative decoding the early prefill keeps the speculative state in
+step: it prefills the draft model's cache too, or prefills the state of an MTP
+drafter over the same tokens. The step that answers still speculates.
 
 If a later result changes the prefilled tokens after all, the next step
 rewinds them. A cache that cannot trim them, such as a rotating cache that has
 wrapped or the recurrent state of a hybrid model, returns to the checkpoint the
 session keeps before the step. So does a model that carries state with its
-cache, such as the M-RoPE positions of Qwen vision models.
+cache, such as the M-RoPE positions of Qwen vision models. A speculative
+session cannot return to a checkpoint, so unless every cache can trim the
+prefilled tokens, that step rebuilds its caches.
 
 An early prefill only saves time. If it fails, the step prefills the results
 after all.

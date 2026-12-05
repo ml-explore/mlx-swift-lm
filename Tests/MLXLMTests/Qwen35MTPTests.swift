@@ -465,6 +465,70 @@ struct Qwen35MTPMetalTests {
     }
 
     @Test
+    func testQwen35TextDrafterPrefillHandsTheResumeTheSameState() throws {
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(qwen35TextConfigJSON(mtpLayers: 1).utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+        let sampler = GenerateParameters(temperature: 0).sampler()
+        let promptHidden = MLXRandom.normal([1, 3, cfg.hiddenSize], key: MLXRandom.key(1))
+        let suffixHidden = MLXRandom.normal([1, 3, cfg.hiddenSize], key: MLXRandom.key(2))
+        let boundaryHidden = promptHidden[0..., 2 ..< 3, 0...]
+
+        func boundaryState() -> MTPDrafterState {
+            var state = drafter.makeState(parameters: nil)
+            drafter.prepareDrafterState(
+                target: target, promptTokens: MLXArray([Int32(1), 2, 3]).reshaped([1, 3]),
+                targetHidden: promptHidden, firstBonus: MLXArray([Int32(4)]),
+                positionDeltas: nil, state: &state, sampler: sampler)
+            _ = drafter.finalizeDrafterState(
+                target: target, targetBoundaryHidden: boundaryHidden,
+                targetProcessedTokenCount: 3, discardedTargetTokens: 0,
+                positionDeltas: nil, state: &state)
+            return state
+        }
+
+        // One response resumes over the whole suffix.
+        var resumed = boundaryState()
+        #expect(
+            drafter.resumeDrafterState(
+                target: target, suffixTokens: MLXArray([Int32(5), 6, 7]).reshaped([1, 3]),
+                suffixTargetHidden: suffixHidden, targetBoundaryHidden: boundaryHidden,
+                firstBonus: MLXArray([Int32(8)]), positionDeltas: nil,
+                state: &resumed, sampler: sampler))
+
+        // A prefill takes the first tokens, and the response resumes over the rest.
+        var prefilled = boundaryState()
+        #expect(
+            drafter.prefillDrafterState(
+                target: target, suffixTokens: MLXArray([Int32(5), 6]).reshaped([1, 2]),
+                suffixTargetHidden: suffixHidden[0..., ..<2, 0...],
+                targetBoundaryHidden: boundaryHidden, positionDeltas: nil, state: &prefilled))
+        #expect(prefilled.nextPosition == 4)
+        #expect(prefilled.seedToken == nil)
+        #expect(
+            drafter.resumeDrafterState(
+                target: target, suffixTokens: MLXArray([Int32(7)]).reshaped([1, 1]),
+                suffixTargetHidden: suffixHidden[0..., 2 ..< 3, 0...],
+                targetBoundaryHidden: suffixHidden[0..., 1 ..< 2, 0...],
+                firstBonus: MLXArray([Int32(8)]), positionDeltas: nil,
+                state: &prefilled, sampler: sampler))
+
+        #expect(prefilled.nextPosition == resumed.nextPosition)
+        #expect(prefilled.seedToken?.item(Int.self) == resumed.seedToken?.item(Int.self))
+        let pairs = zip(prefilled.cache.flatMap(\.state), resumed.cache.flatMap(\.state))
+        #expect(!pairs.map(\.0).isEmpty)
+        for (actual, expected) in pairs {
+            #expect(allClose(actual, expected, atol: 1e-5).item(Bool.self))
+        }
+        #expect(
+            allClose(
+                try #require(prefilled.seedHidden), try #require(resumed.seedHidden), atol: 1e-5
+            ).item(Bool.self))
+    }
+
+    @Test
     func testQwen35TextDrafterFinalizationAlsoDiscardsTargetLookahead() throws {
         let cfg = try JSONDecoder().decode(
             MLXLLM.Qwen35TextConfiguration.self,
@@ -592,6 +656,117 @@ struct Qwen35MTPMetalTests {
         #expect(forkSecond.info.cachedPromptTokenCount > 0)
         #expect((forkSecond.info.proposedDraftTokens ?? 0) > 0)
         #expect(forkSecond.info.passthroughReason == nil)
+    }
+
+    @Test
+    func testQwen35HybridChatSessionKeepsSpeculatingAfterAToolResultPrefill() async throws {
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(
+                qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                    .utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+
+        func answer(prefillingRome: Bool) async throws -> (
+            prefilled: Int, info: GenerateCompletionInfo, cache: [[Float]]
+        ) {
+            let tokenizer = ScriptedQwenToolTokenizer()
+            let processor = ScriptedQwenToolInputProcessor(tokenizer: tokenizer)
+            let session = ChatSession(
+                ModelContext(
+                    configuration: processor.configuration, model: target,
+                    processor: processor, tokenizer: tokenizer),
+                speculativeDecoding: try SpeculativeDecodingConfig(
+                    mtpDrafter: MTPDrafterContainer(
+                        context: MTPDrafterContext(
+                            configuration: processor.configuration, model: drafter)),
+                    blockSize: 2),
+                generateParameters: .init(
+                    maxTokens: ScriptedQwenToolTokenizer.callTokens, temperature: 0),
+                components: GenerationComponents { ConstantTokenProcessor(token: 4) },
+                tools: [qwenWeatherTool])
+            var calls: [ToolCall] = []
+            for try await generation in session.streamDetails(
+                to: "Weather in Rome and Paris?", images: [], videos: [])
+            {
+                if case .toolCall(let call) = generation { calls.append(call) }
+            }
+            #expect(calls.count == 2)
+            let rome = Chat.Message.tool("Rome is sunny", id: calls.first?.id, name: "get_weather")
+            let paris = Chat.Message.tool("Paris is sunny", id: calls.last?.id, name: "get_weather")
+            let prefilled = prefillingRome ? try await session.prefill(toolResults: [rome]) : 0
+            let reply = try await collectQwenChatDetails(session.streamDetails(to: [rome, paris]))
+            let cache = await session.withCache { cache -> [[Float]] in
+                (cache ?? []).flatMap { $0.state }.map { $0.asType(.float32).asArray(Float.self) }
+            }
+            return (prefilled, reply.info, try #require(cache))
+        }
+
+        let early = try await answer(prefillingRome: true)
+        let late = try await answer(prefillingRome: false)
+
+        #expect(early.prefilled > 0)
+        #expect(early.info.promptTokenCount == late.info.promptTokenCount - early.prefilled)
+        #expect(early.info.speculativeDecodingFallbackReason == nil)
+        #expect(early.info.passthroughReason == nil)
+        #expect((early.info.proposedDraftTokens ?? 0) > 0)
+        #expect((late.info.proposedDraftTokens ?? 0) > 0)
+        #expect(early.cache.map(\.count) == late.cache.map(\.count))
+        for (actual, expected) in zip(early.cache, late.cache) where actual.count == expected.count
+        {
+            #expect(
+                allClose(MLXArray(actual), MLXArray(expected), atol: gdnStateTolerance)
+                    .item(Bool.self))
+        }
+    }
+
+    @Test
+    func testQwen35HybridChatSessionKeepsSpeculatingAfterADispatchedResultPrefill() async throws {
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(
+                qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                    .utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+
+        func answeringStep(prefillsResults: Bool) async throws -> GenerateCompletionInfo {
+            let tokenizer = ScriptedQwenToolTokenizer()
+            let processor = ScriptedQwenToolInputProcessor(tokenizer: tokenizer)
+            var parameters = GenerateParameters(
+                maxTokens: ScriptedQwenToolTokenizer.callTokens, temperature: 0)
+            parameters.toolCallPolicy.dispatch = prefillsResults ? [.prefillResult] : []
+            let session = ChatSession(
+                ModelContext(
+                    configuration: processor.configuration, model: target,
+                    processor: processor, tokenizer: tokenizer),
+                speculativeDecoding: try SpeculativeDecodingConfig(
+                    mtpDrafter: MTPDrafterContainer(
+                        context: MTPDrafterContext(
+                            configuration: processor.configuration, model: drafter)),
+                    blockSize: 2),
+                generateParameters: parameters,
+                components: GenerationComponents { ConstantTokenProcessor(token: 4) },
+                tools: [qwenWeatherTool],
+                toolDispatch: { call in "\(call.function.arguments["city"] ?? .null) is sunny" })
+            var infos: [GenerateCompletionInfo] = []
+            for try await generation in session.streamDetails(
+                to: "Weather in Rome and Paris?", images: [], videos: [])
+            {
+                if case .info(let info) = generation { infos.append(info) }
+            }
+            #expect(infos.count == 2)
+            return try #require(infos.last)
+        }
+
+        let early = try await answeringStep(prefillsResults: true)
+        let late = try await answeringStep(prefillsResults: false)
+
+        #expect(early.cachedPromptTokenCount > late.cachedPromptTokenCount)
+        #expect(early.speculativeDecodingFallbackReason == nil)
+        #expect(early.passthroughReason == nil)
+        #expect((early.proposedDraftTokens ?? 0) > 0)
     }
 
     @Test
@@ -779,6 +954,96 @@ private struct ReversibleQwenMTPInputProcessor: UserInputProcessor {
     }
 }
 
+/// Writes two calls in a step that answers no tool, and renders each call as the
+/// tokens ``ConstantTokenProcessor`` makes the model generate, so a step that answers
+/// tools extends the cache exactly.
+private final class ScriptedQwenToolTokenizer: Tokenizer, @unchecked Sendable {
+    static let callTokens = 48
+    private let lock = NSLock()
+    private var answersTools = false
+    private let calls =
+        #"<tool_call>{"name": "get_weather", "arguments": {"city": "Rome"}}</tool_call>"#
+        + #"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#
+
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func encode(text: String, addSpecialTokens _: Bool) -> [Int] {
+        text.unicodeScalars.map { Int($0.value % 8) + 8 }
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens _: Bool) -> String {
+        let script = lock.withLock { answersTools } ? "Both are sunny." : calls
+        return String(script.prefix(min(tokenIds.count * 4, script.count)))
+    }
+
+    func convertTokenToId(_: String) -> Int? { nil }
+    func convertIdToToken(_: Int) -> String? { "x" }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools _: [[String: any Sendable]]?,
+        additionalContext _: [String: any Sendable]?
+    ) throws -> [Int] {
+        let roles = ["user": 1, "assistant": 2, "tool": 3]
+        var tokens: [Int] = []
+        for message in messages {
+            tokens.append(roles[message["role"] as? String ?? ""] ?? 0)
+            tokens +=
+                message["tool_calls"] == nil
+                ? encode(text: message["content"] as? String ?? "", addSpecialTokens: false)
+                : Array(repeating: 4, count: Self.callTokens)
+            tokens.append(5)
+        }
+        tokens.append(roles["assistant"] ?? 0)
+        lock.withLock { answersTools = messages.contains { $0["role"] as? String == "tool" } }
+        return tokens
+    }
+}
+
+private struct ScriptedQwenToolInputProcessor: UserInputProcessor {
+    let tokenizer: ScriptedQwenToolTokenizer
+    let configuration = ModelConfiguration(id: "tiny-qwen-mtp-tools", toolCallFormat: .json)
+
+    func prepare(input: UserInput) async throws -> LMInput {
+        LMInput(
+            tokens: MLXArray(
+                try tokenizer.applyChatTemplate(
+                    messages: DefaultMessageGenerator().generate(from: input),
+                    tools: input.tools, additionalContext: input.additionalContext)))
+    }
+}
+
+/// Makes the model generate `token` at every step.
+private struct ConstantTokenProcessor: LogitProcessor {
+    let token: Int
+
+    func prompt(_ prompt: MLXArray) {}
+
+    func process(logits: MLXArray) -> MLXArray {
+        let indices = MLXArray(0 ..< Int32(logits.dim(-1)))
+        return MLX.where(indices .== MLXArray(Int32(token)), logits, MLXArray(-Float.infinity))
+    }
+
+    func didSample(token: MLXArray) {}
+}
+
+private let qwenWeatherTool: ToolSpec = [
+    "type": "function",
+    "function": [
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "city": ["type": "string"] as [String: any Sendable]
+            ] as [String: any Sendable],
+            "required": ["city"],
+        ] as [String: any Sendable],
+    ] as [String: any Sendable],
+]
+
 private func collectQwenChatDetails(
     _ stream: AsyncThrowingStream<Generation, Error>
 ) async throws -> (text: String, info: GenerateCompletionInfo) {
@@ -874,13 +1139,15 @@ private func qwen35TextConfigJSON(
     mtpUseDedicatedEmbeddings: Bool = false,
     numExperts: Int = 0,
     hiddenSize: Int = 16,
-    vocabularySize: Int = 16
+    vocabularySize: Int = 16,
+    hiddenLayers: Int = 1,
+    fullAttentionInterval: Int = 1
 ) -> String {
     """
     {
       "model_type": "qwen3_5_text",
       "hidden_size": \(hiddenSize),
-      "num_hidden_layers": 1,
+      "num_hidden_layers": \(hiddenLayers),
       "intermediate_size": 32,
       "num_attention_heads": 2,
       "num_key_value_heads": 1,
@@ -897,7 +1164,7 @@ private func qwen35TextConfigJSON(
       "max_position_embeddings": 64,
       "tie_word_embeddings": true,
       "attention_bias": false,
-      "full_attention_interval": 1,
+      "full_attention_interval": \(fullAttentionInterval),
       "mtp_num_hidden_layers": \(mtpLayers),
       "mtp_use_dedicated_embeddings": \(mtpUseDedicatedEmbeddings),
       "num_experts": \(numExperts),

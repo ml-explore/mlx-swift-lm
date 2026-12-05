@@ -323,6 +323,33 @@ public protocol ResumableMTPDrafterModel: StatefulMTPDrafterModel {
     ) -> Bool
 }
 
+/// Optional capability for resumable MTP drafters that can follow a target prefill,
+/// which samples no token.
+///
+/// ``ChatSession/prefill(toolResults:)`` prefills tokens before the response that
+/// reads them. A drafter that conforms keeps its state in step, so that response
+/// still speculates. A resumable drafter that does not conform makes that prefill
+/// skip, so the response resumes it as before.
+public protocol PrefillableMTPDrafterModel: ResumableMTPDrafterModel {
+    /// Prefill drafter-owned state over tokens the target cache now holds.
+    ///
+    /// Unlike ``ResumableMTPDrafterModel/resumeDrafterState(target:suffixTokens:suffixTargetHidden:targetBoundaryHidden:firstBonus:positionDeltas:state:sampler:)``,
+    /// no token follows the suffix, so no round is primed: `state` ends at the
+    /// canonical boundary of the last suffix token, whose hidden state is the last
+    /// row of `suffixTargetHidden`.
+    ///
+    /// Return `false` when the private state cannot be proven to represent the new
+    /// target position. The caller then drops the MTP continuation.
+    func prefillDrafterState(
+        target: any LanguageModel,
+        suffixTokens: MLXArray,
+        suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool
+}
+
 /// Normalize a shifted drafter cache at a resumable target boundary.
 ///
 /// Shifted MTP drafters pair each input token with the target hidden state from

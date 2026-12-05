@@ -645,6 +645,35 @@ struct ChatSessionQwenTextMTPTests {
                 + restartInfo.generationTokenCount - (resumable ? 1 : 0))
     }
 
+    @Test("a tool-result prefill skips a drafter whose state it cannot keep in step")
+    func toolResultPrefillSkipsADrafterItCannotKeepInStep() async throws {
+        let tokenizer = TwoCallMTPTokenizer()
+        let processor = TwoCallMTPInputProcessor(tokenizer: tokenizer)
+        let session = ChatSession(
+            ModelContext(
+                configuration: processor.configuration, model: MTPStateEmittingTarget(),
+                processor: processor, tokenizer: tokenizer),
+            speculativeDecoding: try makeMTPConfiguration(model: QwenStyleMTPDrafter()),
+            generateParameters: .init(maxTokens: TwoCallMTPTokenizer.callTokens, temperature: 0),
+            tools: [twoCallWeatherTool])
+        var calls: [ToolCall] = []
+        for try await generation in session.streamDetails(
+            to: "Weather in Rome and Paris?", images: [], videos: [])
+        {
+            if case .toolCall(let call) = generation { calls.append(call) }
+        }
+        #expect(calls.count == 2)
+        let rome = Chat.Message.tool("Rome is sunny", id: calls.first?.id, name: "get_weather")
+        let paris = Chat.Message.tool("Paris is sunny", id: calls.last?.id, name: "get_weather")
+
+        let prefilled = try await session.prefill(toolResults: [rome])
+        let answer = try await collect(session.streamDetails(to: [rome, paris]))
+
+        #expect(prefilled == 0)
+        #expect(answer.info.speculativeDecodingFallbackReason == nil)
+        #expect((answer.info.proposedDraftTokens ?? 0) > 0)
+    }
+
     private func makeModelContext(probe: MTPStagingProbe? = nil) -> ModelContext {
         let tokenizer = DeterministicMTPTokenizer()
         let processor = DeterministicMTPInputProcessor(tokenizer: tokenizer)
@@ -945,6 +974,82 @@ private struct ToolRestartMTPInputProcessor: UserInputProcessor {
         return LMInput(tokens: MLXArray(tokens))
     }
 }
+
+/// Writes two calls in a step that answers no tool, and renders each call as the
+/// token-4 values ``MTPStateEmittingTarget`` generates, so a step that answers tools
+/// extends the cache exactly.
+private final class TwoCallMTPTokenizer: Tokenizer, @unchecked Sendable {
+    static let callTokens = 48
+    private let lock = NSLock()
+    private var answersTools = false
+    private let calls =
+        #"<tool_call>{"name": "get_weather", "arguments": {"city": "Rome"}}</tool_call>"#
+        + #"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#
+
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func encode(text: String, addSpecialTokens _: Bool) -> [Int] {
+        Array(repeating: 7, count: text.unicodeScalars.count)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens _: Bool) -> String {
+        let script = lock.withLock { answersTools } ? "Both are sunny." : calls
+        return String(script.prefix(min(tokenIds.count * 4, script.count)))
+    }
+
+    func convertTokenToId(_: String) -> Int? { nil }
+    func convertIdToToken(_: Int) -> String? { "x" }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools _: [[String: any Sendable]]?,
+        additionalContext _: [String: any Sendable]?
+    ) throws -> [Int] {
+        let roles = ["user": 1, "assistant": 9, "tool": 5]
+        var tokens: [Int] = []
+        for message in messages {
+            tokens.append(roles[message["role"] as? String ?? ""] ?? 6)
+            tokens +=
+                message["tool_calls"] == nil
+                ? encode(text: message["content"] as? String ?? "", addSpecialTokens: false)
+                : Array(repeating: 4, count: Self.callTokens)
+            tokens.append(8)
+        }
+        tokens.append(9)
+        lock.withLock { answersTools = messages.contains { $0["role"] as? String == "tool" } }
+        return tokens
+    }
+}
+
+private struct TwoCallMTPInputProcessor: UserInputProcessor {
+    let tokenizer: TwoCallMTPTokenizer
+    let configuration = ModelConfiguration(id: "qwen-mtp-two-calls-test", toolCallFormat: .json)
+
+    func prepare(input: UserInput) async throws -> LMInput {
+        LMInput(
+            tokens: MLXArray(
+                try tokenizer.applyChatTemplate(
+                    messages: DefaultMessageGenerator().generate(from: input),
+                    tools: input.tools, additionalContext: input.additionalContext)))
+    }
+}
+
+private let twoCallWeatherTool: ToolSpec = [
+    "type": "function",
+    "function": [
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "city": ["type": "string"] as [String: any Sendable]
+            ] as [String: any Sendable],
+            "required": ["city"],
+        ] as [String: any Sendable],
+    ] as [String: any Sendable],
+]
 
 /// Deterministic attention-only target that publishes the same MTP state shape
 /// used by Qwen text models, while keeping this ChatSession test lightweight.

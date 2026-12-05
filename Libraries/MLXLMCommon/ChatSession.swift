@@ -331,12 +331,20 @@ public final class ChatSession {
         /// decides as a response does, so the response that follows only appends. Media
         /// skips it, and so do results that answer every call.
         ///
-        /// - Parameter render: renders messages that follow the leading messages.
+        /// Under speculative decoding it keeps `speculation` in step with `cache`, so the
+        /// response still speculates. A response cannot return a speculative cache to a
+        /// checkpoint, so one that receives other results rebuilds it unless every cache
+        /// can trim them.
+        ///
+        /// - Parameters:
+        ///   - speculation: what the prefill keeps in step with `cache`
+        ///   - render: renders messages that follow the leading messages.
         /// - Returns: the number of tokens prefilled.
         @discardableResult
         mutating func prefill(
             _ results: [Chat.Message],
             into cache: KVCacheStorage, state: inout LMOutput.State?,
+            speculation: inout Speculation,
             model: any LanguageModel, parameters: PrefillParameters,
             policy: PromptCacheReusePolicy, format: ToolCallFormat?,
             render: ([Chat.Message]) async throws -> LMInput
@@ -360,6 +368,8 @@ public final class ChatSession {
             ).prefix { $0 == $1 }.map(\.0)
 
             let checkpoint = checkpoints.longest(prefixing: stable)
+            let draft: KVCacheStorage? =
+                if case .draft(_, let cache) = speculation { cache } else { nil }
             let decision = policy.decide(
                 turn: PromptCacheTurn(
                     promptTokens: stable,
@@ -367,12 +377,15 @@ public final class ChatSession {
                     isToolResultContinuation: transcriptBuiltCache,
                     previousGenerationUncommittedTokens: uncommittedTokens,
                     structuredToolCallCount: format?.promptCacheStructuredToolCallCount(
-                        in: messages)),
+                        in: messages),
+                    usesSpeculativeDecoding: speculation.capability != nil),
                 cache: PromptCacheState(
                     cachedTokens: cachedTokens,
                     processedTokenCount: cache.processedTokenCount,
                     mainCacheIsAligned: cache.processedTokenCount == cachedTokens.count,
-                    maxTrimCount: cache.cache.map(\.maxTrimCount).min() ?? 0,
+                    speculativeReuseCapability: speculation.capability ?? .unavailable,
+                    maxTrimCount: (cache.cache + (draft?.cache ?? [])).map(\.maxTrimCount)
+                        .min() ?? 0,
                     checkpointLength: checkpoint?.tokens.count))
 
             let start: Int
@@ -382,7 +395,11 @@ public final class ChatSession {
             case .appendSuffix(let suffixStart, let represented) where represented == stable:
                 start = suffixStart
             case .trimToCommonPrefix(let length, let trimCount):
-                guard cache.trim(trimCount) == trimCount, cache.processedTokenCount == length
+                guard cache.trim(trimCount) == trimCount, cache.processedTokenCount == length,
+                    draft.map({
+                        $0.trim(trimCount) == trimCount && $0.processedTokenCount == length
+                    })
+                        ?? true
                 else {
                     // A partial trim leaves no ledger; the response rebuilds.
                     cachedTokens.removeAll()
@@ -408,21 +425,51 @@ public final class ChatSession {
 
             // If the next result changes these tokens after all, the response must be
             // able to return to `start`: to a checkpoint, or by a trim, which does not
-            // return carried model state.
+            // return carried model state. A draft cache must trim them in any case, so a
+            // cancelled prefill can leave it where the main cache stops.
             let suffix = Array(stable[start...])
             guard !suffix.isEmpty,
-                checkpoints.longest(prefixing: stable) != nil
+                draft?.cache.allSatisfy({ $0.isTrimmable(after: suffix.count) }) ?? true,
+                speculation.capability != nil || checkpoints.longest(prefixing: stable) != nil
                     || (state == nil
                         && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
             else { return 0 }
 
             var parameters = parameters
             parameters.progress = nil
-            cachedTokens.removeAll()
-            state = try model.prefill(
-                LMInput(tokens: MLXArray(suffix)), into: cache, state: state,
-                parameters: parameters)
-            eval(cache.cache)
+            let input = LMInput(tokens: MLXArray(suffix))
+            do {
+                switch speculation {
+                case .off:
+                    state = try model.prefill(
+                        input, into: cache, state: state, parameters: parameters)
+                case .draft(let draftModel, let draft):
+                    // The draft goes first: it can trim back to where the main cache stops.
+                    _ = try draftModel.prefill(
+                        input, into: draft, state: nil, parameters: parameters)
+                    state = try model.prefill(
+                        input, into: cache, state: state, parameters: parameters)
+                case .drafter(let drafter, let continuation):
+                    let prefilled = try model.prefill(
+                        input, into: cache, state: state, drafter: drafter,
+                        continuation: continuation, parameters: parameters)
+                    state = prefilled.state
+                    // A continuation the drafter refused no longer matches the main cache.
+                    if let continuation = prefilled.continuation {
+                        speculation = .drafter(drafter, continuation)
+                    }
+                }
+            } catch {
+                // A cancelled prefill stops between chunks; the response continues after them.
+                cache.commitWrittenPositions()
+                if let draft {
+                    draft.commitWrittenPositions()
+                    draft.trim(draft.processedTokenCount - cache.processedTokenCount)
+                }
+                cachedTokens = Array(stable.prefix(cache.processedTokenCount))
+                throw error
+            }
+            eval(cache.cache + (draft?.cache ?? []))
             cachedTokens = stable
             return suffix.count
         }
@@ -483,6 +530,64 @@ public final class ChatSession {
             }
             if let info = item.info {
                 stopReason = info.stopReason
+            }
+        }
+    }
+
+    /// What a tool-result prefill keeps in step with the main cache, so the response that
+    /// follows still speculates.
+    ///
+    /// A draft cache here holds what the main cache holds, and a continuation resumes where
+    /// it ends, so a prefill can take them both forward with the main cache.
+    private enum Speculation {
+        /// Nothing: the response reads the main cache alone, or rebuilds what it speculates with.
+        case off
+        /// A draft model, whose cache takes the same tokens.
+        case draft(any LanguageModel, KVCacheStorage)
+        /// A drafter, whose state follows the tokens through their hidden states.
+        case drafter(any PrefillableMTPDrafterModel, MTPDrafterContinuation)
+
+        /// What `decoding` keeps beside `main`, or `nil` when a prefill would take a
+        /// response's speculation away.
+        init?(
+            _ decoding: SpeculativeDecodingConfig?, temperature: Float, main: KVCacheStorage,
+            draft: KVCacheStorage?, draftModel: SerialAccessContainer<ModelContainer?>,
+            continuation: MTPDrafterContinuation?
+        ) async {
+            switch decoding?.strategy {
+            case nil:
+                self = .off
+            case .draftModel:
+                // A response rebuilds a draft cache that is missing or out of step.
+                guard let draft, draft.processedTokenCount == main.processedTokenCount,
+                    let container = await draftModel.read({ $0 })
+                else {
+                    self = .off
+                    return
+                }
+                self = .draft(await container.perform { SendableBox($0.model) }.consume(), draft)
+            case .mtp(let container, _):
+                let drafter = await container.perform { SendableBox($0.model) }.consume()
+                // A response resumes a drafter's state only where the main cache ends.
+                guard drafter is any ResumableMTPDrafterModel,
+                    !drafter.requiresGreedySampling || temperature == 0,
+                    let continuation,
+                    continuation.targetProcessedTokenCount == main.processedTokenCount
+                else {
+                    self = .off
+                    return
+                }
+                guard let drafter = drafter as? any PrefillableMTPDrafterModel else { return nil }
+                self = .drafter(drafter, continuation)
+            }
+        }
+
+        /// What the response reuses beside the main cache, or `nil` when it does not speculate.
+        var capability: SpeculativeCacheReuseCapability? {
+            switch self {
+            case .off: nil
+            case .draft: .reusable
+            case .drafter: .appendOnly
             }
         }
     }
@@ -1511,6 +1616,11 @@ public final class ChatSession {
                         var recordedStep = false
                         var finishedStep = false
                         defer {
+                            if !recordedStep {
+                                // A step that stopped in its prefill keeps the chunks it wrote.
+                                kvCache.commitWrittenPositions()
+                                draftKVCache?.commitWrittenPositions()
+                            }
                             if !recordedStep, let messageCheckpoint {
                                 conversation?.messages.removeSubrange(messageCheckpoint...)
                                 conversation?.messages.append(contentsOf: committedToolResults)
@@ -2311,13 +2421,18 @@ public final class ChatSession {
                                 dispatchedResults.append(result)
                                 if generateParameters.toolCallPolicy.dispatch.contains(
                                     .prefillResult),
-                                    speculativeDecoding == nil, draftKVCache == nil
+                                    var speculation = await Speculation(
+                                        speculativeDecoding,
+                                        temperature: generateParameters.temperature,
+                                        main: kvCache, draft: draftKVCache,
+                                        draftModel: loadedDraftModel,
+                                        continuation: mtpDrafterContinuation)
                                 {
                                     needsExecutionFence = true
                                     // Only a saving: if it fails, the next step prefills the results.
                                     _ = try? await conversation?.prefill(
                                         dispatchedResults, into: kvCache, state: &lmState,
-                                        model: model,
+                                        speculation: &speculation, model: model,
                                         parameters: generateParameters.prefill,
                                         policy: promptCachePolicy,
                                         format: modelConfiguration.toolCallFormat
@@ -2327,6 +2442,9 @@ public final class ChatSession {
                                                 chat: leadingMessages + messages,
                                                 processing: processing, tools: tools,
                                                 additionalContext: additionalContext))
+                                    }
+                                    if case .drafter(_, let continuation) = speculation {
+                                        mtpDrafterContinuation = continuation
                                     }
                                 }
                             }
@@ -2456,22 +2574,32 @@ public final class ChatSession {
     /// rest. Send that response the same result messages.
     ///
     /// It prefills nothing when that is not safe: the conversation carries media, the
-    /// session uses speculative decoding, the response format keeps tokens the chat
-    /// template does not render, or the cache can neither trim the tokens nor return to
-    /// a checkpoint before them. It also prefills nothing when `results` answer every
-    /// call. A response in progress finishes first. See <doc:tool-dispatch>.
+    /// response format keeps tokens the chat template does not render, or the cache can
+    /// neither trim the tokens nor return to a checkpoint before them. It also prefills
+    /// nothing when `results` answer every call. A response in progress finishes first.
+    /// See <doc:tool-dispatch>.
+    ///
+    /// Under speculative decoding it also prefills the draft model's cache, or the state of
+    /// an MTP drafter, so the response still speculates. A stateful MTP drafter
+    /// must conform to ``PrefillableMTPDrafterModel``. A response cannot return a speculative
+    /// cache to a checkpoint, so one that receives other results rebuilds it unless every
+    /// cache can trim them.
+    ///
+    /// Cancelling the task stops the prefill between chunks and throws `CancellationError`.
+    /// The chunks it completed stay in the cache, so the next response does not prefill them.
     ///
     /// - Returns: the number of tokens prefilled.
     @discardableResult
     public nonisolated(nonsending) func prefill(
         toolResults results: [Chat.Message]
     ) async throws -> Int {
-        guard speculativeDecoding == nil else { return 0 }
         let results = SendableBox(results)
         return try await cache.update {
-            [model, instructions, processing, tools, additionalContext, generateParameters]
-            cache in
-            guard case .kvcache(var stored) = cache, stored.draft == nil,
+            [
+                model, instructions, processing, tools, additionalContext, generateParameters,
+                speculativeDecoding, loadedDraftModel
+            ] cache in
+            guard case .kvcache(var stored) = cache,
                 stored.main.plan == (try generateParameters.kvCachePlan())
             else { return 0 }
 
@@ -2480,12 +2608,24 @@ public final class ChatSession {
             let processor = await model.processor
             let languageModel = await model.perform { SendableBox($0.model) }.consume()
             let leadingMessages: [Chat.Message] = instructions.map { [.system($0)] } ?? []
+            guard
+                var speculation = await Speculation(
+                    speculativeDecoding, temperature: generateParameters.temperature,
+                    main: stored.main, draft: stored.draft, draftModel: loadedDraftModel,
+                    continuation: stored.mtpDrafterContinuation)
+            else { return 0 }
             // Wait for queued work on the cache before releasing it, as a response does.
             let executionStream = StreamOrDevice.default.stream
             defer { executionStream.synchronize() }
-            defer { cache = .kvcache(stored) }
+            defer {
+                if case .drafter(_, let continuation) = speculation {
+                    stored.mtpDrafterContinuation = continuation
+                }
+                cache = .kvcache(stored)
+            }
             return try await stored.conversation?.prefill(
                 results.consume(), into: stored.main, state: &stored.state,
+                speculation: &speculation,
                 model: languageModel, parameters: generateParameters.prefill,
                 policy: PromptCacheReusePolicy(
                     protocolRules: configuration.toolCallFormat?
