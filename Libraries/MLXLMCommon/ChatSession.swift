@@ -418,10 +418,16 @@ public final class ChatSession {
 
             var parameters = parameters
             parameters.progress = nil
-            cachedTokens.removeAll()
-            state = try model.prefill(
-                LMInput(tokens: MLXArray(suffix)), into: cache, state: state,
-                parameters: parameters)
+            do {
+                state = try model.prefill(
+                    LMInput(tokens: MLXArray(suffix)), into: cache, state: state,
+                    parameters: parameters)
+            } catch {
+                // A cancelled prefill stops between chunks; the response continues after them.
+                cache.commitWrittenPositions()
+                cachedTokens = Array(stable.prefix(cache.processedTokenCount))
+                throw error
+            }
             eval(cache.cache)
             cachedTokens = stable
             return suffix.count
@@ -1511,6 +1517,11 @@ public final class ChatSession {
                         var recordedStep = false
                         var finishedStep = false
                         defer {
+                            if !recordedStep {
+                                // A step that stopped in its prefill keeps the chunks it wrote.
+                                kvCache.commitWrittenPositions()
+                                draftKVCache?.commitWrittenPositions()
+                            }
                             if !recordedStep, let messageCheckpoint {
                                 conversation?.messages.removeSubrange(messageCheckpoint...)
                                 conversation?.messages.append(contentsOf: committedToolResults)
@@ -2460,6 +2471,9 @@ public final class ChatSession {
     /// template does not render, or the cache can neither trim the tokens nor return to
     /// a checkpoint before them. It also prefills nothing when `results` answer every
     /// call. A response in progress finishes first. See <doc:tool-dispatch>.
+    ///
+    /// Cancelling the task stops the prefill between chunks and throws `CancellationError`.
+    /// The chunks it completed stay in the cache, so the next response does not prefill them.
     ///
     /// - Returns: the number of tokens prefilled.
     @discardableResult
