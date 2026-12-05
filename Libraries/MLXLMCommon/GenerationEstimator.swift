@@ -454,7 +454,7 @@ extension GenerationEstimator.Cache {
 extension KVCacheLeaf {
     fileprivate var strategy: KVCacheStrategyIdentifier? {
         switch kind {
-        case .simple, .rotating: .fullPrecision
+        case .simple, .rotating, .ringSliding: .fullPrecision
         case .affine: .affine
         case .turboQuant: .turboQuant
         case .varianceNormalized: .varianceNormalized

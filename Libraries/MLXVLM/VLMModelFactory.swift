@@ -374,13 +374,15 @@ public final class VLMModelFactory: GenericModelFactory {
         typeRegistry: ModelTypeRegistry<LanguageModel>, processorRegistry: ProcessorTypeRegistry,
         modelRegistry: AbstractModelRegistry,
         conventionsRegistry: ChatConventionsRegistry = .shared,
-        processorLoadingRegistry: VLMProcessorLoadingRegistry = .shared
+        processorLoadingRegistry: VLMProcessorLoadingRegistry = .shared,
+        honorOrigModelType: Bool = VLMModelFactory.defaultHonorOrigModelType
     ) {
         self.typeRegistry = typeRegistry
         self.processorRegistry = processorRegistry
         self.modelRegistry = modelRegistry
         self.conventionsRegistry = conventionsRegistry
         self.processorLoadingRegistry = processorLoadingRegistry
+        self.honorOrigModelType = honorOrigModelType
     }
 
     /// Shared instance with default behavior.
@@ -401,8 +403,25 @@ public final class VLMModelFactory: GenericModelFactory {
     /// by the model itself, e.g. DeepSeek-R1
     public let conventionsRegistry: ChatConventionsRegistry
 
+    /// Default remap policy: honor a pack's `_orig_model_type`.
+    ///
+    /// A pack whose native architecture is unknown to older loaders may ship a
+    /// substitute `model_type` and record the native type in `_orig_model_type`.
+    /// When the type registry has a creator for the native type it is the
+    /// better fit, so honoring it is the default; a native type the registry
+    /// cannot build falls back to `model_type`. Pass `false` to always load
+    /// through `model_type`.
+    public static let defaultHonorOrigModelType = true
+
     /// resolvers for processor metadata that is absent or incorrect in a checkpoint
     public let processorLoadingRegistry: VLMProcessorLoadingRegistry
+
+    /// Whether loads honor a checkpoint's `_orig_model_type` remap.
+    ///
+    /// The value is immutable per factory, so callers that need the
+    /// `model_type` path can create a separate factory with `false` without
+    /// mutable process-global state.
+    public let honorOrigModelType: Bool
 
     /// Returns the model's LoRA metadata without loading checkpoint weights or a processor.
     ///
@@ -434,10 +453,24 @@ public final class VLMModelFactory: GenericModelFactory {
                 configurationURL.lastPathComponent, configuration.name, error)
         }
 
+        // Try the pack's `_orig_model_type` first when this factory honors it;
+        // when the registry has no creator for that type, the pack's `model_type`
+        // is the loadable shim. `modelType` ends up as the key that built the
+        // model so processor resolution sees the same architecture.
+        var modelType = baseConfig.resolvedModelType(honorOrigModelType: honorOrigModelType)
+
         let model: LanguageModel
         do {
-            model = try await typeRegistry.createModel(
-                configuration: configData, modelType: baseConfig.modelType)
+            do {
+                model = try await typeRegistry.createModel(
+                    configuration: configData, modelType: modelType)
+            } catch ModelFactoryError.unsupportedModelType(let unsupported)
+                where unsupported == modelType && modelType != baseConfig.modelType
+            {
+                modelType = baseConfig.modelType
+                model = try await typeRegistry.createModel(
+                    configuration: configData, modelType: modelType)
+            }
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -494,7 +527,7 @@ public final class VLMModelFactory: GenericModelFactory {
         // but the config file is small and model loading is not a high-concurrency path.
         let processorLoadingContext = VLMProcessorLoadingContext(
             modelId: configuration.name,
-            modelType: baseConfig.modelType,
+            modelType: modelType,
             configurationData: configData)
         async let tokenizerTask = tokenizerLoader.load(
             from: configuration.tokenizerDirectory)
