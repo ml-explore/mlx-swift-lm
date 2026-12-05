@@ -1253,7 +1253,11 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             : (router.ready(for: gate) ?? gate)(x.asType(.float32))
         let indices: MLXArray
         let topLogits: MLXArray
-        if Device.defaultDevice().deviceType == .gpu, supportsFusedRouterTopK(logits, k: topK) {
+        // A few tokens take the fused top-k row by row, as one token does.
+        let experts = logits.dim(-1)
+        if Device.defaultDevice().deviceType == .gpu, logits.size / experts <= qwen4ExpKernelRows,
+            experts <= maxFusedRouterExperts, topK <= experts
+        {
             (indices, topLogits) = fusedRouterTopK(
                 selection: logits, values: logits, k: topK, normalize: false,
                 order: .descending)
