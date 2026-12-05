@@ -338,14 +338,94 @@ final class Qwen4ExpTests: XCTestCase {
             to: loaded)
         assertSame(flattened(loaded), weights, "per-layer quantization")
 
-        let inject = try XCTUnwrap(
-            checkpoint.keys.first { $0.hasSuffix("block_inject_weight.scales") })
-        var conflicting = settings
-        conflicting.perLayerQuantization[String(inject.dropLast(".scales".count))] =
-            .quantize(tables)
-        XCTAssertThrowsError(
-            try Qwen4ExpModel(try configuration()).prepareCheckpoint(
-                ModelCheckpoint(weights: checkpoint, perLayerQuantization: conflicting)))
+        // A conversion that leaves one block inject unquantized keeps it as its own layer.
+        let inject = String(
+            try XCTUnwrap(checkpoint.keys.first { $0.hasSuffix("block_inject_weight.scales") })
+                .dropLast(".scales".count))
+        var apart = checkpoint
+        apart[inject + ".weight"] = dequantized(
+            try XCTUnwrap(apart[inject + ".weight"]),
+            scales: try XCTUnwrap(apart.removeValue(forKey: inject + ".scales")),
+            biases: apart.removeValue(forKey: inject + ".biases"), groupSize: 32, bits: 8)
+        var apartSettings = settings
+        apartSettings.perLayerQuantization[inject] = .skip
+        let separate = Qwen4ExpModel(try configuration())
+        try applyCheckpoint(
+            try separate.prepareCheckpoint(
+                ModelCheckpoint(weights: apart, perLayerQuantization: apartSettings)),
+            to: separate)
+        let parameters = flattened(separate)
+        let path = inject.replacingOccurrences(of: "language_model.model.", with: "model.")
+        XCTAssertEqual(parameters[path + ".weight"]?.dtype, .float32)
+        XCTAssertNil(parameters[path + ".scales"])
+        // The same weights, through a dense instead of a quantized matmul.
+        XCTAssertTrue(
+            allClose(
+                separate(referenceTokens, cache: nil), model(referenceTokens, cache: nil),
+                rtol: 1e-3, atol: 1e-3
+            ).item(Bool.self))
+    }
+
+    /// The FP8 checkpoint stores each expert in FP8 with one scale per 128 x 128 block, and the
+    /// n-gram tables in FP8 with one shared scale.
+    func testSanitizeLoadsFP8Checkpoint() throws {
+        let model = try referenceModel()
+        var expected = flattened(model)
+        var checkpoint = expected
+        for (name, value) in expected where name.contains(".switch_mlp.") {
+            let match = try XCTUnwrap(
+                name.wholeMatch(of: /(.*\.mlp)\.switch_mlp\.(\w+)\.weight/))
+            checkpoint[name] = nil
+            var experts = [MLXArray]()
+            for e in 0 ..< value.dim(0) {
+                let stored = toFP8(value[e] / 2)
+                let key = "\(match.1).experts.\(e).\(match.2)"
+                checkpoint[key + ".weight"] = stored
+                checkpoint[key + ".weight_scale_inv"] = MLXArray.full(
+                    [(value.dim(1) + 127) / 128, (value.dim(2) + 127) / 128],
+                    values: MLXArray(Float(2)))
+                experts.append((fromFP8(stored, dtype: .bfloat16) * Float(2)).asType(.bfloat16))
+            }
+            expected[name] = stacked(experts)
+        }
+        let scale = MLXArray([Float(0.5)])
+        for (name, value) in expected
+        where name.contains(".ngram_embedding.") && name.hasSuffix(".weight") {
+            let stored = toFP8(value / scale)
+            checkpoint[name] = stored
+            expected[name] = fromFP8(stored, dtype: .float32) * scale
+            let prefix = name.components(separatedBy: ".ngram_embedding.")[0]
+            checkpoint[prefix + ".ngram_embedding.weight_scale"] = scale
+        }
+        assertSame(try model.sanitize(weights: checkpoint), expected, "fp8")
+    }
+
+    /// The shared n-gram scale of an oQ checkpoint scales the quantized tables' scales and
+    /// biases.
+    func testSharedNGramScaleScalesQuantizedTables() throws {
+        let model = try referenceModel()
+        quantize(model: model, groupSize: 32, bits: 4) { _, module in
+            guard module is Quantizable,
+                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
+            else { return false }
+            return weight.1.dim(-1) % 32 == 0
+        }
+        let weights = flattened(model)
+        var checkpoint = try checkpointLayout(
+            weights, lowrank: model.configuration.hcLowrank, prefix: "language_model.model.",
+            raw: true, shard: "shards.")
+        for key in checkpoint.keys
+        where key.contains(".ngram_embedding.shards.")
+            && (key.hasSuffix(".scales") || key.hasSuffix(".biases"))
+        {
+            checkpoint[key] = checkpoint[key]! / 2
+        }
+        for layer in [0, 1] {
+            checkpoint[
+                "language_model.model.layers.\(layer).ple.ple_embedding.ngram_embedding.weight_scale"
+            ] = MLXArray([Float(2)])
+        }
+        assertSame(try model.sanitize(weights: checkpoint), weights, "shared n-gram scale")
     }
 
     /// The bf16 HF checkpoint also stores torch convolutions and fused experts, and

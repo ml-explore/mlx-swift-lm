@@ -1,7 +1,8 @@
 // Copyright © 2026 Apple Inc.
 //
 // Port of https://github.com/ml-explore/mlx-lm/blob/c4c9c762cc797fd979fc98645f5db5112753bbe9/mlx_lm/models/qwen4_exp.py
-// The (t, h, w) positions of image prompts follow ml-explore/mlx-lm#2141 (9e1accb7).
+// The (t, h, w) positions of image prompts, the FP8 checkpoints and the shared n-gram weight
+// scale follow ml-explore/mlx-lm#2141 (9e1accb7).
 //
 // Qwen3.8-Flash-Next and Qwen4 MoE: qwen3_next with QSA sparse attention,
 // hyper-connections and an n-gram embedding (PLE).
@@ -1504,6 +1505,17 @@ private final class Qwen4ExpGatedResidual: Module {
         return (updated, mixed, newInject)
     }
 
+    /// Keep the checkpoint's block inject as its own layer, for a checkpoint that quantizes it
+    /// apart from the mix down projection.
+    func keepInjectApart() throws {
+        guard useCombine, blockInjectWeight == nil else { return }
+        try update(
+            modules: ModuleChildren(values: [
+                "input_mix_weight_down": .value(Linear(hc * d, lowrank, bias: false)),
+                "block_inject_weight": .value(Linear(hc * d, hc, bias: false)),
+            ]), verify: [])
+    }
+
     /// Add `x` to every stream of `hyper`, scaled per stream by `2 * sigmoid(inject / hc)`.
     func injectResidual(_ hyper: MLXArray, _ x: MLXArray, _ inject: MLXArray) -> MLXArray {
         let prefix = Array(x.shape.dropLast())
@@ -2181,8 +2193,11 @@ extension Qwen4ExpModelInner {
         }
 
         var checkpoint = try checkpoint.mapNames { Self.checkpointName($0, vision: vision) }
-        var weights = filterLMHeadWeights(
-            from: checkpoint.weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
+        var weights = qwen4ExpSwitchExperts(
+            qwen4ExpDecodingFP8(
+                filterLMHeadWeights(
+                    from: checkpoint.weights,
+                    tiedWordEmbeddings: configuration.tieWordEmbeddings)))
 
         for key in weights.keys.sorted() {
             let value = weights[key]!
@@ -2191,22 +2206,6 @@ extension Qwen4ExpModelInner {
             if Self.ngramConstants.contains(where: { key.hasSuffix($0) }) {
                 try checkNGramConstant(key, value: value)
                 weights[key] = nil
-                continue
-            }
-
-            // The experts stack as (E, out, in); gate_up_proj holds gate, then up.
-            if key.hasSuffix("mlp.experts.gate_up_proj") {
-                let base = key.dropLast("experts.gate_up_proj".count)
-                let mid = value.dim(-2) / 2
-                weights[key] = nil
-                weights["\(base)switch_mlp.gate_proj.weight"] = value[.ellipsis, ..<mid, 0...]
-                weights["\(base)switch_mlp.up_proj.weight"] = value[.ellipsis, mid..., 0...]
-                continue
-            }
-            if key.hasSuffix("mlp.experts.down_proj") {
-                let base = key.dropLast("experts.down_proj".count)
-                weights[key] = nil
-                weights["\(base)switch_mlp.down_proj.weight"] = value
                 continue
             }
 
@@ -2224,8 +2223,13 @@ extension Qwen4ExpModelInner {
             let prefix = key.dropLast("block_inject_weight.weight".count)
             let down = "\(prefix)input_mix_weight_down"
             let inject = "\(prefix)block_inject_weight"
-            try Self.moveQuantization(&checkpoint, from: [down, inject], to: [down])
-            Self.mergeLinears(&weights, [down, inject], target: down)
+            if Self.quantizedAlike(checkpoint, weights, [down, inject]) {
+                try Self.moveQuantization(&checkpoint, from: [down, inject], to: [down])
+                Self.mergeLinears(&weights, [down, inject], target: down)
+            } else {
+                // Quantized apart, as some conversions do: the inject stays its own layer.
+                try hyperConnection(at: prefix).keepInjectApart()
+            }
         }
 
         // The checkpoint has equal row shards; the model keeps one table per head.
@@ -2339,6 +2343,30 @@ extension Qwen4ExpModelInner {
         checkpoint.perLayerQuantization = settings
     }
 
+    /// Whether the layers `parts` are stored with the same quantization, so they can be merged.
+    private static func quantizedAlike(
+        _ checkpoint: ModelCheckpoint, _ weights: [String: MLXArray], _ parts: [String]
+    ) -> Bool {
+        let quantized = parts.map { weights["\($0).scales"] != nil }
+        let settings = parts.map { checkpoint.perLayerQuantization?.quantization(layer: $0) }
+        return Set(quantized).count == 1 && settings.allSatisfy { $0 == settings[0] }
+    }
+
+    /// The hyper-connection a checkpoint name prefix such as `model.layers.3.attn_hyper_connection.`
+    /// names.
+    private func hyperConnection(at prefix: Substring) throws -> Qwen4ExpGatedResidual {
+        guard
+            let match = prefix.wholeMatch(
+                of: /model\.layers\.(\d+)\.(attn|mlp)_hyper_connection\./),
+            let index = Int(match.1), layers.indices.contains(index)
+        else {
+            throw ModelFactoryError.invalidConfiguration(
+                "qwen4_exp: \(prefix)block_inject_weight is not in a decoder layer")
+        }
+        let layer = layers[index]
+        return match.2 == "attn" ? layer.attnHyperConnection : layer.mlpHyperConnection
+    }
+
     /// Concatenate the layers `parts` into `target` along the output axis, with their
     /// scales and biases when quantized.
     private static func mergeLinears(
@@ -2386,6 +2414,80 @@ package protocol Qwen4ExpMTPTarget: LanguageModel {
 }
 
 /// Throws unless `target` has the streams and the vocabulary of the head's `configuration`.
+/// `weights` with FP8 weights in bfloat16: the blocks scaled by `weight_scale_inv`, and the
+/// n-gram tables by their shared `weight_scale`, which also scales quantized tables.
+private func qwen4ExpDecodingFP8(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+    var weights = weights
+    for key in weights.keys.sorted() where key.hasSuffix(".weight_scale_inv") {
+        let name = String(key.dropLast("_scale_inv".count))
+        let scaleInv = weights.removeValue(forKey: key)!
+        if let weight = weights[name] {
+            weights[name] = qwen4ExpDequantizedFP8(weight, scaleInv: scaleInv)
+        }
+    }
+    for key in weights.keys.sorted() where key.hasSuffix("ngram_embedding.weight_scale") {
+        let prefix = key.dropLast("weight_scale".count)
+        let scale = weights.removeValue(forKey: key)!
+        for name in weights.keys where name.hasPrefix(prefix) {
+            var value = weights[name]!
+            if value.dtype == .uint8, name.hasSuffix(".weight") {
+                value = fromFP8(value, dtype: scale.dtype)
+            }
+            if value.dtype.isFloatingPoint {
+                weights[name] = value * scale
+            }
+        }
+    }
+    return weights
+}
+
+/// An FP8 weight with one scale for each 128 x 128 block, in bfloat16.
+private func qwen4ExpDequantizedFP8(_ weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
+    let block = 128
+    let (rows, columns) = (weight.dim(0), weight.dim(1))
+    let padded = padded(
+        fromFP8(weight, dtype: .bfloat16),
+        widths: [
+            .init((0, (block - rows % block) % block)),
+            .init((0, (block - columns % block) % block)),
+        ])
+    let (paddedRows, paddedColumns) = (padded.dim(0), padded.dim(1))
+    let scaled =
+        padded.reshaped(paddedRows / block, block, paddedColumns / block, block)
+        * scaleInv[0..., .newAxis, 0..., .newAxis]
+    return scaled.reshaped(paddedRows, paddedColumns)[..<rows, ..<columns].asType(.bfloat16)
+}
+
+/// `weights` with the routed experts in the switch layout `(E, out, in)`: transformers' fused
+/// `gate_up_proj` (gate, then up) and `down_proj`, and the experts FP8 checkpoints store one by one.
+private func qwen4ExpSwitchExperts(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+    var weights = weights
+    var experts = [String: [Int: MLXArray]]()
+    for key in weights.keys.sorted() {
+        let value = weights[key]!
+        if key.hasSuffix("mlp.experts.gate_up_proj") {
+            let base = key.dropLast("experts.gate_up_proj".count)
+            let mid = value.dim(-2) / 2
+            weights[key] = nil
+            weights["\(base)switch_mlp.gate_proj.weight"] = value[.ellipsis, ..<mid, 0...]
+            weights["\(base)switch_mlp.up_proj.weight"] = value[.ellipsis, mid..., 0...]
+        } else if key.hasSuffix("mlp.experts.down_proj") {
+            let base = key.dropLast("experts.down_proj".count)
+            weights[key] = nil
+            weights["\(base)switch_mlp.down_proj.weight"] = value
+        } else if let match = key.wholeMatch(
+            of: /(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight/)
+        {
+            weights[key] = nil
+            experts["\(match.1).switch_mlp.\(match.3).weight", default: [:]][Int(match.2)!] = value
+        }
+    }
+    for (key, parts) in experts {
+        weights[key] = stacked((0 ..< parts.count).map { parts[$0]! })
+    }
+    return weights
+}
+
 package func qwen4ExpValidateMTPTarget(
     _ target: any Qwen4ExpMTPTarget, configuration: Qwen4ExpTextConfiguration
 ) throws {
@@ -2620,11 +2722,7 @@ package final class Qwen4ExpMTPPredictor: Module {
             }
             return nil
         }
-        if let key = checkpoint.weights.keys.first(where: { $0.hasSuffix("experts.gate_up_proj") })
-        {
-            throw ModelFactoryError.invalidConfiguration(
-                "qwen4_exp MTP: \(key) is a transformers expert layout; convert the head to MLX")
-        }
+        checkpoint.weights = qwen4ExpSwitchExperts(qwen4ExpDecodingFP8(checkpoint.weights))
         if !normsConverted {
             for (key, value) in checkpoint.weights where foldedNorms.contains(where: key.hasSuffix)
             {
