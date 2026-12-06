@@ -276,7 +276,9 @@ final class Qwen4ExpTests: XCTestCase {
             let fold = raw && Self.foldOne.contains { key.hasSuffix($0) }
             checkpoint[key] = fold ? value - 1 : value
         }
-        for key in checkpoint.keys where key.hasSuffix("input_mix_weight_down.weight") {
+        // The final mixer has no block inject.
+        for key in checkpoint.keys
+        where key.contains(".layers.") && key.hasSuffix("input_mix_weight_down.weight") {
             let base = String(key.dropLast("weight".count))
             let inject = base.replacingOccurrences(
                 of: "input_mix_weight_down", with: "block_inject_weight")
@@ -462,7 +464,7 @@ final class Qwen4ExpTests: XCTestCase {
             if key.hasSuffix("conv1d.weight") {
                 value = value.transposed(0, 2, 1)
             }
-            if key.hasSuffix("input_mix_weight_down.weight") {
+            if key.contains(".layers.") && key.hasSuffix("input_mix_weight_down.weight") {
                 let inject = key.replacingOccurrences(
                     of: "input_mix_weight_down", with: "block_inject_weight")
                 checkpoint[key] = value[..<lowrank]
