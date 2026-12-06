@@ -37,18 +37,18 @@ public struct ModelMemory: Sendable, Equatable {
     ///
     /// The system reads these pages when a lookup uses them and can reclaim them later,
     /// so the resident share is usually smaller. See ``EmbeddingStoragePolicy``.
-    public let fileBacked: Int
+    public let backed: Int
 
     public init(model: Int) {
         self.model = model
         self.components = []
-        self.fileBacked = 0
+        self.backed = 0
     }
 
-    init(model: Int, components: [Component], fileBacked: Int) {
+    init(model: Int, components: [Component], backed: Int) {
         self.model = model
         self.components = components
-        self.fileBacked = fileBacked
+        self.backed = backed
     }
 }
 
@@ -95,7 +95,7 @@ extension BaseLanguageModel {
             }
             return ModelMemory(
                 model: model, components: breakdown,
-                fileBacked: Memory.bufferSize(fileBackedEmbeddingArrays(in: self)))
+                backed: Memory.bufferSize(fileBackedEmbeddingArrays(in: self)))
         }
     }
 }

@@ -116,7 +116,7 @@ package final class CheckpointTensorStorage {
         directory: URL = FileManager.default.temporaryDirectory
     ) {
         #if canImport(Darwin)
-        guard policy == .fileBacked,
+        guard policy == .backed,
             let provider = model as? any InputOnlyEmbeddingsProviding,
             !provider.inputOnlyEmbeddings.isEmpty,
             GPU.deviceInfo().maxBufferSize > 0

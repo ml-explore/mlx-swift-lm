@@ -29,7 +29,7 @@ let weightBytes = memory.total
 component loads on first use. The KV cache is not included; read
 ``KVCacheStatus/memoryBytes`` for it.
 
-``ModelMemory/fileBacked`` is the part of the model held in file-backed embedding tables. The
+``ModelMemory/backed`` is the part of the model held in file-backed embedding tables. The
 system reads those pages on use and can reclaim them. ``ModelMemory/total`` includes them, so
 subtract them from a ticket that should cover only resident weights.
 

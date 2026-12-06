@@ -31,7 +31,7 @@ print(try await session.respond(to: "How about a great place to eat?"))
 
 ## Embedding storage
 
-``EmbeddingStoragePolicy/fileBacked`` keeps supported frozen input-only tables in
+``EmbeddingStoragePolicy/backed`` keeps supported frozen input-only tables in
 file-backed storage so unused rows can be reclaimed. Models declare these tables with
 ``InputOnlyEmbeddingsProviding``. Tensor values and precision are unchanged.
 Tied output tables, custom embeddings, and unsupported formats keep normal storage.

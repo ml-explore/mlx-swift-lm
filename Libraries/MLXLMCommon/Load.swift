@@ -434,7 +434,7 @@ func contentsOfModelDirectory(
 ///
 /// Supported frozen tables declared by ``InputOnlyEmbeddingsProviding`` use file-backed
 /// storage when the checkpoint is larger than the recommended GPU working set. Select
-/// ``EmbeddingStoragePolicy/fileBacked`` or ``EmbeddingStoragePolicy/resident`` to choose.
+/// ``EmbeddingStoragePolicy/backed`` or ``EmbeddingStoragePolicy/resident`` to choose.
 ///
 /// - Important: Do not rewrite or truncate mapped checkpoint files while the model is in use.
 public func loadWeights(
