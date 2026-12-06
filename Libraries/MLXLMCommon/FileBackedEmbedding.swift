@@ -200,24 +200,32 @@ extension POSIXError {
 
 /// `x` clamped to the rows of `table`; negative indices still count from the end, as in
 /// `take`. A CPU read past a mapping faults, where a GPU read returns undefined values.
-private func rowIndices(_ x: MLXArray, in table: MLXArray) -> MLXArray {
+private func rowIndices(_ x: MLXArray, in table: MLXArray, stream: MLX.Stream) -> MLXArray {
     let rows = table.dim(0)
-    return clip(x, min: x.dtype.isSignedInteger ? -rows : 0, max: rows - 1, stream: .cpu)
+    return clip(
+        x, min: x.dtype.isSignedInteger ? -rows : 0, max: rows - 1, stream: .stream(stream))
 }
 
+// Each table reads its rows on its own CPU stream, which has its own thread. A row not in
+// memory is a page fault, so the reads of different tables wait for the disk together.
+
 package final class FileBackedEmbedding: Embedding {
+    private let stream = MLX.Stream(.cpu)
+
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        weight.take(rowIndices(x, in: weight), axis: 0, stream: .cpu)
+        weight.take(rowIndices(x, in: weight, stream: stream), axis: 0, stream: .stream(stream))
     }
 }
 
 package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
+    private let stream = MLX.Stream(.cpu)
+
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let indices = rowIndices(x.flattened(), in: weight)
+        let indices = rowIndices(x.flattened(), in: weight, stream: stream)
         return dequantized(
-            weight.take(indices, axis: 0, stream: .cpu),
-            scales: scales.take(indices, axis: 0, stream: .cpu),
-            biases: biases.map { $0.take(indices, axis: 0, stream: .cpu) },
+            weight.take(indices, axis: 0, stream: .stream(stream)),
+            scales: scales.take(indices, axis: 0, stream: .stream(stream)),
+            biases: biases.map { $0.take(indices, axis: 0, stream: .stream(stream)) },
             groupSize: groupSize, bits: bits, mode: mode
         ).reshaped(x.shape + [-1])
     }
