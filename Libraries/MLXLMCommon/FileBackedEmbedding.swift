@@ -11,11 +11,22 @@ import Darwin
 
 /// Storage for embedding tables during model loading.
 public enum EmbeddingStoragePolicy: Sendable, Equatable {
-    /// File-back supported frozen input tables on Apple platforms; other tables stay resident.
-    /// Keep checkpoint contents unchanged while the model is in use.
+    /// ``fileBacked`` when the checkpoint files are larger than the GPU working set that
+    /// Metal recommends, else ``resident``.
     case automatic
+    /// File-back supported frozen input tables on Apple platforms; other tables stay resident.
+    /// Each forward pass then reads the rows on the CPU, which adds one CPU-GPU
+    /// synchronization. Keep checkpoint contents unchanged while the model is in use.
+    case fileBacked
     /// Keep all tables in normal MLX storage.
     case resident
+
+    /// The policy for a checkpoint of `checkpointBytes`, with ``automatic`` resolved.
+    func resolved(checkpointBytes: Int, workingSetBytes: Int?) -> EmbeddingStoragePolicy {
+        guard self == .automatic else { return self }
+        guard let workingSetBytes, checkpointBytes > workingSetBytes else { return .resident }
+        return .fileBacked
+    }
 }
 
 /// Embedding tables used only for lookup, never shared with a dense output projection.
@@ -188,15 +199,22 @@ extension POSIXError {
     }
 }
 
+/// `x` clamped to the rows of `table`; negative indices still count from the end, as in
+/// `take`. A CPU read past a mapping faults, where a GPU read returns undefined values.
+private func rowIndices(_ x: MLXArray, in table: MLXArray) -> MLXArray {
+    let rows = table.dim(0)
+    return clip(x, min: x.dtype.isSignedInteger ? -rows : 0, max: rows - 1, stream: .cpu)
+}
+
 package final class FileBackedEmbedding: Embedding {
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        weight.take(x, axis: 0, stream: .cpu)
+        weight.take(rowIndices(x, in: weight), axis: 0, stream: .cpu)
     }
 }
 
 package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let indices = x.flattened()
+        let indices = rowIndices(x.flattened(), in: weight)
         return dequantized(
             weight.take(indices, axis: 0, stream: .cpu),
             scales: scales.take(indices, axis: 0, stream: .cpu),
@@ -221,7 +239,7 @@ func supportsFileBackedStorage(_ embedding: Embedding) -> Bool {
 /// Prepare embedding access after checkpoint parameters have been applied.
 @discardableResult
 package func prepareEmbeddingStorage(
-    in model: Module, policy: EmbeddingStoragePolicy = .automatic, directory: URL,
+    in model: Module, policy: EmbeddingStoragePolicy = .fileBacked, directory: URL,
     checkpoint: CheckpointTensorStorage? = nil
 ) throws -> Int {
     guard let provider = model as? any InputOnlyEmbeddingsProviding else { return 0 }
@@ -232,7 +250,7 @@ package func prepareEmbeddingStorage(
     for (name, module) in model.namedModules() {
         guard !name.isEmpty, eligible.contains(ObjectIdentifier(module)),
             let embedding = module as? Embedding, supportsFileBackedStorage(embedding),
-            policy == .automatic || module is FileBackedEmbedding
+            policy == .fileBacked || module is FileBackedEmbedding
                 || module is FileBackedQuantizedEmbedding
         else { continue }
         let identity = ObjectIdentifier(embedding)
@@ -247,13 +265,13 @@ package func prepareEmbeddingStorage(
         let replacement: Embedding
         if let quantized = embedding as? QuantizedEmbedding {
             switch policy {
-            case .automatic:
+            case .fileBacked:
                 replacement = try FileBackedQuantizedEmbedding(
                     weight: backed(quantized.weight), scales: backed(quantized.scales),
                     biases: quantized.biases.map(backed),
                     groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode,
                     globalScale: quantized.globalScale)
-            case .resident:
+            case .automatic, .resident:
                 replacement = QuantizedEmbedding(
                     weight: quantized.weight, scales: quantized.scales, biases: quantized.biases,
                     groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode,
@@ -261,9 +279,9 @@ package func prepareEmbeddingStorage(
             }
         } else {
             switch policy {
-            case .automatic:
+            case .fileBacked:
                 replacement = try FileBackedEmbedding(weight: backed(embedding.weight))
-            case .resident:
+            case .automatic, .resident:
                 replacement = Embedding(weight: embedding.weight)
             }
         }

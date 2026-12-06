@@ -31,10 +31,16 @@ print(try await session.respond(to: "How about a great place to eat?"))
 
 ## Embedding storage
 
-``EmbeddingStoragePolicy/automatic`` keeps supported frozen input-only tables in
+``EmbeddingStoragePolicy/fileBacked`` keeps supported frozen input-only tables in
 file-backed storage so unused rows can be reclaimed. Models declare these tables with
 ``InputOnlyEmbeddingsProviding``. Tensor values and precision are unchanged.
 Tied output tables, custom embeddings, and unsupported formats keep normal storage.
+
+The CPU reads the rows, because a GPU read makes the whole table resident. Each forward
+pass then waits once for the CPU. On an M6 this adds about 0.17 ms to each decoded token.
+``EmbeddingStoragePolicy/automatic``, the default, file-backs the tables only when the
+checkpoint files are larger than `GPU.maxRecommendedWorkingSetBytes()`. Models that fit
+keep normal storage and do not pay this cost.
 
 Tables at 8-byte aligned file offsets map straight from the checkpoint. Other tables are
 copied once per load from the checkpoint into temporary files, which use extra disk space.

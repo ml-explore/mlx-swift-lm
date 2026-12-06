@@ -426,7 +426,8 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
 /// not read.
 ///
 /// Supported frozen tables declared by ``InputOnlyEmbeddingsProviding`` use file-backed
-/// storage by default. Select ``EmbeddingStoragePolicy/resident`` to keep normal MLX storage.
+/// storage when the checkpoint is larger than the recommended GPU working set. Select
+/// ``EmbeddingStoragePolicy/fileBacked`` or ``EmbeddingStoragePolicy/resident`` to choose.
 ///
 /// - Important: Do not rewrite or truncate mapped checkpoint files while the model is in use.
 public func loadWeights(
@@ -451,6 +452,11 @@ public func loadWeights(
             of: model, urls: weightURLs, excluded: excludedComponents,
             loading: componentLoading, perLayerQuantization: perLayerQuantization)
         + model.excludedCheckpointNamespaces
+    let embeddingStorage = embeddingStorage.resolved(
+        checkpointBytes: weightURLs.reduce(0) {
+            $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        },
+        workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
     var checkpointStorage = CheckpointTensorStorage(
         model: model, policy: embeddingStorage, urls: weightURLs,
         quantization: perLayerQuantization)

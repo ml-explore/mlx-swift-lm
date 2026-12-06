@@ -74,7 +74,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
             arrays: Dictionary(uniqueKeysWithValues: source.parameters().flattened()),
             url: directory.appendingPathComponent("model.safetensors"))
         let automatic = Model(embedding())
-        try loadWeights(modelDirectory: directory, model: automatic)
+        try loadWeights(modelDirectory: directory, model: automatic, embeddingStorage: .fileBacked)
         XCTAssertTrue(automatic.embedding is FileBackedQuantizedEmbedding)
         assertIdentical(
             automatic.embedding(MLXArray([0, 256])), source.embedding(MLXArray([0, 256])))
@@ -89,7 +89,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         try FileManager.default.removeItem(at: original)
         try FileManager.default.moveItem(at: replacement, to: original)
         XCTAssertEqual(firstEmbedding(MLXArray([0, 256])).asData(access: .copy).data, firstOutput)
-        try loadWeights(modelDirectory: directory, model: automatic)
+        try loadWeights(modelDirectory: directory, model: automatic, embeddingStorage: .fileBacked)
         XCTAssertTrue(automatic.embedding is FileBackedQuantizedEmbedding)
         XCTAssertFalse(automatic.embedding === firstEmbedding)
         assertIdentical(
@@ -102,8 +102,45 @@ final class FileBackedEmbeddingTests: XCTestCase {
         try loadWeights(modelDirectory: directory, model: resident, embeddingStorage: .resident)
         XCTAssertTrue(type(of: resident.embedding) == QuantizedEmbedding.self)
         let dense = Model(embedding(), lookupOnly: false)
-        try loadWeights(modelDirectory: directory, model: dense)
+        try loadWeights(modelDirectory: directory, model: dense, embeddingStorage: .fileBacked)
         XCTAssertTrue(type(of: dense.embedding) == QuantizedEmbedding.self)
+        let fitting = Model(embedding())
+        try loadWeights(modelDirectory: directory, model: fitting)
+        XCTAssertTrue(type(of: fitting.embedding) == QuantizedEmbedding.self)
+    }
+
+    func testAutomaticStorageFileBacksOnlyCheckpointsLargerThanTheWorkingSet() {
+        let automatic = EmbeddingStoragePolicy.automatic
+        XCTAssertEqual(automatic.resolved(checkpointBytes: 8, workingSetBytes: 8), .resident)
+        XCTAssertEqual(automatic.resolved(checkpointBytes: 9, workingSetBytes: 8), .fileBacked)
+        XCTAssertEqual(automatic.resolved(checkpointBytes: 9, workingSetBytes: nil), .resident)
+        XCTAssertEqual(
+            EmbeddingStoragePolicy.fileBacked.resolved(checkpointBytes: 1, workingSetBytes: 8),
+            .fileBacked)
+        XCTAssertEqual(
+            EmbeddingStoragePolicy.resident.resolved(checkpointBytes: 9, workingSetBytes: 8),
+            .resident)
+    }
+
+    func testFileBackedLookupsClampOutOfRangeRows() throws {
+        let directory = FileManager.default.temporaryDirectory
+        let source = embedding()
+        let quantized = try FileBackedQuantizedEmbedding(
+            weight: fileBackedArray(source.weight, directory: directory),
+            scales: fileBackedArray(source.scales, directory: directory),
+            biases: fileBackedArray(XCTUnwrap(source.biases), directory: directory),
+            groupSize: source.groupSize, bits: source.bits)
+        let dense = try FileBackedEmbedding(
+            weight: fileBackedArray(source.weight, directory: directory))
+        let last = Int32(source.weight.dim(0) - 1)
+        let signed = MLXArray([last + 1, Int32.max, Int32.min, -1])
+        let signedRows = MLXArray([last, last, -last - 1, -1])
+        let unsigned = MLXArray([UInt32(last) + 1, UInt32.max])
+        let unsignedRows = MLXArray([UInt32(last), UInt32(last)])
+        assertIdentical(quantized(signed), source(signedRows))
+        assertIdentical(quantized(unsigned), source(unsignedRows))
+        assertIdentical(dense(signed), source.weight.take(signedRows, axis: 0))
+        assertIdentical(dense(unsigned), source.weight.take(unsignedRows, axis: 0))
     }
 
     func testStoragePolicySurvivesConfigurationResolution() {
@@ -278,7 +315,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
                 metadata: ["format": "mlx"],
                 url: directory.appendingPathComponent("model.safetensors"))
             var sequences: [[Int]] = []
-            for policy in [EmbeddingStoragePolicy.automatic, .resident] {
+            for policy in [EmbeddingStoragePolicy.fileBacked, .resident] {
                 let configuration = ModelConfiguration(
                     directory: directory, embeddingStorage: policy
                 )
@@ -298,7 +335,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
                             $0.0 == "language_model.model.embed_tokens"
                         }?.1 as? Embedding)
                     XCTAssertEqual(
-                        table is FileBackedQuantizedEmbedding, !tied && policy == .automatic)
+                        table is FileBackedQuantizedEmbedding, !tied && policy == .fileBacked)
                     assertIdentical(
                         table(MLXArray([0, 256, -1])), original(MLXArray([0, 256, -1])))
                     var iterator = try TokenIterator(
@@ -307,7 +344,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
                     var tokens: [Int] = []
                     while let token = iterator.next() { tokens.append(token) }
                     XCTAssertEqual(tokens.count, 4)
-                    if policy == .automatic {
+                    if policy == .fileBacked {
                         sequences.append(tokens)
                     } else {
                         XCTAssertEqual(tokens, sequences[index])
@@ -420,13 +457,13 @@ final class FileBackedEmbeddingTests: XCTestCase {
             let model = Model(Embedding(embeddingCount: 257, dimensions: 256))
             model.embedding.freeze()
             let storage = try XCTUnwrap(
-                CheckpointTensorStorage(model: model, policy: .automatic, urls: [url]))
+                CheckpointTensorStorage(model: model, policy: .fileBacked, urls: [url]))
             XCTAssertEqual(storage.mappings.count, 1)
             let checkpoint = try loadModelCheckpoint(urls: [url], mappings: storage.mappings)
             storage.record(checkpoint.weights)
             XCTAssertNotNil(
                 try storage.array(matching: XCTUnwrap(checkpoint.weights["embedding.weight"])))
-            try loadWeights(modelDirectory: directory, model: model)
+            try loadWeights(modelDirectory: directory, model: model, embeddingStorage: .fileBacked)
             XCTAssertTrue(model.embedding is FileBackedEmbedding)
             assertIdentical(model.embedding.weight, source.embedding.weight)
             assertIdentical(
@@ -443,7 +480,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
             Model(embedding()), url: directory.appendingPathComponent("model.safetensors"))
 
         let backed = Model(embedding())
-        try loadWeights(modelDirectory: directory, model: backed)
+        try loadWeights(modelDirectory: directory, model: backed, embeddingStorage: .fileBacked)
         XCTAssertTrue(backed.embedding is FileBackedQuantizedEmbedding)
         let backedMemory = try backed.memory()
         XCTAssertGreaterThan(backedMemory.fileBacked, 0)
@@ -494,7 +531,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
                         let model = Model(embedding(dtype: dtype, bits: bits))
                         let storage = try XCTUnwrap(
                             CheckpointTensorStorage(
-                                model: model, policy: .automatic, urls: [url],
+                                model: model, policy: .fileBacked, urls: [url],
                                 directory: directory))
                         var checkpoint = try loadModelCheckpoint(
                             urls: [url], mappings: storage.mappings)
@@ -563,7 +600,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         model.embedding.freeze()
         let storage = try XCTUnwrap(
             CheckpointTensorStorage(
-                model: model, policy: .automatic, urls: [url], directory: directory))
+                model: model, policy: .fileBacked, urls: [url], directory: directory))
         let checkpoint = try loadModelCheckpoint(urls: [url], mappings: storage.mappings)
         storage.record(checkpoint.weights)
         let loaded = try XCTUnwrap(checkpoint.weights["embedding.weight"])
@@ -574,7 +611,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(atPath: directory.path),
             ["model.safetensors"])
 
-        try loadWeights(modelDirectory: directory, model: model)
+        try loadWeights(modelDirectory: directory, model: model, embeddingStorage: .fileBacked)
         XCTAssertTrue(model.embedding is FileBackedEmbedding)
         assertIdentical(model.embedding.weight, values)
         let indices = MLXArray([0, 4096, 8191, 8192, -1])
@@ -592,7 +629,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let model = Model(embedding())
         let storage = try XCTUnwrap(
             CheckpointTensorStorage(
-                model: model, policy: .automatic, urls: [url],
+                model: model, policy: .fileBacked, urls: [url],
                 directory: directory.appendingPathComponent("missing")))
         var checkpoint = try loadModelCheckpoint(urls: [url], mappings: storage.mappings)
         storage.record(checkpoint.weights)
@@ -618,7 +655,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let model = Model(Embedding(embeddingCount: 257, dimensions: 256))
         guard
             let unknown = CheckpointTensorStorage(
-                model: model, policy: .automatic, urls: [url])
+                model: model, policy: .fileBacked, urls: [url])
         else { throw XCTSkip("File-backed embeddings require a Metal device") }
         XCTAssertTrue(unknown.mappings.isEmpty)
         for mode in ["affine", "mxfp4"] {
@@ -630,7 +667,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
             let model = Model(Embedding(embeddingCount: 257, dimensions: 256))
             let storage = try XCTUnwrap(
                 CheckpointTensorStorage(
-                    model: model, policy: .automatic, urls: [url], quantization: policy))
+                    model: model, policy: .fileBacked, urls: [url], quantization: policy))
             XCTAssertEqual(storage.mappings.count, mode == "affine" ? 3 : 0)
             if mode == "affine" {
                 var checkpoint = try loadModelCheckpoint(urls: [url], mappings: storage.mappings)
@@ -657,7 +694,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         try saveCheckpoint(model, url: url, offset: 0)
         guard
             let storage = CheckpointTensorStorage(
-                model: model, policy: .automatic, urls: [url])
+                model: model, policy: .fileBacked, urls: [url])
         else { throw XCTSkip("File-backed embeddings require a Metal device") }
         let checkpoint = try loadModelCheckpoint(urls: [url])
         storage.record(checkpoint.weights)
@@ -683,7 +720,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let url = directory.appendingPathComponent("model.safetensors")
         let model = Model(embedding())
         try saveCheckpoint(model, url: url, offset: 0)
-        var storage = CheckpointTensorStorage(model: model, policy: .automatic, urls: [url])
+        var storage = CheckpointTensorStorage(model: model, policy: .fileBacked, urls: [url])
         guard storage != nil else {
             throw XCTSkip("File-backed embeddings require a Metal device")
         }
