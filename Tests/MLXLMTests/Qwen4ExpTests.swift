@@ -402,6 +402,25 @@ final class Qwen4ExpTests: XCTestCase {
         assertSame(try model.sanitize(weights: checkpoint), expected, "fp8")
     }
 
+    /// A checkpoint that stores experts one by one and skips one of them is an error, not a
+    /// crash while the experts are stacked.
+    func testSanitizeRejectsAMissingExpert() throws {
+        let model = try referenceModel()
+        var checkpoint = flattened(model)
+        let name = try XCTUnwrap(
+            checkpoint.keys.sorted().first { $0.contains(".switch_mlp.gate_proj.weight") })
+        let value = try XCTUnwrap(checkpoint[name])
+        checkpoint[name] = nil
+        let prefix = name.replacingOccurrences(of: ".switch_mlp.gate_proj.weight", with: "")
+        for e in 0 ..< value.dim(0) where e != 1 {
+            checkpoint["\(prefix).experts.\(e).gate_proj.weight"] = value[e]
+        }
+        XCTAssertThrowsError(try model.sanitize(weights: checkpoint)) { error in
+            XCTAssertTrue(
+                "\(error)".contains("missing experts [1]"), "unexpected error: \(error)")
+        }
+    }
+
     /// The shared n-gram scale of an oQ checkpoint scales the quantized tables' scales and
     /// biases.
     func testSharedNGramScaleScalesQuantizedTables() throws {
