@@ -1295,6 +1295,25 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertNotNil(experts["mtp.layers.0.mlp.switch_mlp.down_proj.weight"])
     }
 
+    /// The head's experts are checked against `num_experts` too: one stored per expert with the
+    /// last one left out is an error.
+    func testMTPCheckpointRejectsAMissingFinalExpert() throws {
+        let configuration = try configuration().text
+        let drafter = Qwen4ExpMTPDraftModel(configuration)
+        func checkpoint(experts: Range<Int>) -> ModelCheckpoint {
+            var weights = [String: MLXArray]()
+            for e in experts {
+                weights["mtp.layers.0.mlp.experts.\(e).gate_proj.weight"] = MLXArray.ones([2, 3])
+            }
+            return .init(weights: weights)
+        }
+        let count = configuration.text.numExperts
+        XCTAssertThrowsError(try drafter.prepareCheckpoint(checkpoint(experts: 0 ..< count - 1))) {
+            XCTAssertTrue("\($0)".contains("missing [\(count - 1)]"), "unexpected error: \($0)")
+        }
+        XCTAssertNoThrow(try drafter.prepareCheckpoint(checkpoint(experts: 0 ..< count)))
+    }
+
     /// Logits of a prefill, then of decoding the rest of `tokens` one at a time.
     private func prefillThenDecode(_ model: Qwen4MoE, prefill: Int) throws -> [MLXArray] {
         let cache = try model.newCache(parameters: nil)

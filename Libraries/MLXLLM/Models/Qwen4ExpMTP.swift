@@ -89,7 +89,8 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         try Qwen4ExpMTPPredictor.prepareCheckpoint(
-            checkpoint, normsConverted: normsConverted || qwen4ExpMTPNormsConverted(checkpoint))
+            checkpoint, normsConverted: normsConverted || qwen4ExpMTPNormsConverted(checkpoint),
+            expertCount: configuration.numExperts)
     }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
