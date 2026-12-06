@@ -2033,6 +2033,11 @@ package final class Qwen4ExpModelInner: Module {
     /// The LoRA targets.
     package var decoderLayers: [Module] { layers }
 
+    /// The n-gram tables of the PLE layers. Only lookups read them.
+    package var ngramTables: [Embedding] {
+        layers.flatMap { $0.ple?.pleEmbedding.ngramEmbedding ?? [] }
+    }
+
     /// The number of fused projections in use.
     package var fusedProjectionCount: Int {
         layers.reduce(0) { count, layer in
