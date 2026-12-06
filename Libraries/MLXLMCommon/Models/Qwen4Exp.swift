@@ -225,6 +225,11 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
                 throw invalid("ple_layer_ids entry \(id) is not a linear_attention layer (1-based)")
             }
         }
+        guard args.numExpertsPerTok >= 1, args.numExpertsPerTok <= args.numExperts else {
+            throw invalid(
+                "num_experts_per_tok must be between 1 and num_experts (\(args.numExperts)), "
+                    + "got \(args.numExpertsPerTok)")
+        }
         guard args.indexerKVHeads == 1 else {
             throw invalid("indexer_kv_heads must be 1, got \(args.indexerKVHeads)")
         }

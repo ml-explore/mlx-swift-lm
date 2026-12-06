@@ -421,6 +421,18 @@ final class Qwen4ExpTests: XCTestCase {
         }
     }
 
+    func testRejectsMoreExpertsPerTokenThanExperts() throws {
+        XCTAssertThrowsError(
+            try configuration { $0["num_experts_per_tok"] = ($0["num_experts"] as! Int) + 1 })
+        XCTAssertThrowsError(try configuration { $0["num_experts_per_tok"] = 0 })
+        XCTAssertThrowsError(
+            try configuration {
+                $0["num_experts"] = 0
+                $0["num_experts_per_tok"] = 1
+            })
+        XCTAssertNoThrow(try configuration { $0["num_experts_per_tok"] = $0["num_experts"] })
+    }
+
     /// The shared n-gram scale of an oQ checkpoint scales the quantized tables' scales and
     /// biases.
     func testSharedNGramScaleScalesQuantizedTables() throws {
