@@ -292,9 +292,40 @@ package func prepareEmbeddingStorage(
     }
     if !replacements.isEmpty {
         defer { model.invalidateCompiledTraces() }
-        try model.update(modules: ModuleChildren.unflattened(replacements), verify: [])
+        try replaceModules(replacements, in: model)
     }
     return prepared.count
+}
+
+/// Replace each named module through its parent. `update(modules:)` cannot leave out the
+/// first elements of an array, so each changed array gets all its elements.
+private func replaceModules(_ replacements: [(String, Module)], in model: Module) throws {
+    let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+    var children: [String: [String: Module]] = [:]
+    for (name, module) in replacements {
+        var path = name.split(separator: ".").map(String.init)
+        var relative: [String] = []
+        repeat {
+            relative.insert(path.removeLast(), at: 0)
+        } while !path.isEmpty && modules[path.joined(separator: ".")] == nil
+        children[path.joined(separator: "."), default: [:]][relative.joined(separator: ".")] =
+            module
+    }
+    for (parent, updates) in children {
+        guard let parentModule = parent.isEmpty ? model : modules[parent] else {
+            throw POSIXError(.ENOENT)
+        }
+        var entries = updates
+        for key in Set(updates.keys.compactMap { $0.split(separator: ".").first }) {
+            let prefix = parent.isEmpty ? String(key) : "\(parent).\(key)"
+            var index = 0
+            while let sibling = modules["\(prefix).\(index)"] {
+                entries["\(key).\(index)"] = entries["\(key).\(index)"] ?? sibling
+                index += 1
+            }
+        }
+        try parentModule.update(modules: ModuleChildren.unflattened(Array(entries)), verify: [])
+    }
 }
 
 #endif

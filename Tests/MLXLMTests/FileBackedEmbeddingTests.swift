@@ -38,6 +38,25 @@ final class FileBackedEmbeddingTests: XCTestCase {
 
     private final class CustomEmbedding: QuantizedEmbedding {}
 
+    private final class Layer: Module {
+        @ModuleInfo(key: "tables") var tables: [Embedding]
+
+        init(_ tables: [Embedding]) {
+            _tables.wrappedValue = tables
+            super.init()
+        }
+    }
+
+    private final class LayeredModel: Module, InputOnlyEmbeddingsProviding {
+        var inputOnlyEmbeddings: [Embedding] { [layers[1].tables[1]] }
+        let layers: [Layer]
+
+        init(_ layers: [Layer]) {
+            self.layers = layers
+            super.init()
+        }
+    }
+
     private func embedding(
         dtype: DType = .bfloat16, bits: Int = 4, groupSize: Int = 64
     ) -> QuantizedEmbedding {
@@ -226,6 +245,24 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let model = PhiMoEModel(try JSONDecoder().decode(PhiMoEConfiguration.self, from: data))
         XCTAssertEqual(model.inputOnlyEmbeddings.count, 1)
         XCTAssertTrue(model.namedModules().contains { $0.1 === model.inputOnlyEmbeddings.first })
+    }
+
+    func testTablesInsideModuleArraysAreReplacedInPlace() throws {
+        let source = embedding()
+        let model = LayeredModel([
+            Layer([embedding(), embedding()]), Layer([embedding(), source, embedding()]),
+        ])
+        let unchanged = model.layers.map { $0.tables.map(ObjectIdentifier.init) }
+        XCTAssertEqual(
+            try prepareEmbeddingStorage(
+                in: model, directory: FileManager.default.temporaryDirectory), 1)
+        XCTAssertTrue(model.layers[1].tables[1] is FileBackedQuantizedEmbedding)
+        XCTAssertEqual(model.layers[0].tables.map(ObjectIdentifier.init), unchanged[0])
+        XCTAssertEqual(
+            [0, 2].map { ObjectIdentifier(model.layers[1].tables[$0]) },
+            [unchanged[1][0], unchanged[1][2]])
+        let indices = MLXArray([0, 256, -1])
+        assertIdentical(model.layers[1].tables[1](indices), source(indices))
     }
 
     func testLookupAndLinearProjectionPreserveAllBits() throws {
