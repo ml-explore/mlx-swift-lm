@@ -9,12 +9,17 @@ import Testing
 @testable import MLXLMCommon
 
 struct ParoQuantCheckpointTests {
-    @Test(arguments: [false, true])
-    func checkpointPreparationPreservesPrecision(prepared: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func checkpointPreparationPreservesPrecision(prepared: Bool, symlink: Bool) async throws {
         let directory = try makeCheckpoint(prepared: prepared)
         defer { try? FileManager.default.removeItem(at: directory) }
+        let link = directory.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { if symlink { try? FileManager.default.removeItem(at: link) } }
+        if symlink {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+        }
         let container = try await loadParoQuantModel(
-            from: directory,
+            from: symlink ? link : directory,
             typeRegistry: ModelTypeRegistry(creators: [
                 "qwen3_5": { _ in CheckpointModel() }
             ]),
@@ -36,6 +41,20 @@ struct ParoQuantCheckpointTests {
                 from: directory,
                 typeRegistry: ModelTypeRegistry(creators: [
                     "qwen3_5": { _ in CheckpointModel() }
+                ]),
+                tokenizerLoader: TestTokenizerLoader())
+        }
+    }
+
+    @Test
+    func tokenizerValidationErrorPreventsLoading() async throws {
+        let directory = try makeCheckpoint(prepared: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await #expect(throws: TestError.incompatibleTokenizer) {
+            try await loadParoQuantModel(
+                from: directory,
+                typeRegistry: ModelTypeRegistry(creators: [
+                    "qwen3_5": { _ in CheckpointModel(rejectTokenizer: true) }
                 ]),
                 tokenizerLoader: TestTokenizerLoader())
         }
@@ -81,6 +100,7 @@ struct ParoQuantCheckpointTests {
 
     private enum TestError: Error {
         case legacySanitizerCalled
+        case incompatibleTokenizer
     }
 
     private struct TestTokenizerLoader: TokenizerLoader {
@@ -92,10 +112,18 @@ struct ParoQuantCheckpointTests {
     private final class CheckpointModel: Module, LanguageModel, KVCacheDimensionProvider {
         @ModuleInfo var layer: Linear
         let kvHeads: [Int] = []
+        var kvCacheStart: KVCacheStart { .deferred }
 
-        override init() {
+        private let rejectTokenizer: Bool
+
+        init(rejectTokenizer: Bool = false) {
+            self.rejectTokenizer = rejectTokenizer
             _layer.wrappedValue = Linear(32, 32, bias: false)
             super.init()
+        }
+
+        func validate(tokenizer: any Tokenizer) throws {
+            if rejectTokenizer { throw TestError.incompatibleTokenizer }
         }
 
         func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {

@@ -109,14 +109,19 @@ struct ContinuationAssertions {
             }
             let noiseFloor = maxAbsDiff(logitsD, logitsF)
 
-            let cacheW = try model.newCache(parameters: nil)
-            let (_, s1) = try prefill(model, t1, cache: cacheW)
-            let (logitsW, _) = try prefill(model, t2, cache: cacheW, state: s1)
+            // [1, L] and [L]: a caller may hand the suffix in either rank.
+            for suffix in [t2, t2[0]] {
+                let cacheW = try model.newCache(parameters: nil)
+                let (_, s1) = try prefill(model, t1, cache: cacheW)
+                let (logitsW, _) = try prefill(model, suffix, cache: cacheW, state: s1)
 
-            XCTAssertLessThanOrEqual(
-                maxAbsDiff(logitsW, logitsF), max(noiseFloor * 10, MatmulPrecision.splitTolerance),
-                "warm continuation diverged from full prefill (noise floor \(noiseFloor))",
-                file: file, line: line)
+                XCTAssertLessThanOrEqual(
+                    maxAbsDiff(logitsW, logitsF),
+                    max(noiseFloor * 10, MatmulPrecision.splitTolerance),
+                    "warm rank-\(suffix.ndim) continuation diverged from full prefill"
+                        + " (noise floor \(noiseFloor))",
+                    file: file, line: line)
+            }
         }
     }
 
@@ -134,14 +139,17 @@ struct ContinuationAssertions {
             let (logitsF, _) = try prefill(
                 model, concatenated([t1, t2], axis: 1), image: image, cache: cacheF)
 
-            let cacheW = try model.newCache(parameters: nil)
-            let (_, s1) = try prefill(model, t1, image: image, cache: cacheW)
-            let (logitsW, _) = try prefill(model, t2, cache: cacheW, state: s1)
+            // [1, L] and [L]: a caller may hand the suffix in either rank.
+            for suffix in [t2, t2[0]] {
+                let cacheW = try model.newCache(parameters: nil)
+                let (_, s1) = try prefill(model, t1, image: image, cache: cacheW)
+                let (logitsW, _) = try prefill(model, suffix, cache: cacheW, state: s1)
 
-            XCTAssertLessThanOrEqual(
-                maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
-                "state-threaded warm continuation diverged from full prefill",
-                file: file, line: line)
+                XCTAssertLessThanOrEqual(
+                    maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
+                    "state-threaded warm rank-\(suffix.ndim) continuation diverged from full prefill",
+                    file: file, line: line)
+            }
         }
     }
 
@@ -150,11 +158,9 @@ struct ContinuationAssertions {
     /// suffix on turn 1's cache must land where a cold prefill of the whole prompt
     /// does -- but only if the vision encoder computes each image independently.
     ///
-    /// `expectsIsolation` says which model this is. `Qwen25VL` masks each frame to
-    /// itself, so the split is exact; `Qwen2VL` attends across the concatenated
-    /// buffer, so dropping the cached image changes the kept image's features and
-    /// the logits must differ. Asserting the divergence is what makes the
-    /// conformance a measured claim rather than a stated one.
+    /// `expectsIsolation` says whether the encoder keeps each image to itself. If it
+    /// does, the split is exact. If it attends across images, dropping the cached
+    /// image changes the kept image's features, so the logits must differ.
     func assertAppendOnlyMediaSplit<M: LanguageModel>(
         _ model: M, split: (LMInput, Int) -> LMInput?, expectsIsolation: Bool,
         file: StaticString = #filePath, line: UInt = #line
@@ -236,6 +242,105 @@ struct ContinuationAssertions {
         }
     }
 
+    /// The ChatSession rewind flow: the cache holds a text prefix, then an image and more text
+    /// the next prompt no longer shares. Trimmed back to the prefix and resumed from the model's
+    /// rewound state, the next turn must land where one cold prefill of prefix and suffix does.
+    ///
+    /// The dropped image shifted the carried rope delta, so the stale state is the control: it
+    /// must diverge, or this assertion could not tell a rewound state from a stale one.
+    func assertRewoundStateContinuation<M: LanguageModel & ModelStateRewinding>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            let image = image()
+            let prefix = textTokens(12)
+            let dropped = concatenated(
+                [textTokens(4, seed: 2), imageRun(), textTokens(6, seed: 4)], axis: 1)
+            let suffix = textTokens(8, seed: 6)
+
+            let cacheF = try model.newCache(parameters: nil)
+            let (logitsF, _) = try prefill(
+                model, concatenated([prefix, suffix], axis: 1), cache: cacheF)
+
+            func resumed(rewinding: Bool) throws -> MLXArray {
+                let cache = try model.newCache(parameters: nil)
+                let carried = try XCTUnwrap(
+                    try prefill(
+                        model, concatenated([prefix, dropped], axis: 1), image: image, cache: cache
+                    ).1,
+                    "the media prefill carried no state", file: file, line: line)
+                XCTAssertEqual(
+                    trimPromptCache(cache, numTokens: dropped.dim(1)), dropped.dim(1),
+                    file: file, line: line)
+                let state =
+                    rewinding
+                    ? try XCTUnwrap(
+                        model.rewoundState(
+                            carried,
+                            keeping: prefix.asArray(Int.self),
+                            dropping: dropped.asArray(Int.self)),
+                        "refused to rewind past media", file: file, line: line)
+                    : carried
+                return try prefill(model, suffix, cache: cache, state: state).0
+            }
+
+            XCTAssertLessThanOrEqual(
+                maxAbsDiff(try resumed(rewinding: true), logitsF), MatmulPrecision.splitTolerance,
+                "the rewound state positioned the next turn wrong", file: file, line: line)
+            XCTAssertGreaterThan(
+                maxAbsDiff(try resumed(rewinding: false), logitsF), MatmulPrecision.splitTolerance,
+                "the stale state matched too, so the rewind went untested", file: file, line: line)
+        }
+    }
+
+    /// The rewind the media split exists for: the image stays in the kept prefix and only text
+    /// is dropped, so the carried delta already describes the prefix and the model must keep it.
+    /// Media on both sides of the cut cannot be derived from tokens alone and must be refused.
+    func assertRewoundStateKeepsThePrefixMediaDelta<M: LanguageModel & ModelStateRewinding>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 13)) {
+            let image = image()
+            let kept = concatenated(
+                [textTokens(8), imageRun(), textTokens(6, seed: 5)], axis: 1)
+            let dropped = textTokens(8, seed: 3)
+            let suffix = textTokens(6, seed: 7)
+
+            let cacheF = try model.newCache(parameters: nil)
+            let (logitsF, _) = try prefill(
+                model, concatenated([kept, suffix], axis: 1), image: image, cache: cacheF)
+
+            let cache = try model.newCache(parameters: nil)
+            let carried = try XCTUnwrap(
+                try prefill(
+                    model, concatenated([kept, dropped], axis: 1), image: image, cache: cache
+                ).1,
+                "the media prefill carried no state", file: file, line: line)
+            XCTAssertEqual(
+                trimPromptCache(cache, numTokens: dropped.dim(1)), dropped.dim(1),
+                file: file, line: line)
+
+            let rewound = try XCTUnwrap(
+                model.rewoundState(
+                    carried, keeping: kept.asArray(Int.self),
+                    dropping: dropped.asArray(Int.self)),
+                "refused a rewind that drops only text", file: file, line: line)
+
+            let (logitsW, _) = try prefill(model, suffix, cache: cache, state: rewound)
+            XCTAssertLessThanOrEqual(
+                maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
+                "the kept prefix's media delta positioned the next turn wrong",
+                file: file, line: line)
+
+            let later = imageRun()
+            XCTAssertNil(
+                model.rewoundState(
+                    carried, keeping: kept.asArray(Int.self),
+                    dropping: concatenated([dropped, later], axis: 1).asArray(Int.self)),
+                "media on both sides of the cut must be refused", file: file, line: line)
+        }
+    }
+
     /// The ChatSession append-only media flow end to end: turn 1 (an image) sits in the
     /// cache, turn 2 (another image) arrives as a full prepared input that the model must
     /// split at the turn boundary. The suffix — carrying only the second image — prefilled
@@ -281,6 +386,45 @@ struct ContinuationAssertions {
         XCTAssertLessThanOrEqual(
             maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
             "split media suffix continuation diverged from full prefill",
+            file: file, line: line)
+    }
+
+    /// A text turn after an image turn, prepared as a VL processor prepares it: the whole
+    /// transcript with the image and an all-ones mask. The split keeps the mask but no
+    /// image, and prefilling it on the carried state lands where one cold prefill does.
+    func assertSplitTextSuffixContinuation<M: LanguageModel & PreparedInputSplitting>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        MLXRandom.seed(17)
+        let image = image()
+        let t1 = concatenated([textTokens(10), imageRun(), textTokens(6, seed: 5)], axis: 1)
+        let t2 = textTokens(9, seed: 8)
+        let full = concatenated([t1, t2], axis: 1)
+        let prepared = LMInput(
+            text: .init(tokens: full, mask: ones(like: full).asType(.int8)), image: image)
+
+        let cacheF = try model.newCache(parameters: nil)
+        let (logitsF, _) = try lastLogits(
+            model.prepare(prepared, cache: cacheF, state: nil, prefill: PrefillParameters()))
+
+        let cacheW = try model.newCache(parameters: nil)
+        let (_, s1) = try prefill(model, t1, image: image, cache: cacheW)
+
+        let suffix = try XCTUnwrap(
+            model.splitPreparedInput(prepared, droppingFirst: t1.dim(1)),
+            "split refused a text turn after an image turn", file: file, line: line)
+        XCTAssertEqual(
+            suffix.text.tokens.asArray(Int32.self), t2.asArray(Int32.self),
+            "suffix tokens must be exactly the second turn", file: file, line: line)
+        XCTAssertNil(suffix.image, "suffix must carry no image", file: file, line: line)
+        XCTAssertEqual(suffix.text.mask?.shape, t2.shape, file: file, line: line)
+
+        let (logitsW, _) = try lastLogits(
+            model.prepare(suffix, cache: cacheW, state: s1, prefill: PrefillParameters()))
+
+        XCTAssertLessThanOrEqual(
+            maxAbsDiff(logitsW, logitsF), MatmulPrecision.splitTolerance,
+            "split text suffix continuation diverged from full prefill",
             file: file, line: line)
     }
 

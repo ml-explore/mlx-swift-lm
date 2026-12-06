@@ -50,12 +50,16 @@ package func applyKVCacheConfigurationValidated(
 
 /// Minimal decode-loop application. Returns true once no simple layer can
 /// become newly eligible on a later token.
+///
+/// `compressionStart` overrides the strategy's own start.
 @discardableResult
 package func applyKVCacheConfigurationFast(
     cache: inout [KVCache],
-    configuration: KVCacheConfiguration
+    configuration: KVCacheConfiguration,
+    compressionStart: Int? = nil
 ) -> Bool {
-    switch configuration.strategy.storage {
+    let compressionStart = compressionStart ?? configuration.strategy.compressionStart
+    return switch configuration.strategy.storage {
     case .fullPrecision:
         true
     case .affine(let affine):
@@ -63,13 +67,13 @@ package func applyKVCacheConfigurationFast(
             cache: &cache,
             bits: affine.bits,
             groupSize: affine.groupSize,
-            compressionStart: affine.compressionStart)
+            compressionStart: compressionStart)
     case .turboQuant(let turbo):
         maybeTurboQuantizeKVCache(
             cache: &cache,
             keyBits: turbo.keyPrecision.bitWidth,
             valueBits: turbo.valuePrecision.bitWidth,
-            quantizedKVStart: turbo.compressionStart)
+            quantizedKVStart: compressionStart)
     case .varianceNormalized(let varn):
         maybeVarianceNormalizeKVCache(
             cache: &cache,
@@ -77,7 +81,37 @@ package func applyKVCacheConfigurationFast(
             valueBits: varn.valueBits,
             tileSize: varn.tileSize,
             sinkhornIterations: varn.sinkhornIterations,
-            compressionStart: varn.compressionStart)
+            compressionStart: compressionStart)
+    }
+}
+
+extension KVCacheConfiguration.Strategy {
+    /// An empty compressed cache for one attention layer, or `nil` when the layer should
+    /// start at full precision and convert dynamically.
+    ///
+    /// Only strategies that compress from token 0 and whose support is a function of the
+    /// head dimension qualify. TurboQuant stays dynamic: its boundary-layer protection
+    /// depends on the layer's position in the model, which a single layer cannot know.
+    package func makeEmptyCache(headDim: Int) -> KVCache? {
+        guard compressionStart == 0 else { return nil }
+        switch storage {
+        case .affine(let affine):
+            guard
+                let groupSize = resolvedKVQuantizationGroupSize(
+                    requested: affine.groupSize, keyHeadDim: headDim, valueHeadDim: headDim)
+            else { return nil }
+            return QuantizedKVCache(groupSize: groupSize, bits: affine.bits)
+        case .varianceNormalized(let varn):
+            guard
+                supportsVarianceNormalizedKVCache(
+                    keyHeadDim: headDim, valueHeadDim: headDim, tileSize: varn.tileSize)
+            else { return nil }
+            return VarianceNormalizedKVCache(
+                tileSize: varn.tileSize, keyBits: varn.keyBits, valueBits: varn.valueBits,
+                sinkhornIterations: varn.sinkhornIterations)
+        case .fullPrecision, .turboQuant:
+            return nil
+        }
     }
 }
 

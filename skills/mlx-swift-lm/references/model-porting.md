@@ -8,7 +8,7 @@ Use this skill when adding a new LLM model port from `mlx-lm` (Python) to this r
 2. Create the Swift model file in `Libraries/MLXLLM/Models/YourModel.swift`.
 3. Add a configuration struct that mirrors `config.json` (including defaults).
 4. Implement modules using `@ModuleInfo`/`@ParameterInfo` with keys that match **safetensors** keys.
-5. Implement the top-level model (`LLMModel`, `KVCacheDimensionProvider`) and `sanitize(weights:)`.
+5. Implement the top-level model (`LLMModel`, `KVCacheDimensionProvider` with an explicit `kvCacheStart`) and `sanitize(weights:)`.
 6. Register the model type in `LLMTypeRegistry`, and optionally add a `ModelConfiguration` in `LLMRegistry`.
 
 ## References to open
@@ -276,6 +276,9 @@ public final class YourModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let headDim: IntOrPair
+    // Every attention layer uses attentionWithCacheUpdate, so caches can start compressed.
+    // Return .deferred if any layer calls cache.update directly.
+    public let kvCacheStart: KVCacheStart
 
     fileprivate let model: YourModelModelInner
 
@@ -286,6 +289,7 @@ public final class YourModel: Module, LLMModel, KVCacheDimensionProvider {
         self.vocabularySize = args.vocabularySize
         self.kvHeads = Array(repeating: args.kvHeads, count: args.hiddenLayers)
         self.headDim = .init(args.hiddenSize / args.attentionHeads)
+        self.kvCacheStart = .compressed(headDim: args.hiddenSize / args.attentionHeads)
         self.model = YourModelModelInner(args)
 
         // Only if tie_word_embeddings is false
@@ -380,6 +384,8 @@ and already runs on the adapter and quantization paths.
 ```
 
 2. Optional: add a `ModelConfiguration` in `LLMRegistry` (also in `MLXLLM/LLMModelFactory.swift`). If that registry exposes a list (e.g., `all()`), include the new configuration there.
+
+3. For a speculative drafter, conform it to `MTPDrafterArchitecture` and list it in `drafters()` of the module's `TrampolineModelFactory`. `MTPDrafterTypeRegistry` starts with these drafters, so apps do not register them.
 
 ## Common pitfalls
 

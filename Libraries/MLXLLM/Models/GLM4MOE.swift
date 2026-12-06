@@ -107,7 +107,7 @@ class GLM4MoEMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -289,6 +289,7 @@ public class GLM4MoEModelInner: Module {
 public class GLM4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: GLM4MoEModelInner
     let configuration: GLM4MoEConfiguration

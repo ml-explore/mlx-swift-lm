@@ -184,7 +184,7 @@ final class Qwen38Tests: XCTestCase {
             let model = try await LLMTypeRegistry.shared.createModel(
                 configuration: data, modelType: type)
             XCTAssertEqual(model.toolCallFormat, .qwen35)
-            XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
+            XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.qwen35)
         }
     }
 
@@ -195,7 +195,7 @@ final class Qwen38Tests: XCTestCase {
         let model = try await VLMTypeRegistry.shared.createModel(
             configuration: data, modelType: "qwen3_8")
         XCTAssertEqual(model.toolCallFormat, .qwen35)
-        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
+        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.qwen35)
     }
 
     func testQwen38ExplicitLayerTypes() throws {
@@ -434,9 +434,6 @@ final class Qwen38Tests: XCTestCase {
     // MARK: - MTP Speculative Decoding Registration Tests
 
     func testQwen38MTPRegistrations() async throws {
-        await Qwen35TextMTPRegistration.register()
-        await Qwen35VLMMTPRegistration.register()
-
         let textData = Data(qwen38TextConfigJSON().utf8)
         let vlmData = Data(qwen38VLMConfigJSON().utf8)
 

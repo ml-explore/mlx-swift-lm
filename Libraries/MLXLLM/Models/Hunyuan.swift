@@ -100,7 +100,7 @@ class HunyuanMLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -166,6 +166,7 @@ public class HunyuanModelInner: Module {
 public class HunyuanModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: HunyuanModelInner
     let configuration: HunyuanConfiguration

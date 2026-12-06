@@ -138,6 +138,16 @@ public final class ModelContainer: ModelMemoryReporting {
         try await context.read { try $0.model.memory() }
     }
 
+    /// Evict cached on-demand components. Their next use loads them again.
+    ///
+    /// Uses ``ModelContext/evict(_:)`` with serialized access to the model.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        await context.read { $0.evict(components) }
+    }
+
     /// Authoritative planned cache status for the given generation parameters.
     ///
     /// Reports topology, capacity provenance, and strategy compatibility without
@@ -147,6 +157,18 @@ public final class ModelContainer: ModelMemoryReporting {
     {
         try await perform { context in
             try context.model.cacheStatus(parameters: parameters)
+        }
+    }
+
+    /// Estimate what generation with these parameters will need, before it runs.
+    ///
+    /// Use it, for example, to choose a context length that fits a memory budget.
+    /// For what a cache holds now, use ``KVCacheStatus/memoryBytes``.
+    public func estimator(parameters: GenerateParameters? = nil) async throws
+        -> GenerationEstimator
+    {
+        try await perform { context in
+            try context.model.estimator(parameters: parameters)
         }
     }
 
@@ -173,7 +195,7 @@ public final class ModelContainer: ModelMemoryReporting {
     /// - Returns: Prepared language model input (transferred via `sending`)
     /// - Note: The `sending` keyword indicates the return value is transferred (not shared),
     ///   allowing non-Sendable types like `LMInput` to safely cross isolation boundaries.
-    public func prepare(input: consuming sending UserInput) async throws -> sending LMInput {
+    public func prepare(input: UserInput) async throws -> sending LMInput {
         let processor = await self.processor
         return try await processor.prepare(input: input)
     }

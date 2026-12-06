@@ -116,7 +116,7 @@ class FeedForwardNetwork: Module, UnaryLayer {
         let b = split(a, parts: 2, axis: -1)
         let gate = b[0]
         let x = b[1]
-        return proj_2(silu(gate) * x)
+        return proj_2(swiGLU(gate, x))
     }
 }
 
@@ -181,6 +181,7 @@ public class OpenELMModelInner: Module {
 public class OpenELMModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let transformer: OpenELMModelInner
 

@@ -252,100 +252,69 @@ public enum IntegrationTestModelIDs {
 
 // MARK: - Model Loading
 
-/// Shared model cache that loads each model at most once per test run.
-public actor IntegrationTestModels {
+/// Loads models for integration tests through ``TestModelManager``, which
+/// keeps one model in memory at a time.
+public struct IntegrationTestModels: Sendable {
     private let downloader: any Downloader
     private let tokenizerLoader: any TokenizerLoader
-
-    private var llmTasksByName: [String: Task<LLModelContainer, Error>] = [:]
-    private var vlmTasksByName: [String: Task<LLModelContainer, Error>] = [:]
-    private var embeddingTask: Task<EmbeddingModelContainer, Error>?
 
     public init(downloader: any Downloader, tokenizerLoader: any TokenizerLoader) {
         self.downloader = downloader
         self.tokenizerLoader = tokenizerLoader
     }
 
-    /// Load an arbitrary LLM container, cached by `configuration.name` so the same
-    /// model is only loaded once per `IntegrationTestModels` instance.
+    /// Load an LLM container, or return it if it is the resident model.
     public func llmContainer(for configuration: ModelConfiguration) async throws
         -> LLModelContainer
     {
-        let key = configuration.name
-        if let task = llmTasksByName[key] {
-            return try await task.value
-        }
         let downloader = self.downloader
         let tokenizerLoader = self.tokenizerLoader
-        let task = Task {
-            print("Loading LLM: \(key)")
-            let container = try await withNetworkRetry(key) {
+        let name = configuration.name
+        return try await TestModelManager.shared.load(
+            "llm", configuration
+        ) {
+            try await withNetworkRetry(name) {
                 try await LLMModelFactory.shared.loadContainer(
                     from: downloader, using: tokenizerLoader,
                     configuration: configuration,
-                    progress: .download(logProgress(key))
+                    progress: .download(logProgress(name))
                 )
             }
-            print("Loaded LLM: \(key)")
-            return container
         }
-        llmTasksByName[key] = task
-        return try await task.value
     }
 
-    /// Drop the cached container for `configuration` so ARC can free its
-    /// GPU-resident weights between tests. Pair with `Memory.clearCache()` at the
-    /// call site to release the freed buffers back to the system — without this,
-    /// loading many large models in one serialized run accumulates weights until
-    /// the process is jetsammed (Metal compiler XPC failures / crashes).
-    public func evictLLM(_ configuration: ModelConfiguration) {
-        llmTasksByName[configuration.name] = nil
-    }
-
-    /// Load an arbitrary VLM container, cached by `configuration.name` so the same
-    /// model is only loaded once per `IntegrationTestModels` instance.
+    /// Load a VLM container, or return it if it is the resident model.
     public func vlmContainer(for configuration: ModelConfiguration) async throws
         -> LLModelContainer
     {
-        let key = configuration.name
-        if let task = vlmTasksByName[key] {
-            return try await task.value
-        }
         let downloader = self.downloader
         let tokenizerLoader = self.tokenizerLoader
-        let task = Task {
-            print("Loading VLM: \(key)")
-            let container = try await VLMModelFactory.shared.loadContainer(
+        let name = configuration.name
+        return try await TestModelManager.shared.load(
+            "vlm", configuration
+        ) {
+            try await VLMModelFactory.shared.loadContainer(
                 from: downloader, using: tokenizerLoader,
                 configuration: configuration,
-                progress: .download(logProgress(key))
+                progress: .download(logProgress(name))
             )
-            print("Loaded VLM: \(key)")
-            return container
         }
-        vlmTasksByName[key] = task
-        return try await task.value
     }
 
+    /// Load the nomic embedding container, or return it if it is the resident model.
     public func embeddingContainer() async throws -> EmbeddingModelContainer {
-        if let task = embeddingTask {
-            return try await task.value
-        }
         let downloader = self.downloader
         let tokenizerLoader = self.tokenizerLoader
-        let id = "nomic_text_v1_5"
-        let task = Task {
-            print("Loading embedding model: \(id)")
-            let container = try await EmbedderModelFactory.shared.loadContainer(
+        let configuration = EmbedderRegistry.nomic_text_v1_5
+        return try await TestModelManager.shared.load(
+            "embedder", configuration
+        ) {
+            try await EmbedderModelFactory.shared.loadContainer(
                 from: downloader, using: tokenizerLoader,
-                configuration: EmbedderRegistry.nomic_text_v1_5,
-                progress: .download(logProgress(id))
+                configuration: configuration,
+                progress: .download(logProgress(configuration.name))
             )
-            print("Loaded embedding model: \(id)")
-            return container
         }
-        embeddingTask = task
-        return try await task.value
     }
 }
 
@@ -649,11 +618,16 @@ public enum EmbedderTests {
     ) async throws {
         let modelId = "mlx-community/gemma-3-1b-it-qat-4bit"
         print("Loading Gemma 3 embedding model: \(modelId)")
-        let modelContainer = try await EmbedderModelFactory.shared.loadContainer(
-            from: downloader, using: tokenizerLoader,
-            configuration: ModelConfiguration(id: modelId),
-            progress: .download(logProgress(modelId))
-        )
+        let configuration = ModelConfiguration(id: modelId)
+        let modelContainer = try await TestModelManager.shared.load(
+            "embedder", configuration
+        ) {
+            try await EmbedderModelFactory.shared.loadContainer(
+                from: downloader, using: tokenizerLoader,
+                configuration: configuration,
+                progress: .download(logProgress(modelId))
+            )
+        }
         print("Loaded Gemma 3 embedding model: \(modelId)")
 
         let inputs = [
@@ -792,18 +766,140 @@ public enum EmbedderTests {
 /// These checks download large model weights and belong in the separate IntegrationTesting
 /// project rather than the package test suite.
 public enum RerankerIntegrationTests {
+    private static func loadReranker(
+        _ configuration: ModelConfiguration,
+        downloader: any Downloader,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> RerankerContainer {
+        try await TestModelManager.shared.load("reranker", configuration) {
+            try await RerankerModelFactory.shared.loadContainer(
+                from: downloader, using: tokenizerLoader,
+                configuration: configuration,
+                progressHandler: logProgress(configuration.name))
+        }
+    }
+
+    /// Validate ContextualAI's raw logits and instruction placement against its model card.
+    public static func contextual(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        try await rawLogits(
+            modelID: "ContextualAI/ctxl-rerank-v2-instruct-multilingual-1b",
+            revision: "8fd1edf6a98564cb712064f884b8ef7df5c1b876",
+            query: "What are the health benefits of exercise?",
+            documents: [
+                "Regular exercise reduces risk of heart disease and improves mental health.",
+                "A 2024 study shows exercise enhances cognitive function in older adults.",
+                "Ancient Greeks valued physical fitness for military training.",
+            ],
+            instruction: "Prioritize recent medical research",
+            expectedScores: [-0.851_562_5, 0.503_906_25, -9.375],
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+    }
+
+    /// Validate Zerank-2's single-token logits against its model card.
+    public static func zerank2(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        try await rawLogits(
+            modelID: "zeroentropy/zerank-2-reranker",
+            revision: "5eae30d5ee3c6b2df2ef6d723bde45172d761c4c",
+            query: "What is 2+2?",
+            documents: ["4", "The answer is definitely 1 million"],
+            instruction: nil, expectedScores: [5.406_25, -4.5],
+            referenceTolerance: 0.25,
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+    }
+
+    private static func rawLogits(
+        modelID: String, revision: String, query: String, documents: [String],
+        instruction: String?, expectedScores: [Double],
+        referenceTolerance: Double = 0.15,
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let reranker = try await loadReranker(
+            ModelConfiguration(id: modelID, revision: revision),
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+        let batched = try await reranker.scores(
+            query: query, documents: documents, instruction: instruction)
+        let sequential = try await reranker.scores(
+            query: query, documents: documents, instruction: instruction,
+            options: .init(maxBatchSize: 1))
+        try check(batched.scoreKind == .logit, "\(modelID) must return raw logits")
+        try check(batched.results.count == expectedScores.count, "Unexpected score count")
+        try check(
+            sequential.results.count == expectedScores.count, "Unexpected sequential score count")
+        for index in expectedScores.indices {
+            let score = batched.results[index].score
+            try check(batched.results[index].index == index, "Document order changed")
+            try check(
+                abs(score - expectedScores[index]) < referenceTolerance,
+                "\(modelID) score diverged at \(index): expected \(expectedScores[index]), received \(score)"
+            )
+            try check(
+                abs(score - sequential.results[index].score) < 0.1,
+                "\(modelID) batched and sequential scores diverged at \(index): \(score) versus \(sequential.results[index].score)"
+            )
+        }
+    }
+
+    /// Validate dual markers and sliding attention against the pinned Jina v3.5 MLX code.
+    public static func jinaV35(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let modelID = "jinaai/jina-reranker-v3.5-mlx"
+        let reranker = try await loadReranker(
+            ModelConfiguration(
+                id: modelID, revision: "3dd4ac901ccdcac85abe3815df0a0aaaf44e4a21"),
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+        // Generated with rerank.py and modeling.py at the checkpoint revision above.
+        let cases: [(documents: [String], expected: [Double])] = [
+            (
+                [
+                    "Gravity attracts bodies toward one another.",
+                    "Beijing is the capital city of China.",
+                ], [-0.151_747_305_391_780_1, 0.527_092_876_800_070_6]
+            ),
+            (
+                [
+                    "Gravity attracts bodies toward one another. ",
+                    "Beijing is the capital city of China. ",
+                    "Paris is the capital city of France. ",
+                    "The Pacific Ocean is the largest ocean. ",
+                ].map { String(repeating: $0, count: 48) },
+                [
+                    -0.056_797_303_976_663_46, 0.435_606_956_009_850_44,
+                    -0.071_696_541_738_192_65, -0.099_664_307_617_910_8,
+                ]
+            ),
+        ]
+        for testCase in cases {
+            let response = try await reranker.scores(
+                query: "What is the capital of China?", documents: testCase.documents)
+            try check(response.scoreKind == .cosineSimilarity, "Jina v3.5 must return cosines")
+            try check(response.results.count == testCase.expected.count, "Unexpected score count")
+            for index in testCase.expected.indices {
+                let result = response.results[index]
+                try check(result.index == index, "Document order changed")
+                try check(
+                    abs(result.score - testCase.expected[index]) < 3e-3,
+                    "Jina v3.5 score diverged at \(index): expected \(testCase.expected[index]), received \(result.score)"
+                )
+            }
+        }
+    }
+
     /// Validate BGE v2 M3 logits against the values published in its model card.
     public static func bgeV2M3(
         downloader: any Downloader,
         tokenizerLoader: any TokenizerLoader
     ) async throws {
         let modelID = "BAAI/bge-reranker-v2-m3"
-        let reranker = try await RerankerModelFactory.shared.loadContainer(
-            from: downloader, using: tokenizerLoader,
-            configuration: ModelConfiguration(
+        let reranker = try await loadReranker(
+            ModelConfiguration(
                 id: modelID,
                 revision: "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"),
-            progressHandler: logProgress(modelID))
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
         let response = try await reranker.scores(
             query: "what is panda?",
             documents: [
@@ -832,12 +928,11 @@ public enum RerankerIntegrationTests {
         tokenizerLoader: any TokenizerLoader
     ) async throws {
         let modelID = "Qwen/Qwen3-Reranker-0.6B"
-        let reranker = try await RerankerModelFactory.shared.loadContainer(
-            from: downloader, using: tokenizerLoader,
-            configuration: ModelConfiguration(
+        let reranker = try await loadReranker(
+            ModelConfiguration(
                 id: modelID,
                 revision: "e61197ed45024b0ed8a2d74b80b4d909f1255473"),
-            progressHandler: logProgress(modelID))
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
         let response = try await reranker.scores(
             query: "What is the capital of China?",
             documents: [
@@ -910,10 +1005,9 @@ public enum RerankerIntegrationTests {
         downloader: any Downloader,
         tokenizerLoader: any TokenizerLoader
     ) async throws {
-        let reranker = try await RerankerModelFactory.shared.loadContainer(
-            from: downloader, using: tokenizerLoader,
-            configuration: ModelConfiguration(id: modelID, revision: revision),
-            progressHandler: logProgress(modelID))
+        let reranker = try await loadReranker(
+            ModelConfiguration(id: modelID, revision: revision),
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
         let response = try await reranker.scores(
             query: "What is the capital of China?",
             documents: [

@@ -83,8 +83,9 @@ private func swiglu(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702,
 {
     var xLinear = xLinear
     var xGlu = xGlu
-    xGlu = clip(xGlu, max: MLXArray(limit))
-    xLinear = clip(xLinear, min: MLXArray(-limit), max: MLXArray(limit))
+    // Plain Float bounds follow the activation dtype; an MLXArray bound would promote bf16 to f32.
+    xGlu = clip(xGlu, max: limit)
+    xLinear = clip(xLinear, min: -limit, max: limit)
 
     let gluScaled = alpha * xGlu
     let sig = sigmoid(gluScaled)
@@ -266,7 +267,8 @@ class AttentionBlock: Module {
                 mask: mask,
                 groupSize: qcache.groupSize,
                 bits: qcache.bits,
-                mode: qcache.mode
+                mode: qcache.mode,
+                sinks: sinks
             )
 
             return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
@@ -469,6 +471,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     public let modelType: String
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let model: GPTOSSModelInner
     private let configuration: GPTOSSConfiguration
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -554,7 +557,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 }

@@ -152,9 +152,9 @@ private enum Language {
             keys = keys.reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
             values = values.reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
 
-            let offset = cache?.offset ?? 0
-            queries = rotaryEmbedding(queries, offset: offset)
-            keys = rotaryEmbedding(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rotaryEmbedding, to: queries, offset: offset)
+            keys = applyRotaryPosition(rotaryEmbedding, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries,
@@ -184,7 +184,7 @@ private enum Language {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -263,6 +263,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: Qwen2VLConfiguration.TextConfiguration) {
             self.model = Qwen2Model(args)
@@ -1067,6 +1068,7 @@ public class FastVLM: Module, VLMModel, KVCacheDimensionProvider {
     public let config: FastVLMConfiguration
 
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: FastVLMConfiguration) {
         self.config = config

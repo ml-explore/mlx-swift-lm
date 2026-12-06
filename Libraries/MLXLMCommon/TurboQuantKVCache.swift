@@ -698,6 +698,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     private var valPackedMSE: MLXArray?
     private var valNorms: MLXArray?
     private var compressedAllocSteps = 0
+    private var headDim: Int?
 
     /// Per-dimension key calibration scale s ∈ ℝ^dim, computed once at
     /// compressRawCache time from the full prefill K cache and reused for
@@ -820,6 +821,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     /// Prefill update: store raw K/V, return raw. Zero encoding overhead.
     /// Uses KVCacheSimple-style allocation with concatenated growth.
     override public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        headDim = keys.dim(-1)
         let previous = self.offset
 
         let reset =
@@ -1029,6 +1031,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     /// Only values are encoded via the fused Metal kernel.
     private func encodeNewToken(keys: MLXArray, values: MLXArray) {
         let headDim = keys.dim(-1)
+        self.headDim = headDim
         let B = keys.dim(0)
         let H = keys.dim(1)
         let numSteps = keys.dim(2)
@@ -1175,8 +1178,9 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     /// Q×K scoring + online softmax + Attn×V aggregation. No intermediate score or weight
     /// arrays are materialized. This reduces 3 dispatches (score + softmax + value) to 1.
     ///
-    /// For L>1 (prefill chunks): falls back to separate score → softmax → value kernels
-    /// since causal masking across multiple query positions requires the full score matrix.
+    /// For L>1 (prefill chunks): chunks of `fusedAttentionMinimumLength` or more decode
+    /// the cache and run `MLXFast.scaledDotProductAttention` in the rotated basis. Shorter
+    /// chunks use the compressed-domain score, softmax and value kernels.
     ///
     /// In rawKeyMode: uses standard matmul for Q*K scoring (raw FP16 keys, no rotation),
     /// then compressed-domain Metal kernel for Attn*V (TurboQuant compressed values).
@@ -1292,6 +1296,28 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 }
                 let out = rotated.reshaped([B, nQHeads, 1, headDim])
                 return out.dtype == queries.dtype ? out : out.asType(queries.dtype)
+            }
+
+            if L >= Self.fusedAttentionMinimumLength {
+                let keys: MLXArray
+                if affineKeyMode {
+                    guard let kw = affKeyW, let ks = affKeyScales, let kb = affKeyBiases else {
+                        return queries
+                    }
+                    keys = dequantized(
+                        kw[.ellipsis, ..<tokenCount, 0...],
+                        scales: ks[.ellipsis, ..<tokenCount, 0...],
+                        biases: kb[.ellipsis, ..<tokenCount, 0...],
+                        groupSize: keyGroupSize, bits: 8, mode: .affine)
+                } else {
+                    guard let rk = rawKeys else { return queries }
+                    keys = rk[.ellipsis, ..<tokenCount, 0...]
+                }
+                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: keys.asType(queries.dtype),
+                    values: decodedRotatedValues(dtype: queries.dtype),
+                    scale: scale, mask: mask)
+                return matmul(rotatedOutput, valRotation).asType(queries.dtype)
             }
 
             var scores: MLXArray
@@ -1424,6 +1450,23 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     keyBits: self.keyBits, valueBits: self.valueBits, dim: headDim,
                     valRotation: valRotation
                 ).reshaped([B, nQHeads, L, headDim])
+            } else if L >= Self.fusedAttentionMinimumLength {
+                // Scores are dot products in the rotated, calibrated key basis.
+                var keyQueries = keyMSECodec.prepareQueries(queries)
+                if let keyCalibScale {
+                    keyQueries = keyQueries * keyCalibScale
+                }
+                let rotatedKeys = keyMSECodec.decodeRotated(
+                    MSECodecState(
+                        norms: keyNorms![.ellipsis, ..<tokenCount],
+                        packedIndices: keyPackedMSE![.ellipsis, ..<tokenCount, 0...],
+                        tokenCount: tokenCount, dim: headDim, bits: keyBits))
+                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                    queries: keyQueries.asType(queries.dtype),
+                    keys: rotatedKeys.asType(queries.dtype),
+                    values: decodedRotatedValues(dtype: queries.dtype),
+                    scale: scale, mask: mask)
+                output = matmul(rotatedOutput, valRotation)
             } else if case .causal = mask {
                 // Causal TurboFlashAttention path (prefill, L>1)
                 let queryOffset = tokenCount - L
@@ -1490,6 +1533,77 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
         // does not promote the whole downstream stream (and every later
         // layer's KV cache) to f32.
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
+    }
+
+    override public func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+        guard offset > 0 else { return nil }
+
+        if !isCompressed {
+            guard let rawKeys, let rawValues else { return nil }
+            return (
+                rawKeys[.ellipsis, ..<offset, 0...],
+                rawValues[.ellipsis, ..<offset, 0...]
+            )
+        }
+
+        guard let valPackedMSE, let valNorms else { return nil }
+        let resolvedHeadDim =
+            headDim ?? rawKeys?.dim(-1)
+            ?? (valPackedMSE.dim(-1) * 32 / valueBits)
+        ensureCodecs(headDim: resolvedHeadDim)
+        guard let valueMSECodec else { return nil }
+
+        let valueState = MSECodecState(
+            norms: valNorms[.ellipsis, ..<offset],
+            packedIndices: valPackedMSE[.ellipsis, ..<offset, 0...],
+            tokenCount: offset,
+            dim: resolvedHeadDim,
+            bits: valueBits)
+        let denseValues = valueMSECodec.decode(valueState)
+
+        let denseKeys: MLXArray
+        if rawKeyMode {
+            guard let rawKeys else { return nil }
+            denseKeys = rawKeys[.ellipsis, ..<offset, 0...]
+        } else if affineKeyMode {
+            guard let affKeyW, let affKeyScales, let affKeyBiases else { return nil }
+            denseKeys = dequantized(
+                affKeyW[.ellipsis, ..<offset, 0...],
+                scales: affKeyScales[.ellipsis, ..<offset, 0...],
+                biases: affKeyBiases[.ellipsis, ..<offset, 0...],
+                groupSize: keyGroupSize,
+                bits: 8)
+        } else {
+            guard let keyPackedMSE, let keyNorms, let keyMSECodec else { return nil }
+            let keyState = MSECodecState(
+                norms: keyNorms[.ellipsis, ..<offset],
+                packedIndices: keyPackedMSE[.ellipsis, ..<offset, 0...],
+                tokenCount: offset,
+                dim: resolvedHeadDim,
+                bits: keyBits)
+            denseKeys = keyMSECodec.decode(keyState, scale: keyCalibScale)
+        }
+
+        return (denseKeys, denseValues)
+    }
+
+    /// Shortest query chunk that decodes the cache and runs the fused SDPA kernel.
+    ///
+    /// Longer chunks would otherwise build the full score matrix. Shorter ones
+    /// (decode, speculative verify) stay on the compressed-domain kernels.
+    static let fusedAttentionMinimumLength = 16
+
+    /// Values decoded in the value codec's rotated basis, `[B, H, T, D]`.
+    private func decodedRotatedValues(dtype: DType) -> MLXArray {
+        guard let valueMSECodec, let valPackedMSE, let valNorms else {
+            preconditionFailure("TurboQuant values are not compressed")
+        }
+        return valueMSECodec.decodeRotated(
+            MSECodecState(
+                norms: valNorms[.ellipsis, ..<offset],
+                packedIndices: valPackedMSE[.ellipsis, ..<offset, 0...],
+                tokenCount: offset, dim: valueMSECodec.dim, bits: valueBits)
+        ).asType(dtype)
     }
 
     // MARK: - Memory Reporting
@@ -1610,13 +1724,19 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
 
     override public var metaState: [String] {
         get {
-            ["\(offset)", "\(bits)", "\(keyBits)", "\(valueBits)", "\(seed)"]
+            [
+                "\(offset)", "\(bits)", "\(keyBits)", "\(valueBits)", "\(seed)",
+                headDim.map(String.init) ?? "None",
+            ]
         }
         set {
             guard newValue.count >= 5,
                 let o = Int(newValue[0])
             else { return }
             offset = o
+            if newValue.count >= 6, newValue[5] != "None" {
+                headDim = Int(newValue[5])
+            }
         }
     }
 
@@ -1648,6 +1768,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed,
             keyGroupSize: keyGroupSize)
         new.offset = offset
+        new.headDim = headDim
         new.keyMSECodec = keyMSECodec
         new.valueMSECodec = valueMSECodec
         // Like `state`, keep only the positions this cache holds. A slice is a new array
@@ -1774,7 +1895,9 @@ public func maybeTurboQuantizeKVCache(
 
     var awaitsCompressionStart = false
     KVCacheTree.rewrite(&cache) { leaf in
-        guard case .simple(let simple) = leaf.kind else { return leaf.cache }
+        guard case .simple(let simple) = leaf.kind, !(simple is DirectAttentionKVCache) else {
+            return leaf.cache
+        }
         guard simple.offset > quantizedKVStart else {
             awaitsCompressionStart = true
             return simple

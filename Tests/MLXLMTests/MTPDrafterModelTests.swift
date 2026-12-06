@@ -86,6 +86,7 @@ func testMTPDrafterContainerPerform() async {
 /// Minimal LanguageModel implementation for test plumbing only.
 private final class DummyLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput, cache: [KVCache], state _: LMOutput.State?, prefill _: PrefillParameters

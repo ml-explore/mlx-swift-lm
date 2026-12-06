@@ -680,7 +680,7 @@ public class Gemma3nLanguageModel: Module {
             let layerType = layerTypes[i]
             switch layerType {
             case "full_attention", "global_attention":
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             case "sliding_attention":
                 return try makeSlidingWindowKVCache(
                     parameters: parameters, window: slidingWindow)

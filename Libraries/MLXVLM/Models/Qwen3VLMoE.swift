@@ -269,7 +269,7 @@ enum Qwen3VLMoELanguage {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -442,6 +442,7 @@ enum Qwen3VLMoELanguage {
         let config: Qwen3VLMoEConfiguration
         let textConfig: Qwen3VLMoEConfiguration.TextConfiguration
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ config: Qwen3VLMoEConfiguration) {
             self.config = config
@@ -511,21 +512,9 @@ enum Qwen3VLMoELanguage {
                         positionIds = broadcast(positionIds!, to: [3, batch, seqLength])
                     }
                 } else if let cache, let ropeDeltas = state[qwen3VLMoERopeDeltasKey] {
-                    let batch = inputOrEmbeddings.dim(0)
-                    let seqLength = inputOrEmbeddings.dim(1)
-                    let lastCacheOffset = cache.last?.offset ?? 0
-
-                    var delta = MLXArray(lastCacheOffset).asType(.int32) + ropeDeltas.asType(.int32)
-
-                    var base = MLXArray(0 ..< seqLength).asType(.int32)
-                    base = broadcast(base[.newAxis, 0...], to: [batch, seqLength])
-
-                    if delta.dim(0) == 1 && batch > 1 {
-                        delta = repeated(delta, count: batch, axis: 0)
-                    }
-
-                    base = base + delta
-                    positionIds = broadcast(base[.newAxis, 0..., 0...], to: [3, batch, seqLength])
+                    positionIds = QwenVL.decodePositionIds(
+                        cache: cache.last, ropeDeltas: ropeDeltas,
+                        batch: inputOrEmbeddings.dim(0), length: inputOrEmbeddings.dim(1))
                 }
             }
 
@@ -564,6 +553,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers
@@ -647,7 +637,10 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let inputIds = input.text.tokens
+        // The language model reads positions off [batch, sequence], so a rank-1
+        // prompt on a warm cache would trap there.
+        let tokens = input.text.tokens
+        let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
 
         var pixelValues: MLXArray?
         var imageFrames: [THW]? = nil
@@ -820,6 +813,19 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         return false
+    }
+}
+
+extension Qwen3VLMoE: ModelStateRewinding {
+
+    public func rewoundState(
+        _ state: LMOutput.State, keeping prefix: [Int], dropping dropped: [Int]
+    ) -> LMOutput.State? {
+        QwenVL.rewoundState(
+            state, keeping: prefix, dropping: dropped,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            key: qwen3VLMoERopeDeltasKey)
     }
 }
 

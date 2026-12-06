@@ -114,6 +114,21 @@ public struct KVCacheStatus: Sendable, Hashable {
         case ignored
     }
 
+    /// Status of a session's prompt recovery checkpoints.
+    public struct Checkpoint: Sendable, Hashable {
+        /// Number of prompt tokens represented by the longest checkpoint.
+        /// Restoring it returns the cache to the end of this prefix.
+        public let tokens: Int
+        /// Bytes of cache tensors retained by every checkpoint.
+        /// These tensors can share storage with a restored cache or forked session.
+        public let memory: Int
+
+        package init(tokens: Int, memory: Int) {
+            self.tokens = tokens
+            self.memory = memory
+        }
+    }
+
     public let phase: Phase
     /// `nil` when no capacity or compression behavior was requested.
     public let requestedConfiguration: KVCacheConfiguration?
@@ -122,6 +137,8 @@ public struct KVCacheStatus: Sendable, Hashable {
     public let layers: [KVCacheLayerStatus]
     /// Authoritative model-wide position for realized session storage.
     public let processedTokenCount: Int?
+    /// The prompt recovery checkpoints, or `nil` when none is retained.
+    public let checkpoint: Checkpoint?
     public let capacityDisposition: CapacityDisposition
     public let capacityAppliedLayerCount: Int
     public let capacityUnappliedLayerCount: Int
@@ -155,7 +172,7 @@ public struct KVCacheStatus: Sendable, Hashable {
         layers.count { $0.state == .skipped }
     }
 
-    /// Bytes allocated across all layers.
+    /// Bytes allocated across the live cache layers. Checkpoint storage is reported separately.
     public var memoryBytes: Int {
         layers.reduce(0) { $0 + $1.memoryBytes }
     }
@@ -179,14 +196,16 @@ public struct KVCacheStatus: Sendable, Hashable {
         cache: [KVCache],
         plan: KVCachePlan,
         phase: Phase,
-        processedTokenCount: Int? = nil
+        processedTokenCount: Int? = nil,
+        checkpoint: Checkpoint? = nil
     ) {
         self.init(
             cache: cache,
             configuration: plan.configuration,
             requestSource: plan.requestSource,
             phase: phase,
-            processedTokenCount: processedTokenCount)
+            processedTokenCount: processedTokenCount,
+            checkpoint: checkpoint)
     }
 
     private init(
@@ -194,7 +213,8 @@ public struct KVCacheStatus: Sendable, Hashable {
         configuration: KVCacheConfiguration?,
         requestSource: RequestSource?,
         phase: Phase,
-        processedTokenCount: Int?
+        processedTokenCount: Int?,
+        checkpoint: Checkpoint? = nil
     ) {
         let layers = kvCacheLayerStatuses(cache: cache, configuration: configuration)
         let capacity = Self.capacityOutcome(
@@ -207,6 +227,7 @@ public struct KVCacheStatus: Sendable, Hashable {
         self.requestSource = requestSource
         self.layers = layers
         self.processedTokenCount = processedTokenCount
+        self.checkpoint = checkpoint
         self.capacityDisposition = capacity.disposition
         self.capacityAppliedLayerCount = capacity.applied
         self.capacityUnappliedLayerCount = capacity.unapplied
@@ -290,15 +311,48 @@ public func attentionCacheKind(parameters: GenerateParameters?) throws -> CacheL
         keep: capacity.preservedPrefixTokens)
 }
 
+/// How a full-attention cache starts when the cache strategy compresses.
+public enum KVCacheStart: Sendable, Hashable {
+    /// The layer attends through a compressed-cache-aware route from its first forward
+    /// call, including prefill.
+    ///
+    /// A strategy that compresses from token 0 and supports `headDim` then starts
+    /// compressed, so the first prefill never holds a full-precision cache. Any other
+    /// request starts at full precision, as ``deferred`` does.
+    case compressed(headDim: Int)
+
+    /// The cache starts at full precision. Dynamic conversion compresses it after the
+    /// first prefill.
+    case deferred
+}
+
 /// Build a standard full-attention ``KVCache`` that honors the requested capacity.
 ///
+/// `start` states whether the layer can attend over a compressed cache from token 0.
+/// Compressed caches reject plain `KVCache.update` with a fatal error, so pass
+/// ``KVCacheStart/deferred`` unless every forward call goes through a route such as
+/// ``attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``.
+///
 /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
-public func makeAttentionKVCache(parameters: GenerateParameters?) throws -> KVCache {
-    if let capacity = try parameters?.effectiveKVCacheCapacity() {
+public func makeAttentionKVCache(
+    parameters: GenerateParameters?, start: KVCacheStart
+) throws -> KVCache {
+    let configuration = try parameters?.resolvedKVCacheConfiguration()
+    if let capacity = configuration?.capacity {
         return capacity.makeRotatingCache(
-            rewindCapacity: parameters?.kvCache?.rewind?.maxTokens ?? 0)
+            rewindCapacity: configuration?.rewind?.maxTokens ?? 0)
+    }
+    if case .compressed(let headDim) = start,
+        let compressed = configuration?.strategy.makeEmptyCache(headDim: headDim)
+    {
+        return compressed
     }
     return KVCacheSimple()
+}
+
+@available(*, deprecated, message: "Pass start: explicitly")
+public func makeAttentionKVCache(parameters: GenerateParameters?) throws -> KVCache {
+    try makeAttentionKVCache(parameters: parameters, start: .deferred)
 }
 
 /// Architecture-imposed sliding-window attention kind, capped by legacy `maxKVSize`.
@@ -343,16 +397,30 @@ public func hybridAttentionCacheKind(
 /// Full-attention cache if the layer is not sliding-window; otherwise the
 /// architecture sliding window capped by legacy `maxKVSize`.
 ///
+/// `start` applies to full-attention layers as in ``makeAttentionKVCache(parameters:start:)``.
+///
 /// - Throws: ``KVCacheConfigurationError`` when the request or window is invalid.
+public func makeHybridAttentionKVCache(
+    parameters: GenerateParameters?,
+    slidingWindow: Int?,
+    usesSlidingWindow: Bool,
+    start: KVCacheStart
+) throws -> KVCache {
+    if usesSlidingWindow, let slidingWindow {
+        return try makeSlidingWindowKVCache(parameters: parameters, window: slidingWindow)
+    }
+    return try makeAttentionKVCache(parameters: parameters, start: start)
+}
+
+@available(*, deprecated, message: "Pass start: explicitly")
 public func makeHybridAttentionKVCache(
     parameters: GenerateParameters?,
     slidingWindow: Int?,
     usesSlidingWindow: Bool
 ) throws -> KVCache {
-    if usesSlidingWindow, let slidingWindow {
-        return try makeSlidingWindowKVCache(parameters: parameters, window: slidingWindow)
-    }
-    return try makeAttentionKVCache(parameters: parameters)
+    try makeHybridAttentionKVCache(
+        parameters: parameters, slidingWindow: slidingWindow,
+        usesSlidingWindow: usesSlidingWindow, start: .deferred)
 }
 
 /// The smaller of the architecture window and legacy `maxKVSize`.

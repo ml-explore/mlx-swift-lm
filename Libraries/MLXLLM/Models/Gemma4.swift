@@ -50,6 +50,7 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
 
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// The text model, exposed at `@_spi(GemmaEncoder)` scope.
     ///

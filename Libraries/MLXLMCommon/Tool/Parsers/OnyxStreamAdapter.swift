@@ -171,6 +171,10 @@ private struct OnyxProtocolDecoder {
     private var responseDetokenizer: any StreamingDetokenizer
     private(set) var isInsideReasoning = false
 
+    /// Whether the latest token streamed private or visible text that ends in a
+    /// visible character. Headers, tool frames, and closing markers never do.
+    private(set) var endsInVisibleText = false
+
     init?(
         tokenizer: any Tokenizer, tools: [[String: any Sendable]]?,
         toolCallPolicy: ToolCallPolicy = .init()
@@ -193,6 +197,7 @@ private struct OnyxProtocolDecoder {
     }
 
     private mutating func route(_ step: OnyxParseStep) -> TokenStreamEvent? {
+        endsInVisibleText = false
         switch step {
         case .consumed:
             isInsideReasoning = false
@@ -206,12 +211,14 @@ private struct OnyxProtocolDecoder {
                 isInsideReasoning = true
                 reasoningDetokenizer.append(token: token)
                 if let text = reasoningDetokenizer.next(), !text.isEmpty {
+                    endsInVisibleText = text.last?.isWhitespace == false
                     return .reasoning(text)
                 }
             case .user:
                 isInsideReasoning = false
                 responseDetokenizer.append(token: token)
                 if let text = responseDetokenizer.next(), !text.isEmpty {
+                    endsInVisibleText = text.last?.isWhitespace == false
                     return .response(text)
                 }
             case .tool, .unknown:
@@ -231,10 +238,13 @@ private struct OnyxProtocolDecoder {
                 return text.map(TokenStreamEvent.response)
             case .tool(let recipient):
                 let text = tokenizer.decode(tokenIds: payload, skipSpecialTokens: false)
+                guard offers(recipient) else {
+                    return .rejectedToolCall(rejection(.undeclaredTool, recipient, text))
+                }
                 guard var call = toolParser.parse(content: text, tools: tools),
                     call.function.name == recipient
                 else {
-                    return .protocolError("Rejected Onyx tool frame for recipient \(recipient)")
+                    return .rejectedToolCall(rejection(.malformedSyntax, recipient, text))
                 }
                 // The ATEM parser already enforces required parameters and
                 // typed values; check the full schema before the call leaves.
@@ -246,11 +256,8 @@ private struct OnyxProtocolDecoder {
                         in: tools)
                 {
                     return .rejectedToolCall(
-                        RejectedToolCall(
-                            reason: .invalidArguments,
-                            format: .atem,
-                            toolName: call.function.name,
-                            rawText: text,
+                        rejection(
+                            .invalidArguments, recipient, text,
                             detail: ToolSchemaValidator.describe(violations)))
                 }
                 return .toolCall(
@@ -268,6 +275,24 @@ private struct OnyxProtocolDecoder {
         }
         return nil
     }
+
+    /// Whether the caller supplied a function with this name. Accepts the same
+    /// wrapped and bare schema shapes as the ATEM parser.
+    private func offers(_ name: String) -> Bool {
+        tools?.contains { tool in
+            let function = (tool["function"] as? [String: any Sendable]) ?? tool
+            return function["name"] as? String == name
+        } ?? false
+    }
+
+    private func rejection(
+        _ reason: RejectedToolCall.Reason, _ recipient: String, _ text: String,
+        detail: String? = nil
+    ) -> RejectedToolCall {
+        RejectedToolCall(
+            reason: reason, format: .atem, toolName: recipient, rawText: text,
+            detail: detail ?? reason.diagnosticDetail)
+    }
 }
 
 /// Token-stream decoder for Muse Glimmer's Onyx framing and ATEM tool calls.
@@ -279,6 +304,12 @@ struct OnyxStreamAdapter: TokenStreamDecoder {
     let receivesStopTokens = true
 
     var isInsideReasoning: Bool { protocolDecoder.isInsideReasoning }
+
+    /// A step can end inside a private or visible frame, after text that ends in a
+    /// visible character, with no stop-string prefix held back.
+    var canEndForSteering: Bool {
+        protocolDecoder.endsInVisibleText && stopStringFilter.buffer.isEmpty
+    }
 
     init?(
         tokenizer: any Tokenizer,

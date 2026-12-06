@@ -674,6 +674,7 @@ func testDraftBlockAcceptsGemma4UnifiedTarget() throws {
 
 private final class NonGemmaTarget: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput,

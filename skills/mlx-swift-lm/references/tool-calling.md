@@ -39,6 +39,7 @@ mlx-swift-lm supports function calling / tool use with multiple model-specific f
 | `.minimaxM2` | MiniMax M2 | `<invoke name="f"><parameter name="k">v</parameter></invoke>` |
 | `.miniCPM5` | MiniCPM5 | `<function name="f"><param name="k">v</param></function>` |
 | `.atem` | Muse Glimmer (Onyx ATEM) | `<atem:function_calls><atem:invoke name="f">...</atem:invoke></atem:function_calls>` |
+| `.inkling` | Inkling 2 | Message frames, not a JSON dialect: thinking, text and tool calls each arrive in a `<\|message_model\|>` frame, e.g. `<\|message_model\|>f<\|content_invoke_tool_json\|>{"name":"f","args":{...}}<\|end_message\|>` |
 | `.mistral` | Mistral3 | `[TOOL_CALLS]get_weather [ARGS]{"location":"Tokyo"}` |
 | `.llama3` | Llama 3 | `<\|python_tag\|>{"name":"func","parameters":{...}}` |
 | `.gptOSS` | GPT-OSS | Full Harmony protocol, not a JSON dialect: `<\|channel\|>commentary to=functions.get_weather<\|message\|>{...}<\|call\|>` |
@@ -312,6 +313,39 @@ if let toolCall = detectedToolCall {
     let finalResponse = try await session.respond(to: "")
 }
 ```
+
+## Automatic Dispatch with ChatSession
+
+Pass `toolDispatch` and `ChatSession` runs each accepted call, adds the result,
+and lets the model answer it within the same response:
+
+```swift
+let session = ChatSession(
+    modelContainer,
+    generateParameters: .init(toolCallPolicy: .init(dispatch: [.whenWritten, .concurrent])),
+    tools: [weatherTool.schema],
+    toolDispatch: { call in try await runTool(call) })
+```
+
+With no `dispatch` options, calls run one at a time after the model step ends.
+
+- `.whenWritten` starts each call as soon as it is written, overlapping tools
+  with generation. A rejected call later in the step cancels the calls already
+  running, and the response throws `RejectedToolCallError`.
+- `.concurrent` runs a step's calls together and waits for the slowest, not the
+  sum. Use it only when no call depends on another's side effects.
+- `.prefillResult` prefills each result as soon as it returns, while later
+  calls still run, so the next step prefills only the last result. It is skipped
+  for media, speculative decoding, Harmony/Onyx, and caches that can neither
+  trim nor return to a checkpoint. Rotating and hybrid caches use a checkpoint.
+- Results always enter the transcript in call order, after the model step that
+  wrote the calls. The KV cache only grows at its end, also with
+  `.prefillResult`.
+
+An app that runs tools itself (no `toolDispatch`) calls
+`try await session.prefill(toolResults: resultsSoFar)` after each result but the
+last, then sends all results with
+`streamDetails(to: results)` as usual. Send the same messages in the same order.
 
 ## Parser Protocol
 

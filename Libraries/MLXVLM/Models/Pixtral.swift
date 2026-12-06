@@ -325,7 +325,7 @@ internal enum PixtralVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -566,9 +566,9 @@ private enum PixtralLanguage {
                 keys = kNorm(keys)
             }
 
-            let offset = cache?.offset ?? 0
-            queries = rope(queries, offset: offset)
-            keys = rope(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries, keys: keys, values: values,
@@ -598,7 +598,7 @@ private enum PixtralLanguage {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -688,6 +688,7 @@ private enum PixtralLanguage {
         var kvHeads: [Int] {
             Array(repeating: config.numKeyValueHeads, count: config.numHiddenLayers)
         }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ config: PixtralTextConfiguration) {
             self.config = config
@@ -714,7 +715,7 @@ private enum PixtralLanguage {
 
         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
             try (0 ..< config.numHiddenLayers).map { _ in
-                try makeAttentionKVCache(parameters: parameters)
+                try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
     }
@@ -762,6 +763,7 @@ public class PixtralVLM: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: PixtralConfiguration) {
         self.config = config
@@ -1053,8 +1055,7 @@ public struct PixtralProcessor: UserInputProcessor {
         if input.images.isEmpty {
             let tokens = tokenizer.encode(text: prompt)
             let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(text: .init(tokens: tokensArray, mask: mask), image: nil)
+            return LMInput(text: .init(tokens: tokensArray), image: nil)
         } else {
             guard input.images.count == 1 else {
                 throw VLMError.singleImageAllowed
@@ -1131,7 +1132,6 @@ public struct PixtralProcessor: UserInputProcessor {
             promptTokens.insert(contentsOf: imageTokens, at: insertIndex)
 
             let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: promptArray)
 
             // Convert to BCHW format for vision model
             if pixels.dim(-1) == 3 {
@@ -1139,7 +1139,7 @@ public struct PixtralProcessor: UserInputProcessor {
             }
 
             return LMInput(
-                text: .init(tokens: promptArray, mask: mask),
+                text: .init(tokens: promptArray),
                 image: .init(pixels: pixels, frames: [THW(1, paddedHeight, paddedWidth)])
             )
         }

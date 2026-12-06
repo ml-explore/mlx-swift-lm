@@ -108,7 +108,7 @@ final class ChatConventionsModelTests: XCTestCase {
         let model = Qwen35TextModel(config)
 
         XCTAssertEqual(model.toolCallFormat, .qwen35)
-        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
+        XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.qwen35)
     }
 
     // MARK: Registry injection
@@ -159,6 +159,37 @@ struct ChatConventionsTests {
         let config = QwenReasoningProtocol.qwen3
         #expect(config.budgetTransition != nil)
         #expect(config.implicitEndDelimiters == ["<tool_call>"])
+    }
+
+    @Test func qwen35BudgetProtocol() {
+        let config = QwenReasoningProtocol.qwen35
+        // Qwen3.5 answers from a span that was only closed, so the declared
+        // transition adds no text of its own.
+        #expect(config.budgetTransition == .immediate)
+        #expect(config.implicitEndDelimiters == ["<tool_call>"])
+    }
+
+    /// A validated transition must be the only thing a family adds to the
+    /// protocol it derives from, so the wire syntax cannot drift per family.
+    @Test func budgetTransitionsAreTheOnlyFamilyDelta() {
+        for derived in [QwenReasoningProtocol.qwen3, QwenReasoningProtocol.qwen35] {
+            var withoutTransition = derived
+            withoutTransition.budgetTransition = nil
+            #expect(withoutTransition == QwenReasoningProtocol.tagged)
+            #expect(derived.budgetTransition != nil)
+        }
+
+        var glimmerWithoutTransition = OnyxReasoningProtocol.glimmer
+        glimmerWithoutTransition.budgetTransition = nil
+        #expect(glimmerWithoutTransition == OnyxReasoningProtocol.frames)
+        #expect(OnyxReasoningProtocol.glimmer.budgetTransition == .immediate)
+        #expect(OnyxReasoningProtocol.frames.budgetTransition == nil)
+
+        var inklingWithoutTransition = InklingReasoningProtocol.inkling2
+        inklingWithoutTransition.budgetTransition = nil
+        #expect(inklingWithoutTransition == InklingReasoningProtocol.frames)
+        #expect(InklingReasoningProtocol.inkling2.budgetTransition == .immediate)
+        #expect(InklingReasoningProtocol.frames.budgetTransition == nil)
     }
 
     @Test func alwaysOnPreset() {
@@ -236,6 +267,10 @@ struct ChatConventionsTests {
                 modelType: "lfm2_moe")?.promptStrategy == .alwaysOn)
         #expect(
             resolver.reasoningConfig(
+                modelId: "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
+                modelType: "lfm2_moe")?.promptStrategy == .alwaysOn)
+        #expect(
+            resolver.reasoningConfig(
                 modelId: "mlx-community/LFM2-8B-A1B-4bit", modelType: "lfm2_moe") == nil)
         #expect(
             resolver.reasoningConfig(
@@ -244,13 +279,25 @@ struct ChatConventionsTests {
 
     @Test func lfm25ResolverDoesNotTreatEveryCheckpointAsReasoning() {
         let resolver = LFM25ConventionsResolver()
-        for model in ["LFM2.5-1.2B-Instruct", "LFM2.5-1.2B-Base", "LFM2.5-1.2B-JP"] {
+        for model in [
+            "LFM2.5-1.2B-Instruct", "LFM2.5-1.2B-Base", "LFM2.5-1.2B-JP", "LFM2.5-2.6B-Base",
+            "LFM2.5-2.6B-Base-4bit",
+        ] {
             #expect(
                 resolver.reasoningConfig(modelId: "LiquidAI/\(model)", modelType: "lfm2") == nil)
+        }
+        for model in ["LFM2.5-8B-A1B-Base", "LFM2.5-24B-A2B-Base"] {
+            #expect(
+                resolver.reasoningConfig(modelId: "LiquidAI/\(model)", modelType: "lfm2_moe")
+                    == nil)
         }
         #expect(
             resolver.reasoningConfig(
                 modelId: "LiquidAI/LFM2.5-1.2B-Thinking-MLX", modelType: "lfm2")
+                == .alwaysOnThinking)
+        #expect(
+            resolver.reasoningConfig(
+                modelId: "someone/LFM2.5-2.6B-based-tune", modelType: "lfm2")
                 == .alwaysOnThinking)
     }
 

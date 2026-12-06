@@ -217,6 +217,7 @@ public class PhiMoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: PhiMoEModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear

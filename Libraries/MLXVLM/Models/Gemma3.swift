@@ -190,7 +190,7 @@ private class Attention: Module {
     @ModuleInfo(key: "q_norm") var queryNorm: Gemma.RMSNorm
     @ModuleInfo(key: "k_norm") var keyNorm: Gemma.RMSNorm
 
-    @ModuleInfo var rope: OffsetLayer
+    @ModuleInfo var rope: RoPELayer
 
     init(config: Gemma3TextConfiguration, layerIdx: Int) {
         let dim = config.hiddenSize
@@ -247,13 +247,9 @@ private class Attention: Module {
         keys = keyNorm(keys)
 
         // Apply rotary position embedding
-        if let cache {
-            queries = rope(queries, offset: cache.offset)
-            keys = rope(keys, offset: cache.offset)
-        } else {
-            queries = rope(queries, offset: 0)
-            keys = rope(keys, offset: 0)
-        }
+        let offset = cache?.ropeOffset
+        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+        keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
         let output = attentionWithCacheUpdate(
             queries: queries,
@@ -404,6 +400,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
 
     let config: Gemma3TextConfiguration
     var kvHeads: [Int]
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma3TextConfiguration) {
         self.config = config
@@ -422,7 +419,7 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
         return try (0 ..< config.hiddenLayers).map { i in
             let isGlobalLayer = (i % slidingWindowPattern == slidingWindowPattern - 1)
             if isGlobalLayer {
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             } else {
                 return try makeSlidingWindowKVCache(
                     parameters: parameters, window: slidingWindow)
@@ -930,6 +927,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// Create cache with proper types for each layer
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {

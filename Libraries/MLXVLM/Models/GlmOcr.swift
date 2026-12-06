@@ -216,7 +216,7 @@ private enum Language {
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
             let x = gateUpProj(x)
             let parts = split(x, parts: 2, axis: -1)
-            return down(silu(parts[0]) * parts[1])
+            return down(swiGLU(parts[0], parts[1]))
         }
     }
 
@@ -332,6 +332,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: GlmOcrConfiguration.TextConfiguration) {
             self.model = GlmOcrTextModel(args)
@@ -549,7 +550,7 @@ private enum Vision {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -601,7 +602,7 @@ private enum Vision {
         func callAsFunction(_ x: MLXArray) -> MLXArray {
             var h = proj(x)
             h = gelu(postProjectionNorm(h))
-            return down(silu(gate(h)) * up(h))
+            return down(swiGLU(gate(h), up(h)))
         }
     }
 
@@ -789,7 +790,9 @@ public struct GlmOcrProcessor: UserInputProcessor {
         let (resizedHeight, resizedWidth) = try QwenVL.targetSize(
             height: Int(size.height), width: Int(size.width),
             factor: config.patchSize * config.mergeSize,
-            minPixels: config.minPixels, maxPixels: config.maxPixels)
+            minPixels: config.minPixels / config.temporalPatchSize,
+            maxPixels: config.maxPixels / config.temporalPatchSize,
+            scaleUpSmallSides: true)
         let resizedSize = CGSize(width: resizedWidth, height: resizedHeight)
 
         let processedImages = images.map { image in
@@ -882,6 +885,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

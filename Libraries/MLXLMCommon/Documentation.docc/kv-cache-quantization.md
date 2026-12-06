@@ -36,9 +36,17 @@ starts.
 The standalone legacy ``maybeQuantizeKVCache(cache:kvBits:kvGroupSize:quantizedKVStart:kvScheme:)``
 hook leaves custom schemes unchanged; generation APIs reject them.
 
-Prefill is unaffected: the cache stores raw fp16 during prompt processing,
-compresses on the first decode step, and encodes each new token incrementally
-afterwards. Compressed caches round-trip through prompt-cache save/restore.
+When the model starts its caches compressed (``KVCacheStart/compressed(headDim:)``)
+and the strategy compresses from token 0, the cache starts compressed and
+encodes every prefill chunk as it lands, so the full-precision cache never
+exists. This moves compression earlier, not only allocation: each prefill chunk
+after the first attends over already-compressed history, where the dynamic path
+ran the whole first prompt at full precision before converting. Expect small
+logit differences between the two, growing with chunk count and shrinking with
+more bits. Models that start ``KVCacheStart/deferred``, deferred compression starts, and
+TurboQuant keep the dynamic path: raw fp16 during prompt processing, one
+conversion on the first decode step, then incremental encoding. Compressed
+caches round-trip through prompt-cache save/restore either way.
 
 ## Capacity and compatibility
 
@@ -66,8 +74,15 @@ typed configuration. It reports the normalized request, request source,
 planned or realized phase, flattened cache topology, per-layer capacity source,
 strategy state, skip reason, allocated bytes, and the container-owned
 `processedTokenCount`. Aggregate compressed, pending, skipped, and
-capacity-application counts, and the total `memoryBytes`, are available on the
+capacity-application counts, and the live-layer `memoryBytes`, are available on the
 same value.
+
+``KVCacheStatus/checkpoint`` reports the longest saved prefix (`tokens`) and the
+cache memory retained by every checkpoint in bytes (`memory`). It is `nil` when no
+checkpoint is kept.
+The count covers cache tensors, including padding and lengths, rather than total
+checkpoint memory. Storage may be shared with the live cache or forks.
+
 ``LanguageModel/cacheStatus(parameters:)`` and
 ``ModelContainer/cacheStatus(parameters:)`` provide the same shape for planned
 caches. The lower-level ``kvCacheRuntimeReport(cache:configuration:)`` remains
@@ -77,6 +92,71 @@ A realized `ChatSession` cache is bound to its configuration. When parameters
 change, a session with a structured transcript rebuilds automatically on the
 next response. A restored raw cache has no transcript to replay and rejects an
 incompatible request; clear it or create a new session.
+
+## Planning cache memory
+
+``ModelContainer/estimator(parameters:)`` estimates what generation will need
+before it starts. Its ``GenerationEstimator/cache`` follows the model's layer
+types, sliding windows, recurrent state, the requested capacity and rewind
+reserve, and the compression strategy:
+
+```swift
+let estimator = try await container.estimator(parameters: parameters)
+let bytes = estimator.cache.bytes(tokens: 32_768)
+let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+```
+
+A compressed cache stays in full precision until it holds more than its
+compression start, and generation compresses it only after a prefill or a decode
+step. A prompt that crosses the start is written in full precision first, and
+while the cache converts it holds both copies. ``GenerationEstimator/Cache/bytes(tokens:)``
+is what the cache holds once it has compressed, and
+``GenerationEstimator/Cache/peakBytes(tokens:promptTokens:)`` includes the
+conversion, but not the working memory of the conversion itself: variance
+normalization computes in float32 and needs more while it converts.
+`maxTokens(fittingIn:)` uses the peak. Pass `promptTokens` when
+prompts are shorter than the whole context, for example in a chat:
+
+```swift
+let peak = estimator.cache.peakBytes(tokens: 32_768, promptTokens: 4_096)
+```
+
+The estimate covers the cache, not the activations of a prefill step, which grow
+with ``PrefillParameters/stepSize``.
+
+To choose a model before its weights are downloaded, estimate it from its
+`config.json`.
+``ModelTypeRegistry/estimator(configuration:precision:parameters:)`` builds the
+model without weights and traces it as a loaded model is traced, so both give the
+same estimate. Nothing is evaluated, so the weights are never allocated:
+
+```swift
+let estimator = try await LLMTypeRegistry.shared.estimator(configuration: configData)
+let maxTokens = estimator.cache.maxTokens(fittingIn: budgetBytes)
+```
+
+The caches hold keys and values in the precision of the weights, which the
+configuration declares as `torch_dtype` or `dtype`, at its top level or in its
+`text_config`. A configuration that declares none is taken as `bfloat16`. For
+quantized weights it is the precision of their scales. Some repositories store
+another precision than they declare; pass the stored one as `precision`. Use
+`VLMTypeRegistry.shared` for a vision-language model.
+
+``KVCacheStatus/memoryBytes`` is the measured counterpart: the bytes a cache
+holds now. Each ``GenerationEstimator/Cache/Layer`` has its bytes per token,
+fixed bytes, and capacity. Combine layers from several models, such as a target
+and its drafter, with ``GenerationEstimator/Cache/init(layers:)``.
+
+Its ``GenerationEstimator/decode`` reports what one decoded token reads: the
+model's weights and the cache it attends to. The weights belong to the model, so
+pass the bytes they contribute to a token:
+
+```swift
+let perToken = estimator.decode.bytes(tokens: 32_768, weightBytes: weightBytes)
+```
+
+The memory bandwidth of the machine divided by that number projects a decode
+speed.
 
 ## Reusing divergent prefixes
 
@@ -104,9 +184,37 @@ consume memory. Attention views slice contiguous rows directly and concatenate
 only the selected window when it crosses the ring boundary.
 
 ``ChatSession`` checks the requested rewind against every layer's
-``KVCache/maxTrimCount``. If any layer lacks the necessary history, it rebuilds
-before modifying the caches. Larger history edits can therefore still require a
-full prefill. Recurrent layers do not acquire rewind support from this option.
+``KVCache/maxTrimCount``. Recurrent layers do not acquire rewind support from this
+option.
+
+For text-only conversations, the default balanced prefill also keeps a checkpoint
+before the assistant reply, including any reasoning block supplied by the template.
+If a later template drops that reply's reasoning, the session first tries an exact
+trim, then the saved checkpoint, then a full rebuild. Reuse requires an exact token
+prefix match; it preserves the computation for that prefix rather than changing the
+model's reasoning or attention window.
+Append-only turns keep the existing checkpoint without splitting prefill again.
+
+A reply to tool results keeps a second checkpoint, taken again at every tool step. A
+template can render the call in that reply differently from how the model wrote it,
+for example with its arguments in another order, so the next tool step resumes before
+the latest reply instead of before the first one. The session restores the longest
+checkpoint the new prompt starts with.
+
+The checkpoint copies only rotating and recurrent leaves, including inside composite
+caches. Global attention history is trimmed in place. A requested capacity
+(``KVCacheConfiguration/capacity``) can span the whole context, so its checkpoint
+copies nothing while a trim can still restore it. The first write that would evict a
+position copies the checkpoint's prefix first. A checkpoint taken after the capacity
+evicts is copied like a sliding window. Variance-normalized caches save
+only the incomplete raw tile and reuse the immutable compressed prefix. Crossing a
+tile boundary without that saved tail cannot be rewound exactly. Checkpoint storage
+is therefore bounded by window, recurrent-state, and raw-tile sizes, plus token-prefix
+metadata, rather than a second copy of the full attention history.
+
+Explicit `.unchunked` and `.remainder` prefill schedules keep their original forwards
+and do not create these checkpoints. Media, attention masks, draft caches, and unknown
+cache implementations retain the conservative rebuild path when exact reuse is unavailable.
 
 For raw caches, use ``canTrimPromptCache(_:numTokens:)`` or
 ``trimPromptCache(_:numTokens:)``. The latter returns zero without modifying any

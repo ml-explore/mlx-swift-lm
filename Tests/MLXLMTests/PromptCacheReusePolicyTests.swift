@@ -21,7 +21,8 @@ struct PromptCacheReusePolicyTests {
         modelState: Bool = false,
         toolResultContinuation: Bool = false,
         speculative: Bool = false,
-        canSplitMedia: Bool = false
+        canSplitMedia: Bool = false,
+        canRewindState: Bool = false
     ) -> PromptCacheTurn {
         PromptCacheTurn(
             promptTokens: prompt,
@@ -31,7 +32,8 @@ struct PromptCacheReusePolicyTests {
             carriesModelState: modelState,
             isToolResultContinuation: toolResultContinuation,
             usesSpeculativeDecoding: speculative,
-            canSplitPreparedMedia: canSplitMedia)
+            canSplitPreparedMedia: canSplitMedia,
+            canRewindModelState: canRewindState)
     }
 
     /// A cache whose model-wide timeline agrees with `cached`, unless
@@ -268,6 +270,105 @@ struct PromptCacheReusePolicyTests {
             cache: alignedCache([1, 2, 3, 4, 5], trimmable: blocker != "not trimmable"))
 
         #expect(decision == .rebuild)
+    }
+
+    @Test func `prepared media rewinds through the model's split when it has one`() {
+        let decision = PromptCacheReusePolicy().decide(
+            turn: turn(prompt: [1, 2, 9, 9], preparedMedia: true, canSplitMedia: true),
+            cache: alignedCache([1, 2, 3, 4, 5]))
+
+        #expect(decision == .trimToCommonPrefix(commonPrefixLength: 2, trimCount: 3))
+    }
+
+    @Test func `model state rewinds with the cache when the model can rewind it`() {
+        let decision = PromptCacheReusePolicy().decide(
+            turn: turn(prompt: [1, 2, 9, 9], modelState: true, canRewindState: true),
+            cache: alignedCache([1, 2, 3, 4, 5]))
+
+        #expect(decision == .trimToCommonPrefix(commonPrefixLength: 2, trimCount: 3))
+    }
+
+    @Test func `rewindable model state does not lift the other blockers`() {
+        let decision = PromptCacheReusePolicy().decide(
+            turn: turn(
+                prompt: [1, 2, 9, 9], preparedMedia: true, modelState: true,
+                canRewindState: true),
+            cache: alignedCache([1, 2, 3, 4, 5]))
+
+        #expect(decision == .rebuild)
+    }
+
+    // MARK: - Restore a checkpoint
+
+    /// The previous prompt was `[1, 2, 3]`, checkpointed before its last token, and its reply
+    /// `[7, 8]` is out of reach of a trim.
+    private func checkpointedCache(
+        checkpoint: Int = 2, trimmable: Bool = false,
+        speculativeReuseCapability: SpeculativeCacheReuseCapability = .unavailable
+    ) -> PromptCacheState {
+        var cache = alignedCache(
+            [1, 2, 3, 7, 8], speculativeReuseCapability: speculativeReuseCapability,
+            trimmable: trimmable)
+        cache.checkpointLength = checkpoint
+        return cache
+    }
+
+    @Test func `a reply a trim cannot reach is dropped by restoring the checkpoint`() {
+        let decision = PromptCacheReusePolicy().decide(
+            turn: turn(prompt: [1, 2, 3, 9, 4]), cache: checkpointedCache())
+
+        #expect(decision == .restoreCheckpoint(prefixLength: 2))
+        #expect(decision.reusesCachedPrefix)
+        #expect(decision.rewinds)
+    }
+
+    @Test func `a trim that reaches the common prefix keeps more than the checkpoint`() {
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(prompt: [1, 2, 3, 7, 9]), cache: checkpointedCache(trimmable: true))
+                == .trimToCommonPrefix(commonPrefixLength: 4, trimCount: 1))
+    }
+
+    @Test func `a restore carries the model state a trim cannot`() {
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(prompt: [1, 2, 3, 9, 4], modelState: true),
+                cache: checkpointedCache(trimmable: true))
+                == .restoreCheckpoint(prefixLength: 2))
+    }
+
+    @Test(arguments: ["diverged", "prepared media", "attention mask", "new media", "draft"])
+    func `a checkpoint is restored only when it is safe`(blocker: String) {
+        let decision = PromptCacheReusePolicy().decide(
+            turn: turn(
+                prompt: blocker == "diverged" ? [1, 9, 3, 9, 4] : [1, 2, 3, 9, 4],
+                newMedia: blocker == "new media",
+                preparedMedia: blocker == "prepared media",
+                attentionMask: blocker == "attention mask",
+                speculative: blocker == "draft"),
+            cache: checkpointedCache(
+                speculativeReuseCapability: blocker == "draft" ? .reusable : .unavailable))
+
+        #expect(decision == .rebuild)
+    }
+
+    @Test(arguments: [SpeculativeCacheReuseCapability.appendOnly, .mainOnlyFallback])
+    func `a checkpoint is not restored under speculative state it cannot carry`(
+        capability: SpeculativeCacheReuseCapability
+    ) {
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(prompt: [1, 2, 3, 9, 4], speculative: true),
+                cache: checkpointedCache(speculativeReuseCapability: capability))
+                == .rebuild)
+    }
+
+    @Test func `a checkpoint is restored when the draft is rebuilt from the prompt`() {
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(prompt: [1, 2, 3, 9, 4], speculative: true),
+                cache: checkpointedCache(speculativeReuseCapability: .rebuildableFromPrompt))
+                == .restoreCheckpoint(prefixLength: 2))
     }
 
     // MARK: - Rule composition

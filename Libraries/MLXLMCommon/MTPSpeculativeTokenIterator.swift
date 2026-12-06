@@ -58,6 +58,10 @@ func batchedGreedyMTPVerification(
 /// single-token "passthrough" mode for the remainder of generation —
 /// a mid-generation capability loss never crashes or corrupts the stream.
 ///
+/// At a nonzero temperature the drafter draws from the target sampler's distribution, and the
+/// verifier keeps each draft with the probability-ratio rule, so the emitted tokens follow the
+/// target's sampling distribution exactly.
+///
 /// Port of `_speculative_walk` from mlx-vlm/generate.py at SHA `d49d428`,
 /// with no-mutation-during-eval idioms (state is threaded through method
 /// args; drafter holds no target-derived state — the target and optional
@@ -89,6 +93,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
+    let logProbabilitySource: LogProbabilitySource
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
@@ -99,6 +104,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// draft of a suppressed token would always be rejected by the
     /// verifier, wasting draft slots.
     let draftSampler: LogitSampler
+
+    /// The draft sampler when the target samples at a nonzero temperature: drafts are then kept
+    /// with the probability-ratio rule, and the emitted tokens follow the target's distribution.
+    private let proposalSampler: DraftProposalSampler?
+
+    /// The sampler the drafter's own state updates draw with.
+    private var drafterSampler: any LogitSampler { proposalSampler ?? sampler }
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
     public let maxTokens: Int?
@@ -210,6 +222,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
 
+        guard !mainModel.capabilities.contains(.blockDiffusion) else {
+            throw GenerateError.unsupportedSpeculativeDecoding(
+                String(describing: type(of: mainModel)))
+        }
+
         guard blockSize >= 2 else {
             throw KVCacheError(
                 message:
@@ -233,14 +250,26 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         self.sampler = parameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+        self.logProbabilitySource = parameters.logProbabilitySource
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
         // Draft proposals bypass the iterator's processor chain, so suppressed
         // ids have to be masked at the drafter's own sampler: a proposal the
         // verifier will always reject is a wasted speculation slot.
-        if let suppressor = makeSuppressTokensProcessor(model: mainModel) {
+        let suppressor = makeSuppressTokensProcessor(model: mainModel)
+        if let distribution = self.sampler as? any LogitDistributionSampler {
+            // Separate from the sampler's stream, which draws the first token from the same seed.
+            let proposalSampler = DraftProposalSampler(
+                distribution: distribution, suppressor: suppressor,
+                randomState: parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
+                    ?? MLXRandom.RandomState())
+            self.proposalSampler = proposalSampler
+            self.draftSampler = proposalSampler
+        } else if let suppressor {
+            self.proposalSampler = nil
             self.draftSampler = SuppressTokensSampler(base: self.sampler, suppressor: suppressor)
         } else {
+            self.proposalSampler = nil
             self.draftSampler = self.sampler
         }
 
@@ -281,7 +310,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
-        if drafter.requiresPromptPrefill || continuationToResume != nil {
+        let preservesChunking =
+            (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
+        if (drafter.requiresPromptPrefill || continuationToResume != nil) && !preservesChunking {
             // The target must expose one hidden row per prompt token so a
             // private MTP cache can be filled or resumed over the suffix.
             // Until model-specific chunk aggregation is available, use the
@@ -355,8 +386,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // produce the bonus token AND prime drafter state.
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = result.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -377,7 +408,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // equivalent autoregressive run, violating speculative
             // decoding's bit-exact-equivalence-to-greedy guarantee.
             pendingTokens.append(token.item(Int.self))
-            recordLogProbabilities(of: [token], sampledFrom: [logits])
+            recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
 
             // the model reported per-chunk progress; the bonus forward above
             // consumed the remainder of the prompt
@@ -389,8 +420,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // themselves and return logits directly; their `state` here may
             // or may not carry drafter state depending on whether the model
             // override threads it.
-            var logits = prefillResult.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = prefillResult.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -428,8 +459,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // Resample bonus from this forward's logits so the chain stays
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
-                var newLogits = primed.logits[0..., -1, 0...]
-                newLogits = processor?.process(logits: newLogits) ?? newLogits
+                let newModelLogits = primed.logits[0..., -1, 0...]
+                let newLogits = processor?.process(logits: newModelLogits) ?? newModelLogits
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -441,13 +472,14 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 pendingTokens.append(token.item(Int.self))
                 pendingTokens.append(newToken.item(Int.self))
                 recordLogProbabilities(
-                    of: [token, newToken], sampledFrom: [logits, newLogits])
+                    of: [token, newToken], model: [modelLogits, newModelLogits],
+                    processed: [logits, newLogits])
                 committedPendingTokenCount = 1
             } else {
                 // Prefill state already carried drafter keys; the single
                 // bonus is the input to the first speculateRound.
                 pendingTokens.append(token.item(Int.self))
-                recordLogProbabilities(of: [token], sampledFrom: [logits])
+                recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
             }
         }
 
@@ -471,6 +503,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 return
             }
 
+            proposalSampler?.discardProposals()
             let resumed = resumableDrafter.resumeDrafterState(
                 target: mainModel,
                 suffixTokens: input.text.tokens,
@@ -479,7 +512,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             guard resumed else {
                 switchToPassthrough(
                     reason:
@@ -501,6 +534,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 )
                 return
             }
+            proposalSampler?.discardProposals()
             statefulDrafter.prepareDrafterState(
                 target: mainModel,
                 promptTokens: input.text.tokens,
@@ -508,7 +542,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             drafterState = currentDrafterState
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
@@ -652,6 +686,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // draftTokens shape [B, numDraft] -> flatten to [numDraft].
         let flatDraftTokens = draftTokens.flattened()
 
+        // A drafter draws every draft through the sampler, or none: then it drafts without
+        // drawing, and each proposal is the draft itself.
+        let proposal = proposalSampler?.takeProposals()
+        guard proposal.map({ $0.dim(0) == numDraft }) ?? true else {
+            if let round { mainCacheStorage.rollback(round) }
+            switchToPassthrough(
+                reason: "MTP drafter drew a different number of proposals than it drafted; "
+                    + "continuing without speculation")
+            return
+        }
+
         // Verify pass: main model evaluates [bonus, draft_1, ..., draft_numDraft]
         // in one forward call, emitting state for next round.
         var verifyState = state
@@ -671,15 +716,20 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let emittedFinalToken: MLXArray
         // Other processors can depend on didSample updates between rows.
         if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
-            var logits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let result = batchedGreedyMTPVerification(
                 logits: logits, draftTokens: flatDraftTokens)
             pendingTokens.append(contentsOf: result.tokens)
             accepted = result.accepted
             recordLogProbabilities(
-                of: [MLXArray(result.tokens)], sampledFrom: [logits[0 ..< (accepted + 1)]])
+                of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
+        } else if let proposalSampler {
+            (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
+                logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
+                drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
         } else {
             eval(flatDraftTokens)
             let draftTokensList = flatDraftTokens.asArray(Int.self)
@@ -717,7 +767,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 emittedLogits.append(logits)
                 finalToken = bonus
             }
-            recordLogProbabilities(of: emittedTokens, sampledFrom: emittedLogits)
+            recordLogProbabilities(
+                of: emittedTokens,
+                model: [mainLogits[0, verifyStart ..< (verifyStart + emittedTokens.count), 0...]],
+                processed: emittedLogits)
             emittedFinalToken = finalToken!
         }
         committedPendingTokenCount = accepted
@@ -742,6 +795,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
+            proposalSampler?.discardProposals()
             statefulDrafter.commitDrafterState(
                 target: mainModel,
                 targetHidden: mainResult.state?[mtpLastHiddenStatesKey] ?? lastHidden,
@@ -750,7 +804,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 finalToken: emittedFinalToken,
                 positionDeltas: mainResult.state?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             drafterState = currentDrafterState
         }
 
@@ -797,6 +851,84 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         y = .init(tokens: emittedFinalToken)
     }
 
+    /// Keeps each draft with the probability-ratio rule and queues the kept drafts and the token
+    /// after them, so the emitted tokens follow the target's sampling distribution exactly.
+    ///
+    /// - Parameters:
+    ///   - rows: the verify logits `[numDraft + 1, V]`.
+    ///   - drafts: the `numDraft` draft tokens.
+    ///   - proposal: the distributions the drafts were drawn from, or `nil` when the drafter
+    ///     drafted without drawing.
+    /// - Returns: the number of kept drafts, and the correction or bonus token after them.
+    private mutating func verifyBySpeculativeSampling(
+        logits rows: MLXArray, drafts: MLXArray, proposal: MLXArray?,
+        sampler proposals: DraftProposalSampler
+    ) -> (accepted: Int, finalToken: MLXArray) {
+        let numDraft = drafts.dim(0)
+        let proposal = proposal ?? deterministicProposal(drafts: drafts, width: rows.dim(-1))
+        let distribution = proposals.distribution
+        let randomState = proposals.randomState
+
+        // A stateless processor lets every row be decided with one readback.
+        if processor == nil || processor is SuppressTokensProcessor {
+            let logits = processor?.process(logits: rows) ?? rows
+            let target = distribution.logProbabilities(logits: logits)
+            let decisions = speculativeSamplingDecisions(
+                target: target[..<numDraft], proposal: proposal, drafts: drafts,
+                randomState: randomState)
+            let finals = concatenated([
+                decisions.corrections, categorical(target[numDraft...], key: randomState),
+            ])
+            let values = concatenated([
+                drafts.asType(.int32), decisions.kept.asType(.int32), finals.asType(.int32),
+            ]).asArray(Int.self)
+            let accepted = (0 ..< numDraft).first { values[numDraft + $0] == 0 } ?? numDraft
+            let tokens = Array(values[..<accepted]) + [values[2 * numDraft + accepted]]
+            pendingTokens.append(contentsOf: tokens)
+            recordLogProbabilities(
+                of: [MLXArray(tokens)], model: [rows[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
+            return (accepted, finals[accepted ..< (accepted + 1)])
+        }
+
+        // Other processors see each emitted token before the next row.
+        let draftValues = drafts.asArray(Int.self)
+        var emittedTokens = [MLXArray]()
+        var emittedLogits = [MLXArray]()
+        func emit(_ token: MLXArray, value: Int, logits: MLXArray) {
+            processor?.didSample(token: token)
+            pendingTokens.append(value)
+            emittedTokens.append(token)
+            emittedLogits.append(logits)
+        }
+        defer {
+            recordLogProbabilities(
+                of: emittedTokens, model: [rows[..<emittedTokens.count]], processed: emittedLogits)
+        }
+        var accepted = 0
+        while true {
+            var logits = rows[accepted ..< (accepted + 1)]
+            logits = processor?.process(logits: logits) ?? logits
+            let target = distribution.logProbabilities(logits: logits)
+            guard accepted < numDraft else {
+                let bonus = categorical(target, key: randomState)
+                emit(bonus, value: bonus.item(Int.self), logits: logits)
+                return (accepted, bonus)
+            }
+            let draft = drafts[accepted ..< (accepted + 1)]
+            let decision = speculativeSamplingDecisions(
+                target: target, proposal: proposal[accepted ..< (accepted + 1)], drafts: draft,
+                randomState: randomState)
+            guard decision.kept.item(Bool.self) else {
+                let correction = decision.corrections
+                emit(correction, value: correction.item(Int.self), logits: logits)
+                return (accepted, correction)
+            }
+            emit(draft, value: draftValues[accepted], logits: logits)
+            accepted += 1
+        }
+    }
+
     /// Switch to single-token generation for the remainder of the stream.
     /// Sticky — once flipped, `next()` never returns to speculation.
     private mutating func switchToPassthrough(reason: String) {
@@ -838,8 +970,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-        var logits = result.logits[0..., -1, 0...]
-        logits = processor?.process(logits: logits) ?? logits
+        let modelLogits = result.logits[0..., -1, 0...]
+        let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)
@@ -851,6 +983,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let targetHidden = result.state?[mtpLastHiddenStatesKey],
             targetHidden.dim(1) > 0
         {
+            proposalSampler?.discardProposals()
             statefulDrafter.commitDrafterState(
                 target: mainModel,
                 targetHidden: targetHidden,
@@ -859,7 +992,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 finalToken: token,
                 positionDeltas: result.state?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             drafterState = currentDrafterState
             targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
         } else if maintainingDrafterState,
@@ -876,17 +1009,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return (
             tokenInt,
             DeferredTokenLogProbabilities.recording(
-                [token], sampledFrom: [logits], topK: logProbabilityTopK
+                [token], from: [logProbabilitySource.logits(model: modelLogits, processed: logits)],
+                topK: logProbabilityTopK
             ).first
         )
     }
 
     /// Records the verifier's log probabilities for tokens just queued in `pendingTokens`.
     private mutating func recordLogProbabilities(
-        of tokens: [MLXArray], sampledFrom logits: [MLXArray]
+        of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
     ) {
         pendingLogProbabilities += DeferredTokenLogProbabilities.recording(
-            tokens, sampledFrom: logits, topK: logProbabilityTopK)
+            tokens, from: logProbabilitySource.logits(model: model, processed: processed),
+            topK: logProbabilityTopK)
     }
 
     /// Returns the next queued token and makes its log probabilities current.

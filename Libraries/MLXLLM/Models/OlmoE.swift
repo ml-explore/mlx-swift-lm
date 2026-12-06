@@ -194,6 +194,7 @@ public class OlmoEModelInner: Module {
 public class OlmoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: OlmoEModelInner
     let configuration: OlmoEConfiguration

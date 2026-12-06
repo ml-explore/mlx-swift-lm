@@ -52,6 +52,66 @@ public struct QwenVL {
         return resumeState
     }
 
+    /// The first decode position of each row: its cache offset plus its rope delta.
+    private static func decodeStart(cache: KVCache?, ropeDeltas: MLXArray) -> MLXArray {
+        let offsets: MLXArray
+        switch cache?.ropeOffset {
+        case .batch(let rows): offsets = rows.asType(.int32).reshaped(-1)
+        case .scalar(let offset): offsets = MLXArray(offset).asType(.int32)
+        case nil: offsets = MLXArray(Int32(0))
+        }
+        return offsets + ropeDeltas.asType(.int32).reshaped(-1)
+    }
+
+    /// Decode positions `[3, batch, length]`, using each row's cache offset and rope delta.
+    static func decodePositionIds(
+        cache: KVCache?, ropeDeltas: MLXArray, batch: Int, length: Int
+    ) -> MLXArray {
+        let start = decodeStart(cache: cache, ropeDeltas: ropeDeltas)[0..., .newAxis]
+        let positions = broadcast(
+            MLXArray(0 ..< length).asType(.int32)[.newAxis, 0...] + start,
+            to: [batch, length])
+        return broadcast(positions[.newAxis, 0..., 0...], to: [3, batch, length])
+    }
+
+    /// The same decode positions as a RoPE offset, for a fused `RoPE` layer.
+    ///
+    /// The three M-RoPE axes of a decode position are equal, so non-traditional M-RoPE
+    /// there is ordinary RoPE at this offset. The offset stays an array (a scalar, or one
+    /// entry per row), so no value is read back to the CPU. Returns `nil` when the offsets
+    /// do not cover `batch` rows; callers then fall back to
+    /// ``decodePositionIds(cache:ropeDeltas:batch:length:)``.
+    static func decodeRopeOffset(cache: KVCache?, ropeDeltas: MLXArray, batch: Int)
+        -> RoPEOffset?
+    {
+        let start = decodeStart(cache: cache, ropeDeltas: ropeDeltas)
+        if start.size == batch { return .batch(start) }
+        if start.size == 1 { return .batch(start.squeezed()) }
+        return nil
+    }
+
+    /// The state a cache rewound to `prefix` resumes from, in the same offset-relative frame as
+    /// ``continuationResumeState(ropeDeltas:cacheOffset:key:)``.
+    ///
+    /// The carried delta is what the cached media shifted M-RoPE positions by; text advances
+    /// positions one for one. Dropping only text therefore leaves the delta as it is, and a
+    /// media-free prefix resumes at zero whatever was dropped. Media on both sides of the cut
+    /// would need its grids to recompute the delta, so that rewind returns `nil` and the cache
+    /// is rebuilt.
+    static func rewoundState(
+        _ state: LMOutput.State, keeping prefix: [Int], dropping dropped: [Int],
+        imageTokenId: Int, videoTokenId: Int, key: LMOutput.Key<MLXArray>
+    ) -> LMOutput.State? {
+        func holdsMedia(_ tokens: [Int]) -> Bool {
+            tokens.contains { $0 == imageTokenId || $0 == videoTokenId }
+        }
+        guard holdsMedia(dropped) else { return state }
+        guard !holdsMedia(prefix) else { return nil }
+        var rewound = LMOutput.State()
+        rewound[key] = MLXArray([Int32(0)])
+        return rewound
+    }
+
     /// Rotates half the hidden dims of the input
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
         let index = x.dim(-1) / 2
@@ -159,11 +219,21 @@ public struct QwenVL {
     }
 
     // image_processing_qwen2_vl.smart_resize
-    static func targetSize(height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int)
-        throws
-        -> (Int, Int)
-    {
+    // `scaleUpSmallSides` follows image_processing_glm46v.smart_resize, which
+    // scales a side under `factor` up instead of throwing.
+    static func targetSize(
+        height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int,
+        scaleUpSmallSides: Bool = false
+    ) throws -> (Int, Int) {
         debug("Original dimensions: \(width) × \(height)")
+        var height = height
+        var width = width
+        if scaleUpSmallSides, height > 0, width > 0, height < factor || width < factor {
+            let scale = max(Double(factor) / Double(height), Double(factor) / Double(width))
+            height = Int(Double(height) * scale)
+            width = Int(Double(width) * scale)
+            debug("After scaling up small sides: \(width) × \(height)")
+        }
         debug("Factor: \(factor), minPixels: \(minPixels), maxPixels: \(maxPixels)")
 
         if height < factor {
@@ -174,25 +244,30 @@ public struct QwenVL {
             throw VLMError.imageProcessingFailure(
                 "Width: \(width) must be larger than factor: \(factor)")
         }
-        if max(height, width) / min(height, width) > 200 {
+        if Double(max(height, width)) / Double(min(height, width)) > 200 {
             throw VLMError.imageProcessingFailure(
                 "Absolute aspect ratio must be smaller than 200: \(width) × \(height)")
         }
 
-        var hBar = max(factor, Int(round(Float(height) / Float(factor))) * factor)
-        var wBar = max(factor, Int(round(Float(width) / Float(factor))) * factor)
+        // Python's `round` rounds halves to even, so a side that is an odd
+        // multiple of `factor / 2` rounds down as often as up.
+        func roundToFactor(_ x: Int) -> Int {
+            Int((Double(x) / Double(factor)).rounded(.toNearestOrEven)) * factor
+        }
+        var hBar = max(factor, roundToFactor(height))
+        var wBar = max(factor, roundToFactor(width))
         debug("After rounding to factor multiples: \(wBar) × \(hBar)")
 
         // Scale based on total pixel count
         if hBar * wBar > maxPixels {
-            let beta = sqrt(Float(height * width) / Float(maxPixels))
-            hBar = Int(floor(Float(height) / beta / Float(factor))) * factor
-            wBar = Int(floor(Float(width) / beta / Float(factor))) * factor
+            let beta = (Double(height * width) / Double(maxPixels)).squareRoot()
+            hBar = max(factor, Int(floor(Double(height) / beta / Double(factor))) * factor)
+            wBar = max(factor, Int(floor(Double(width) / beta / Double(factor))) * factor)
             debug("After scaling down for maxPixels: \(wBar) × \(hBar)")
         } else if hBar * wBar < minPixels {
-            let beta = sqrt(Float(minPixels) / Float(height * width))
-            hBar = Int(ceil(Float(height) * beta / Float(factor))) * factor
-            wBar = Int(ceil(Float(width) * beta / Float(factor))) * factor
+            let beta = (Double(minPixels) / Double(height * width)).squareRoot()
+            hBar = Int(ceil(Double(height) * beta / Double(factor))) * factor
+            wBar = Int(ceil(Double(width) * beta / Double(factor))) * factor
             debug("After scaling up for minPixels: \(wBar) × \(hBar)")
         }
 
@@ -217,7 +292,7 @@ public struct QwenVL {
     ) throws -> [Int] {
         // Replace single padding token with correct number for each image or video frame
         let placeholderTokens = tokenizer.encode(
-            text: "<|vision_start|>\(paddingToken)<|vision_end|>")
+            text: "<|vision_start|>\(paddingToken)<|vision_end|>", addSpecialTokens: false)
         let placeholderRanges = promptTokens.ranges(of: placeholderTokens)
         guard placeholderRanges.count == frames.count else {
             throw VLMError.processing(
@@ -228,7 +303,8 @@ public struct QwenVL {
             let paddingCount = frame.product / mergeLength
             return tokenizer.encode(
                 text:
-                    "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>"
+                    "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>",
+                addSpecialTokens: false
             )
         }
         // Build the final array
@@ -306,8 +382,9 @@ public struct QwenVL {
     /// placeholder tokens (see ``patchify(images:mergeSize:patchSize:temporalPatchSize:)``
     /// and ``replacePaddingTokens(in:frames:paddingToken:mergeSize:tokenizer:)``).
     ///
-    /// Returns `nil` -- meaning "fall back to a full prefill" -- unless every
-    /// assumption above is checked against the input actually handed in.
+    /// A suffix past the last image carries no image, as a text turn after an image
+    /// turn does. Returns `nil` -- meaning "fall back to a full prefill" -- unless
+    /// every assumption above is checked against the input actually handed in.
     static func splitPreparedInput(
         _ input: LMInput,
         droppingFirst prefixTokenCount: Int,
@@ -331,14 +408,9 @@ public struct QwenVL {
         let ids = tokens.asArray(Int.self)
         guard prefixTokenCount > 0, prefixTokenCount < ids.count else { return nil }
 
-        // The processor pairs media with an all-ones mask. Anything else is a real
-        // padding mask this routine will not reinterpret.
-        if let mask = input.text.mask {
-            guard mask.size == ids.count else { return nil }
-            guard mask.asType(.int32).asArray(Int32.self).allSatisfy({ $0 == 1 }) else {
-                return nil
-            }
-        }
+        // A mask that masks nothing can be sliced with the tokens. Anything else is a
+        // real padding mask this routine will not reinterpret.
+        guard input.text.masksNothing else { return nil }
 
         var splitImage: LMInput.ProcessedImage?
         if let image = input.image {
@@ -348,7 +420,9 @@ public struct QwenVL {
                     ids: ids, prefixTokenCount: prefixTokenCount, padTokenId: imageTokenId,
                     mergeSize: mergeSize)
             else { return nil }
-            splitImage = LMInput.ProcessedImage(pixels: split.pixels, frames: split.frames)
+            splitImage =
+                split.frames.isEmpty
+                ? nil : LMInput.ProcessedImage(pixels: split.pixels, frames: split.frames)
         }
 
         // A video placeholder inside an image-only payload would mean the prompt
@@ -371,7 +445,8 @@ public struct QwenVL {
     /// Returns `nil` when the payload cannot be attributed item-by-item, or when the
     /// cut falls *inside* a media block -- in that case the suffix would carry a
     /// partial set of placeholders and neither the feature merge nor the position
-    /// walk would line up.
+    /// walk would line up. A prefix that covers every item leaves no frames: the
+    /// suffix is text.
     private static func splitVisionPayload(
         pixels: MLXArray,
         positionIds: MLXArray?,
@@ -427,8 +502,6 @@ public struct QwenVL {
         guard consumedPads == prefixPadCount else { return nil }
 
         let remainingFrames = Array(frames[droppedItems...])
-        guard !remainingFrames.isEmpty else { return nil }
-
         let remainingPixels = pixels[consumedRows ..< pixels.dim(0), 0...]
         return (remainingPixels, remainingFrames)
     }

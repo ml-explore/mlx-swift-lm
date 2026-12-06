@@ -3,6 +3,7 @@
 import Foundation
 import FoundationModels
 import HuggingFace
+import IntegrationTestHelpers
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -95,13 +96,22 @@ func makeReasoningTestModel(
 /// synthesizes. Paired with `testWeightsLocation(modelID:)`, so downloading
 /// and on-disk availability resolve against the same HubClient cache — exactly
 /// as they do in shipping code.
+///
+/// Loads go through `TestModelManager`, so a container is shared with other
+/// tests until another model is needed. Unloading also evicts the model from
+/// the `MLXLanguageModel` cache, which holds its own reference.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func testLoad() -> MLXLanguageModel.ProgressContainerLoader {
     { configuration, progress in
-        try await loadModelContainer(
-            from: #hubDownloader(),
-            using: #huggingFaceTokenizerLoader(),
-            configuration: configuration, progress: progress)
+        try await TestModelManager.shared.load(
+            "fm", configuration,
+            onUnload: { await makeTestModel(configuration.name).evict() }
+        ) {
+            try await loadModelContainer(
+                from: #hubDownloader(),
+                using: #huggingFaceTokenizerLoader(),
+                configuration: configuration, progress: progress)
+        }
     }
 }
 
@@ -153,6 +163,16 @@ func makeMLXExecutor(for model: MLXLanguageModel) throws -> MLXLanguageModel.Exe
         configuration: MLXLanguageModel.Executor.Configuration(
             modelID: model.modelID)
     )
+}
+
+/// Reproducible sampling for live tests that assert on what the model generates.
+///
+/// The default samples at temperature 0.6 with no seed, so these tests fail now
+/// and then. Thinking models use a fixed seed instead of greedy, because greedy
+/// decoding can loop while Qwen3 is thinking.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+func reproducibleSampling(thinking: Bool = false) -> GenerationOptions.SamplingMode {
+    thinking ? .random(probabilityThreshold: 0.95, seed: 42) : .greedy
 }
 
 /// Creates a LanguageModelExecutorGenerationRequest with sensible defaults.
@@ -317,11 +337,12 @@ func executeResponse(
 
 // MARK: - GPU Memory Management
 
-/// Releases all GPU memory: synchronizes pending GPU work, evicts cached models,
-/// then clears the Metal buffer pool.
+/// Releases all GPU memory: synchronizes pending GPU work, unloads the
+/// `TestModelManager` model, evicts cached models, then clears the Metal buffer pool.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func releaseAllGPUMemory() async {
     Stream.gpu.synchronize()
+    await TestModelManager.shared.unload()
     await MLXLanguageModel.evictAll()
     Stream.gpu.synchronize()
     Memory.clearCache()

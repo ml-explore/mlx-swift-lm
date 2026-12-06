@@ -216,6 +216,7 @@ public class MixtralModelInner: Module {
 public class MixtralModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: MixtralModelInner
     let configuration: MixtralConfiguration

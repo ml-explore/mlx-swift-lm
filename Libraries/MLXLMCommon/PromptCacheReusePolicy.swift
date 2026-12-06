@@ -45,6 +45,11 @@ enum PromptCacheReuseDecision: Equatable {
     /// target-only from the common prefix.
     case trimToCommonPrefixMainOnly(commonPrefixLength: Int, trimCount: Int)
 
+    /// Return the main cache and its carried model state to the checkpoint
+    /// taken after `prefixLength` tokens, then feed `promptTokens[prefixLength...]`.
+    /// A cache that refuses the checkpoint must be downgraded to ``rebuild``.
+    case restoreCheckpoint(prefixLength: Int)
+
     /// The cache cannot be reconciled with this prompt. Discard it, drop any
     /// carried model state, and feed the whole prompt.
     case rebuild
@@ -53,9 +58,19 @@ enum PromptCacheReuseDecision: Equatable {
     var reusesCachedPrefix: Bool {
         switch self {
         case .appendSuffix, .appendSuffixToMain, .appendMediaSuffix, .trimToCommonPrefix,
-            .trimToCommonPrefixMainOnly:
+            .trimToCommonPrefixMainOnly, .restoreCheckpoint:
             return true
         case .prefillAll, .rebuild:
+            return false
+        }
+    }
+
+    /// `true` when applying this decision drops cached positions past the reused prefix.
+    var rewinds: Bool {
+        switch self {
+        case .trimToCommonPrefix, .trimToCommonPrefixMainOnly, .restoreCheckpoint:
+            return true
+        case .prefillAll, .appendSuffix, .appendSuffixToMain, .appendMediaSuffix, .rebuild:
             return false
         }
     }
@@ -70,8 +85,8 @@ struct PromptCacheTurn: Sendable {
     /// no longer a valid prefix of the model's actual input.
     var carriesNewMedia: Bool = false
 
-    /// The prepared input contains image/video/audio tensors, which the rewind
-    /// path cannot account for.
+    /// The prepared input contains image/video/audio tensors, which a rewind can
+    /// only feed through the model's own split.
     var carriesPreparedMedia: Bool = false
 
     /// The prepared input carries an explicit attention mask; a partial prefill
@@ -79,7 +94,8 @@ struct PromptCacheTurn: Sendable {
     var carriesAttentionMask: Bool = false
 
     /// Per-call model state (e.g. M-RoPE deltas) is carried across turns. Such
-    /// state is anchored to a prefill and cannot be rewound.
+    /// state describes the tokens the cache holds, so a rewind must take it back
+    /// too.
     var carriesModelState: Bool = false
 
     /// This turn appends tool results to a transcript whose last assistant
@@ -106,13 +122,21 @@ struct PromptCacheTurn: Sendable {
     var usesSpeculativeDecoding: Bool = false
 
     /// The model can split a prepared input into a media-carrying suffix, so an
-    /// append-only media turn has a way to reuse the cached prefix. The session
+    /// append-only media turn, or a rewind whose prompt carries media, has a way
+    /// to reuse the cached prefix. The session
     /// reports the capability here rather than the policy inspecting the model,
     /// which keeps the decision table free of MLX and session types.
     ///
     /// Capability is not a guarantee: the split may still be declined for a
     /// specific input, which the caller handles when applying the decision.
     var canSplitPreparedMedia: Bool = false
+
+    /// The model can rewind its carried state to a shorter prefix, so that state
+    /// does not stand in the way of rewinding the cache.
+    ///
+    /// Capability is not a guarantee: the model may still decline for a specific
+    /// prefix, which the caller handles when applying the decision.
+    var canRewindModelState: Bool = false
 }
 
 /// What speculative-cache reuse can safely accompany the authoritative main cache.
@@ -162,6 +186,10 @@ struct PromptCacheState: Sendable {
 
     /// Exact rewind limit across all participating layers.
     var maxTrimCount: Int = 0
+
+    /// The length of a candidate checkpoint. Applying a restore must verify its
+    /// token prefix and cache compatibility before reusing it.
+    var checkpointLength: Int?
 }
 
 /// One reusability rule.
@@ -185,6 +213,7 @@ struct PromptCacheReusePolicy: Sendable {
         ExtendCachedPrefixRule(),
         AppendOnlyMediaRule(),
         RewindToCommonPrefixRule(),
+        RestoreCheckpointRule(),
     ]
 
     private let rules: [any PromptCacheReuseRule]
@@ -253,11 +282,11 @@ struct ExtendCachedPrefixRule: PromptCacheReuseRule {
 /// fires when the session reports the model can perform it.
 ///
 /// Unlike ``ExtendCachedPrefixRule`` this rule does **not** require the absence
-/// of an attention mask. A VL processor pairs media with an all-ones mask as a
-/// matter of course, so refusing masks here would disable the path for exactly
-/// the inputs it exists to serve. Distinguishing that benign mask from a real
-/// padding mask needs the model's own layout knowledge, so the check belongs to
-/// the splitter, which refuses anything that is not all-ones.
+/// of an attention mask. A VL processor may pair media with an all-ones mask, so
+/// refusing masks here would disable the path for exactly the inputs it exists to
+/// serve. Distinguishing that benign mask from a real padding mask needs the
+/// model's own layout knowledge, so the check belongs to the splitter, which
+/// refuses anything that is not all-ones.
 struct AppendOnlyMediaRule: PromptCacheReuseRule {
     func reuse(turn: PromptCacheTurn, cache: PromptCacheState) -> PromptCacheReuseDecision? {
         guard turn.carriesNewMedia,
@@ -276,9 +305,10 @@ struct AppendOnlyMediaRule: PromptCacheReuseRule {
     }
 }
 
-/// Rewinds to the longest common prefix, or rebuilds when that is unsafe.
+/// Trims back to the longest common prefix.
 ///
-/// This rule always decides, so it is the natural terminal rule.
+/// Declines when the trim is unsafe or out of reach, leaving the turn to a
+/// checkpoint or, failing that, the policy's rebuild.
 struct RewindToCommonPrefixRule: PromptCacheReuseRule {
     func reuse(turn: PromptCacheTurn, cache: PromptCacheState) -> PromptCacheReuseDecision? {
         // A cache at position zero has nothing to rewind and nothing to
@@ -299,17 +329,13 @@ struct RewindToCommonPrefixRule: PromptCacheReuseRule {
             && cache.mainCacheIsAligned
             && trimCount <= cache.maxTrimCount
             && !turn.carriesNewMedia
-            && !turn.carriesPreparedMedia
+            && (!turn.carriesPreparedMedia || turn.canSplitPreparedMedia)
             && !turn.carriesAttentionMask
-            && !turn.carriesModelState
+            && (!turn.carriesModelState || turn.canRewindModelState)
 
-        guard canRewind else {
-            // The template changed an already-cached portion of the transcript,
-            // or this input carries state/media that cannot be rewound safely.
-            // Rebuild rather than combining a mismatched prompt with stale
-            // model state.
-            return .rebuild
-        }
+        // The template changed an already-cached portion of the transcript, or
+        // this input carries state/media that a trim cannot rewind safely.
+        guard canRewind else { return nil }
 
         if turn.usesSpeculativeDecoding {
             switch cache.speculativeReuseCapability {
@@ -325,5 +351,30 @@ struct RewindToCommonPrefixRule: PromptCacheReuseRule {
         }
 
         return .trimToCommonPrefix(commonPrefixLength: commonPrefixLength, trimCount: trimCount)
+    }
+}
+
+/// Returns to a checkpoint when the cache cannot trim back to where the prompt
+/// diverges, as when a template drops a past reply's reasoning. Unlike a trim,
+/// a restore also returns the model state carried with the cache.
+struct RestoreCheckpointRule: PromptCacheReuseRule {
+    func reuse(turn: PromptCacheTurn, cache: PromptCacheState) -> PromptCacheReuseDecision? {
+        guard let checkpointLength = cache.checkpointLength,
+            checkpointLength > 0,
+            checkpointLength <= cache.cachedTokens.count,
+            checkpointLength < turn.promptTokens.count,
+            cache.mainCacheIsAligned,
+            // A restore returns the main cache only, so speculative state may
+            // follow it only when it is rebuilt from the prompt.
+            !turn.usesSpeculativeDecoding
+                || cache.speculativeReuseCapability == .rebuildableFromPrompt,
+            !turn.carriesNewMedia,
+            !turn.carriesPreparedMedia,
+            !turn.carriesAttentionMask,
+            turn.promptTokens.starts(with: cache.cachedTokens.prefix(checkpointLength))
+        else {
+            return nil
+        }
+        return .restoreCheckpoint(prefixLength: checkpointLength)
     }
 }

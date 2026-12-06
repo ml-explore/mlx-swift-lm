@@ -152,6 +152,7 @@ private final class ConfigTestMTPDrafter: Module, MTPDrafterModel {
 
 private final class ConfigTestLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput,

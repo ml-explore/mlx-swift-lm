@@ -7,12 +7,12 @@ import Foundation
 ///
 /// Conform only if the media encoder computes each item's features independently
 /// of the others; otherwise dropping cached items changes the features of the
-/// items that remain. `Qwen25VL` masks each frame to itself and conforms;
-/// `Qwen2VL` attends across the whole buffer and does not.
+/// items that remain. `Qwen25VL`, for example, masks each frame to itself and conforms.
 public protocol PreparedInputSplitting {
 
     /// Return the suffix of `input` that begins at `prefixTokenCount`, carrying only
-    /// the media whose placeholder tokens lie inside that suffix.
+    /// the media whose placeholder tokens lie inside that suffix. A suffix past the
+    /// last placeholder carries no media: a text turn after a media turn.
     ///
     /// Returning `nil` means the input cannot be split safely at this boundary and
     /// the caller must fall back to a full prefill. Implementations should return

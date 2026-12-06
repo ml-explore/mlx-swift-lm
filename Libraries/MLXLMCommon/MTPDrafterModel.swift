@@ -56,9 +56,11 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// its first proposal. Qwen's private decoder cache requires this.
     var requiresPromptPrefill: Bool { get }
 
-    /// Whether this drafter is currently supported only for greedy decoding.
-    /// This keeps stochastic generation on the ordinary target path until a
-    /// probability-ratio acceptance sampler is available.
+    /// Whether this drafter is supported only for greedy decoding.
+    ///
+    /// A drafter that draws every proposal through the `sampler` it receives,
+    /// or that drafts without drawing, supports sampled decoding: the verifier
+    /// keeps its drafts with the probability-ratio rule.
     var requiresGreedySampling: Bool { get }
 
     /// Validate that `target` provides the architecture-specific state and
@@ -129,6 +131,46 @@ extension MTPDrafterModel {
     public var targetLayerIds: [Int]? { nil }
 }
 
+/// A drafter that ``MTPDrafterTypeRegistry`` creates from `config.json`.
+///
+/// The library's drafters conform, and each module lists them through
+/// ``ModelFactoryTrampoline/drafters()``. Register another architecture with
+/// ``MTPDrafterTypeRegistry/register(_:)``.
+public protocol MTPDrafterArchitecture: MTPDrafterModel {
+    /// The `model_type` values of the drafter's checkpoints.
+    static var modelTypes: [String] { get }
+
+    /// The registry that creates the drafter. The default is `.shared`.
+    static var registry: MTPDrafterTypeRegistry.Kind { get }
+
+    /// The `architectures` entry of the drafter's checkpoints, when other
+    /// architectures share its `model_type`. The default, `nil`, accepts every
+    /// checkpoint of its model types.
+    static var architecture: String? { get }
+
+    /// Creates the drafter from the `config.json` of a `modelType` checkpoint.
+    init(modelType: String, configuration: Data) throws
+}
+
+extension MTPDrafterArchitecture {
+    public static var registry: MTPDrafterTypeRegistry.Kind { .shared }
+
+    public static var architecture: String? { nil }
+
+    /// Whether the checkpoint with `configuration` is this drafter's.
+    static func reads(_ configuration: Data) -> Bool {
+        guard let architecture else { return true }
+        let checkpoint = try? JSONDecoder.json5().decode(
+            CheckpointArchitectures.self, from: configuration)
+        return checkpoint?.architectures?.contains(architecture) == true
+    }
+}
+
+/// The `config.json` field that tells drafters with a shared `model_type` apart.
+private struct CheckpointArchitectures: Decodable {
+    let architectures: [String]?
+}
+
 /// Target-side capability for rewinding an in-place speculative verify pass.
 ///
 /// Rollback belongs to the target/cache implementation, not to the drafter.
@@ -136,6 +178,22 @@ extension MTPDrafterModel {
 /// select an in-place path whose recurrent checkpoint is too shallow.
 public protocol SpeculativeCacheRewindModel {
     var maximumNativeTargetCacheRewind: Int { get }
+}
+
+/// Target-side capability for aggregating per-token drafter hidden states across
+/// prefill chunks when `mtpEmitFlagKey` is set.
+///
+/// ``MTPSpeculativeTokenIterator`` otherwise forces `.unchunked` prefill when a
+/// drafter requires full-prompt hidden states so targets that only emit the last
+/// chunk's rows still populate every prompt position. Conforming targets
+/// concatenate per-chunk hidden states themselves, letting the iterator keep the
+/// caller's ``PrefillParameters`` chunking schedule.
+public protocol MTPChunkedPromptPrefillModel {
+    var supportsChunkedPromptPrefill: Bool { get }
+}
+
+extension MTPChunkedPromptPrefillModel {
+    public var supportsChunkedPromptPrefill: Bool { true }
 }
 
 /// Per-stream state for MTP drafters that need their own transient storage.

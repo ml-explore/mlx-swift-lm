@@ -342,13 +342,9 @@ private enum Language {
             keys = kLayerNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
             values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
 
-            if let cache {
-                queries = rope(queries, offset: cache.offset)
-                keys = rope(keys, offset: cache.offset)
-            } else {
-                queries = rope(queries)
-                keys = rope(keys)
-            }
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries,
@@ -431,7 +427,7 @@ private enum Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            w2(silu(w1(x)) * w3(x))
+            w2(swiGLU(w1(x), w3(x)))
         }
     }
 
@@ -533,6 +529,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ config: LFM2VLConfiguration.TextConfiguration, tieWordEmbeddings: Bool) {
             self.config = config
@@ -861,6 +858,7 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.textConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers.map { $0 as Module }
@@ -1135,7 +1133,7 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
         let textConfig = config.textConfiguration
         return try (0 ..< textConfig.hiddenLayers).map { layerIdx in
             if textConfig.fullAttnIdxs.contains(layerIdx) {
-                try makeAttentionKVCache(parameters: parameters)
+                try makeAttentionKVCache(parameters: parameters, start: .deferred)
             } else {
                 MambaCache()
             }

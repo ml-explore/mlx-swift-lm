@@ -98,7 +98,7 @@ func lfm2DSparkConfigurationAndCheckpointNamespaceMatchReleasedArchitecture() th
     #expect(drafter.targetLayerIds == [0, 1])
     #expect(drafter.requiresPromptPrefill)
     #expect(!drafter.requiresSharedTargetKV)
-    #expect(drafter.requiresGreedySampling)
+    #expect(!drafter.requiresGreedySampling)
     #expect(parameters["fc.weight"]?.shape == [8, 16])
     #expect(parameters["hidden_norm.weight"]?.shape == [8])
     #expect(parameters["layers.0.self_attn.q_proj.weight"]?.shape == [8, 8])
@@ -110,7 +110,6 @@ func lfm2DSparkConfigurationAndCheckpointNamespaceMatchReleasedArchitecture() th
 
 @Test
 func lfm2DSparkRegistrationDisambiguatesTheQwen3ModelType() async throws {
-    await LFM2DSparkRegistration.register()
     let model = try await MTPDrafterTypeRegistry.shared.createModel(
         configuration: Data(tinyLFM2DSparkJSON.utf8), modelType: "qwen3")
 
@@ -294,7 +293,8 @@ struct LFM2DSparkMetalTests {
         let actualLogits = target(next, cache: speculativeCache, state: nil).logits
         let expectedLogits = target(next, cache: baselineCache, state: nil).logits
         let difference = abs(actualLogits - expectedLogits).max().item(Float.self)
-        #expect(difference < 1e-4)
+        // TF32 matmuls (neural accelerators) leave ~2e-4 here; see MatmulPrecision.
+        #expect(difference < MatmulPrecision.tolerance(float32: 1e-4, reduced: 1e-3))
     }
 
     @Test
@@ -337,7 +337,6 @@ func downloadedLFM2DSparkCheckpointLoadsAndGenerates() async throws {
         return
     }
 
-    await LFM2DSparkRegistration.register()
     let targetContext = try await LLMModelFactory.shared.load(
         from: URL(filePath: targetPath, directoryHint: .isDirectory),
         using: DSparkTokenizerLoaderStub())
@@ -402,7 +401,6 @@ func downloadedLFM2DSparkPerformance() async throws {
         return
     }
 
-    await LFM2DSparkRegistration.register()
     let targetContext = try await LLMModelFactory.shared.load(
         from: URL(filePath: targetPath, directoryHint: .isDirectory),
         using: DSparkTokenizerLoaderStub())

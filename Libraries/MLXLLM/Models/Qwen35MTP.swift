@@ -74,7 +74,6 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
-    public let requiresGreedySampling = true
     private let checkpointPolicy: Qwen35CheckpointPolicy
 
     @ModuleInfo(key: "mtp") var mtp: Qwen35MTPPredictor
@@ -369,5 +368,42 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
 extension Qwen35MTPDraftModel: ModelConversionMetadataProvider {
     public var modelConversionMetadata: [String: String] {
         [Qwen35CheckpointPolicy.normMetadataKey: "scale"]
+    }
+}
+
+extension Qwen35MTPDraftModel: MTPDrafterArchitecture {
+    /// How a checkpoint stores the drafter.
+    private enum Layout {
+        /// A flat text configuration.
+        case text
+        /// The head inside a target checkpoint.
+        case embedded
+        /// A standalone drafter, with its norms already converted.
+        case standalone
+    }
+
+    private static let layouts: [String: Layout] = [
+        "qwen3_5_text": .text, "qwen3_8_text": .text,
+        "qwen3_5": .embedded, "qwen3_5_moe": .embedded,
+        "qwen3_8": .embedded, "qwen3_8_moe": .embedded,
+        "qwen3_5_mtp": .standalone, "qwen3_8_mtp": .standalone,
+    ]
+
+    public static var modelTypes: [String] { layouts.keys.sorted() }
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        let decoder = JSONDecoder.json5()
+        switch Self.layouts[modelType] {
+        case .text:
+            self.init(try decoder.decode(Qwen35TextConfiguration.self, from: configuration))
+        case .embedded:
+            self.init(try decoder.decode(Qwen35Configuration.self, from: configuration))
+        case .standalone:
+            self.init(
+                try decoder.decode(Qwen35Configuration.self, from: configuration),
+                preconvertedNorms: true)
+        case nil:
+            throw ModelFactoryError.unsupportedModelType(modelType)
+        }
     }
 }

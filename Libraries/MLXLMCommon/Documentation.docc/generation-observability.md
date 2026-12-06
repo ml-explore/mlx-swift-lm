@@ -25,6 +25,25 @@ for try await event in session.observe(to: "Explain gravity.", using: .logProbab
 parameters. This applies to the entire request, including automatic tool restarts,
 without changing `generateParameters`, later calls, or forks.
 
+## Model or processed log probabilities
+
+By default the values normalize the logits after the logit processors and before
+temperature and sampler filters, as Python MLX-LM does. A repetition or presence
+penalty therefore changes them: a token the reply already used looks less likely
+than the model thinks it is. Set `source` to ``LogProbabilitySource/model`` to
+report the model's logits before any processor:
+
+```swift
+let stream = session.observe(
+    to: "When was the Eiffel Tower built?",
+    using: .logProbabilities(topCount: 5, source: .model))
+```
+
+The sampled tokens stay the same. Use ``LogProbabilitySource/model`` to measure
+the model's confidence, and ``LogProbabilitySource/processed`` to see the
+distribution the sampler draws from before temperature. Without a processor the
+two are identical.
+
 ## Custom transformers
 
 A transformer's ``GenerationTransformer/configure(_:)`` enables the computation
@@ -66,7 +85,8 @@ observations, wrap a ``TextToolTokenLoopHandler`` or ``RawTokenLoopHandler`` in
 Enable computation with ``GenerateParameters/logProbabilities`` when constructing
 a token iterator: ``TokenIterator``, ``SpeculativeTokenIterator``, or
 ``MTPSpeculativeTokenIterator``. `nil` disables reporting, `0` reports the selected token,
-and a positive value also reports that many top candidates. The ordinary
+and a positive value also reports that many top candidates.
+``GenerateParameters/logProbabilitySource`` selects the logits they describe. The ordinary
 `generate` and `generateTokens` streams do not emit probability events.
 
 ```swift
@@ -113,8 +133,12 @@ sampling filters, matching Python MLX-LM. They describe the processed token
 distribution, rather than confidence that an answer is correct. Top candidates
 can include the selected token.
 
-Reporting adds normalization where the sampler does not already need it and
-candidate extraction to each decode step. Keep it disabled when unused.
+``GenerateTokenLogProbabilities/entropy`` reports the entropy of that distribution
+over the whole vocabulary, in nats. The top candidates alone cannot give it: the
+probability outside them can spread over many tokens. Masked tokens add nothing.
+
+Reporting adds normalization where the sampler does not already need it, an entropy
+reduction, and candidate extraction to each decode step. Keep it disabled when unused.
 Speculative iterators normalize the rows a round emits in one batch, after
 acceptance, and skip rejected proposals.
 

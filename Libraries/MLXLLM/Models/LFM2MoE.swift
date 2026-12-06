@@ -314,7 +314,7 @@ class LFM2MoEMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -358,9 +358,9 @@ class Lfm2MoeSparseMoeBlock: Module, UnaryLayer {
         let indices: MLXArray
         if useExpertBias, let expertBias {
             let selection = routingWeights + expertBias.asType(.float32)
-            indices = argPartition(-selection, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+            indices = argPartition(selection, kth: -k, axis: -1)[.ellipsis, (-k)...]
         } else {
-            indices = argPartition(-routingWeights, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+            indices = argPartition(routingWeights, kth: -k, axis: -1)[.ellipsis, (-k)...]
         }
 
         var weights = takeAlong(routingWeights, indices, axis: -1)
@@ -517,6 +517,7 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider,
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let configuration: LFM2MoEConfiguration
     public let maximumNativeTargetCacheRewind =
         LFM2RuntimeSupport.speculativeRollbackCapacity

@@ -406,7 +406,7 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
                 : .array(slidingMask)
             let (out, _, _) = layer(
                 h, mask: layerMask, cache: nil, perLayerInput: nil,
-                sharedKV: kvState, offset: queryOffset)
+                sharedKV: kvState, offset: .scalar(queryOffset))
             h = out
         }
 
@@ -434,5 +434,15 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
             sanitized["masked_embedding.token_ordering"] = tokenOrdering.asType(.int32)
         }
         return sanitized
+    }
+}
+
+extension Gemma4AssistantDraftModel: MTPDrafterArchitecture {
+    /// `gemma4_unified_assistant`, the drafter of the 12B `gemma4_unified` target,
+    /// differs only in a `text_config` that `Gemma4TextConfiguration` decodes.
+    public static let modelTypes = ["gemma4_assistant", "gemma4_unified_assistant"]
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        self.init(try JSONDecoder().decode(Gemma4AssistantConfiguration.self, from: configuration))
     }
 }

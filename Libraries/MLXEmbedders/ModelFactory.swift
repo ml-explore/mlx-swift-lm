@@ -246,6 +246,7 @@ public final class EmbedderModelFactory: GenericModelFactory {
             embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
+        try model.validate(tokenizer: tokenizer)
 
         // Build a ModelConfiguration for the ModelContext
         let tokenizerSource: TokenizerSource? =

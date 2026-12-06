@@ -398,7 +398,7 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
     package nonisolated(nonsending) func features(for audio: UserInput.Audio) async throws
         -> MLXArray
     {
-        let samples: MLXArray
+        let samples: MaterializedArray
         switch audio.source {
         case .array(let array):
             samples = array
@@ -653,9 +653,11 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
             excludedComponents: configuration.excludedComponents, componentLoading: componentLoading
         )
         try Swift.Task.checkCancellation()
+        let tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
+        try model.validate(tokenizer: tokenizer)
         self.model = model
         self.modelDirectory = modelDirectory
-        self.tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
+        self.tokenizer = tokenizer
         var modalities: Set<Modality> = [.text]
         if model.supportedComponents.contains(.vision) {
             modalities.insert(.image)
@@ -663,6 +665,16 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
         }
         if model.supportedComponents.contains(.audio) { modalities.insert(.audio) }
         self.supportedModalities = modalities
+    }
+
+    /// Evict cached media encoders while keeping the text model and supported modalities.
+    ///
+    /// Uses `ModelComponentsProviding.evict(_:)` on the actor's model.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        model.evict(components)
     }
 
     /// Embeds independent items in input order; returns unit-length float32 vectors.
