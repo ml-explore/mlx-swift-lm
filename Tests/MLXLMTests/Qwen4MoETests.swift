@@ -936,6 +936,20 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    func testNGramTablesAreEveryPLETable() throws {
+        let configuration = try configuration()
+        let model = Qwen4MoE(configuration)
+        let text = configuration.text.text
+        let tables = model.model.ngramTables.map(ObjectIdentifier.init)
+        let expected = model.namedModules()
+            .filter { $0.0.contains(".ple.ple_embedding.ngram_embedding.") }
+            .map { ObjectIdentifier($0.1) }
+        XCTAssertEqual(
+            tables.count, text.pleLayerIds.count * (text.ngramSize - 1) * text.headsPerNgram)
+        XCTAssertEqual(Set(tables), Set(expected))
+        XCTAssertEqual(tables.count, expected.count)
+    }
+
     /// The n-gram embedding kernel against the int64 hash and the table lookups it replaces,
     /// bit for bit, with EOS tokens that cut the n-grams.
     func testNGramEmbeddingKernelMatchesTheOperations() throws {
