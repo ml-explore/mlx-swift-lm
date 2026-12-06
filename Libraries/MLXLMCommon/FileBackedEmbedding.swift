@@ -5,7 +5,6 @@ import MLX
 import MLXNN
 
 #if canImport(Darwin)
-import Cmlx
 import Darwin
 #endif
 
@@ -119,7 +118,7 @@ func fileBackedArray(
         munmap(pointer, length)
     }
     guard
-        mlx_array_data_uint8(storage.ctx).map(UnsafeRawPointer.init)
+        storage.asData(access: .noCopy).data.withUnsafeBytes({ $0.baseAddress })
             == UnsafeRawPointer(pointer)
     else { throw POSIXError(.ENOTSUP) }
     let array = asStrided(

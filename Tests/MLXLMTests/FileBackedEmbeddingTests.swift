@@ -749,6 +749,29 @@ final class FileBackedEmbeddingTests: XCTestCase {
         XCTAssertNil(try storage.array(matching: source))
     }
 
+    func testRecordedSourcesSurviveInPlaceUpdates() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("model.safetensors")
+        let model = Model(embedding())
+        try saveCheckpoint(model, url: url, offset: 0)
+        guard
+            let storage = CheckpointTensorStorage(
+                model: model, policy: .fileBacked, urls: [url])
+        else { throw XCTSkip("File-backed embeddings require a Metal device") }
+        let checkpoint = try loadModelCheckpoint(urls: [url], mappings: storage.mappings)
+        storage.record(checkpoint.weights)
+        let loaded = try XCTUnwrap(checkpoint.weights["embedding.weight"])
+        let parameter = MLXArray.zeros(loaded.shape, dtype: loaded.dtype)
+        parameter._updateInternal(loaded)
+        let expected = loaded.asData(access: .copy).data
+        loaded._updateInternal(MLXArray.zeros(loaded.shape, dtype: loaded.dtype))
+        let mapped = try XCTUnwrap(try storage.array(matching: parameter))
+        XCTAssertEqual(mapped.asData(access: .copy).data, expected)
+    }
+
     func testCheckpointMappingSurvivesClosingAndUnlinkingSource() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)

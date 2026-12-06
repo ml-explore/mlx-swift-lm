@@ -5,7 +5,6 @@ import MLX
 import MLXNN
 
 #if canImport(Darwin)
-import Cmlx
 import Darwin
 import os
 #endif
@@ -73,8 +72,11 @@ package final class CheckpointTensorStorage {
                         like: array, copying: handle.fileDescriptor, offset: span.byteOffset,
                         directory: directory)
                 }
-            let address = UInt(bitPattern: mlx_array_data_uint8(result.ctx))
-            mappedAddresses.withLock { _ = $0.insert(address) }
+            if let address = result.asData(access: .noCopy).data.withUnsafeBytes({
+                $0.baseAddress.map(UInt.init(bitPattern:))
+            }) {
+                mappedAddresses.withLock { _ = $0.insert(address) }
+            }
             return result
         }
     }
@@ -167,12 +169,8 @@ package final class CheckpointTensorStorage {
             guard let location = locations[name], location.file.unchanged(checkPath: true),
                 location.span.byteCount == value.nbytes
             else { continue }
-            var context = mlx_array_new()
-            guard mlx_array_set(&context, value.ctx) == 0 else {
-                mlx_array_free(context)
-                continue
-            }
-            let snapshot = MLXArray(context)
+            // A second handle to the same array, which preparation cannot update in place.
+            let snapshot = value.reshaped(value.shape)
             let data = snapshot.asData(access: .noCopy)
             data.data.withUnsafeBytes { bytes in
                 guard let pointer = bytes.baseAddress else { return }
