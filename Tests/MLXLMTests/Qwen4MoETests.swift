@@ -380,6 +380,60 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    /// A checkpoint load leaves the vision tower out of the model and reads it on the first
+    /// image, in the mlx-lm and transformers layouts. Excluded, it never loads.
+    func testVisionTowerLoadsOnTheFirstImage() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let expected = try referenceModel()
+            let input = LMInput(text: .init(tokens: tokens), image: image)
+            let expectedLogits = try prefill(
+                expected, length: tokens.dim(1), cache: try expected.newCache(parameters: nil))
+
+            let checkpoint = referenceCheckpoint()
+            var transformers = checkpoint.filter { !$0.key.hasPrefix("model.vision_tower.") }
+            for (key, value) in checkpoint where key.hasPrefix("model.vision_tower.") {
+                transformers["model.visual." + key.dropFirst("model.vision_tower.".count)] = value
+            }
+            let patch = try XCTUnwrap(checkpoint["model.vision_tower.patch_embed.proj.weight"])
+            transformers["model.visual.patch_embed.proj.weight"] = patch.reshaped(
+                patch.dim(0), 3, 2, 16, 16)
+
+            for (label, weights) in [("mlx-lm", checkpoint), ("transformers", transformers)] {
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("qwen4-moe-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: directory) }
+                try save(
+                    arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+
+                let model = Qwen4MoE(try configuration())
+                try loadWeights(modelDirectory: directory, model: model)
+                let holder = try XCTUnwrap(model.onDemandComponents.first)
+                XCTAssertEqual(holder.component, .vision, label)
+                XCTAssertFalse(holder.isLoaded, label)
+                func hasVision() -> Bool {
+                    model.parameters().flattened().contains { $0.0.hasPrefix("vision_tower") }
+                }
+                XCTAssertFalse(hasVision(), label)
+
+                let logits = try prefill(
+                    model, length: tokens.dim(1), cache: try model.newCache(parameters: nil))
+                XCTAssertTrue(holder.isLoaded, label)
+                XCTAssertFalse(hasVision(), label)
+                XCTAssertTrue(arrayEqual(logits, expectedLogits).item(Bool.self), label)
+
+                let excluded = Qwen4MoE(try configuration())
+                try loadWeights(
+                    modelDirectory: directory, model: excluded, excludedComponents: [.vision])
+                XCTAssertThrowsError(
+                    try excluded.prepare(
+                        input, cache: try excluded.newCache(parameters: nil), state: nil,
+                        prefill: .init()), label)
+            }
+        }
+    }
+
     /// The text model reads the same checkpoint and drops the vision tower.
     func testTextModelLoadsTheImageCheckpoint() throws {
         try Device.withDefaultDevice(.cpu) {
