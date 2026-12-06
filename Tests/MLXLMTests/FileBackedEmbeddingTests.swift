@@ -555,12 +555,32 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let backedMemory = try backed.memory()
         XCTAssertGreaterThan(backedMemory.backed, 0)
         XCTAssertEqual(backedMemory.backed, backedMemory.model)
+        XCTAssertLessThanOrEqual(backedMemory.paged, backedMemory.backed)
+        eval(backed.embedding(MLXArray(Int32(0) ..< 257)))
+        XCTAssertEqual(try backed.memory().paged, backedMemory.backed)
 
         let resident = Model(embedding())
         try loadWeights(modelDirectory: directory, model: resident, embeddingStorage: .resident)
         let residentMemory = try resident.memory()
         XCTAssertGreaterThan(residentMemory.model, 0)
         XCTAssertEqual(residentMemory.backed, 0)
+        XCTAssertEqual(residentMemory.paged, 0)
+    }
+
+    func testPagedBytesCountOnlyTouchedPages() throws {
+        let page = Int(getpagesize())
+        let length = 8 * page
+        guard
+            let pointer = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+            pointer != MAP_FAILED
+        else { throw POSIXError(.ENOMEM) }
+        let array = MLXArray(rawPointer: pointer, [length], dtype: .uint8) {
+            munmap(pointer, length)
+        }
+        XCTAssertEqual(pagedBytes(of: [array]), 0)
+        pointer.storeBytes(of: 1, toByteOffset: 2 * page + 5, as: UInt8.self)
+        XCTAssertEqual(pagedBytes(of: [array, array]), page)
+        XCTAssertEqual(pagedBytes(of: [array[(page + 1)...]]), page)
     }
 
     func testOversizedBackingFailsBeforeReadingTheArray() throws {

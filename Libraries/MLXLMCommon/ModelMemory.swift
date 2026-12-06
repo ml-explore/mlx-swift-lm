@@ -36,19 +36,26 @@ public struct ModelMemory: Sendable, Equatable {
     /// Bytes of ``model`` in file-backed embedding tables.
     ///
     /// The system reads these pages when a lookup uses them and can reclaim them later,
-    /// so the resident share is usually smaller. See ``EmbeddingStoragePolicy``.
+    /// so ``paged`` is usually smaller. See ``EmbeddingStoragePolicy``.
     public let backed: Int
+    /// Bytes of ``backed`` paged in when measured.
+    ///
+    /// These pages are clean file pages, so the system can reclaim them under memory
+    /// pressure. Another process that reads the same checkpoint shares them.
+    public let paged: Int
 
     public init(model: Int) {
         self.model = model
         self.components = []
         self.backed = 0
+        self.paged = 0
     }
 
-    init(model: Int, components: [Component], backed: Int) {
+    init(model: Int, components: [Component], backed: Int, paged: Int) {
         self.model = model
         self.components = components
         self.backed = backed
+        self.paged = paged
     }
 }
 
@@ -93,9 +100,10 @@ extension BaseLanguageModel {
                     totalBytes = currentBytes
                 }
             }
+            let backed = fileBackedEmbeddingArrays(in: self)
             return ModelMemory(
-                model: model, components: breakdown,
-                backed: Memory.bufferSize(fileBackedEmbeddingArrays(in: self)))
+                model: model, components: breakdown, backed: Memory.bufferSize(backed),
+                paged: pagedBytes(of: backed))
         }
     }
 }

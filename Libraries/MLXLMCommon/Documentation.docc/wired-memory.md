@@ -32,6 +32,7 @@ component loads on first use. The KV cache is not included; read
 ``ModelMemory/backed`` is the part of the model held in file-backed embedding tables. The
 system reads those pages on use and can reclaim them. ``ModelMemory/total`` includes them, so
 subtract them from a ticket that should cover only resident weights.
+``ModelMemory/paged`` is the part of those tables paged in when measured.
 
 Summing `nbytes` across the parameter arrays gives a similar number from array metadata alone,
 but it can count a shared buffer more than once and misses on-demand components:

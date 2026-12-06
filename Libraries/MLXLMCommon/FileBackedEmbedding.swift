@@ -70,6 +70,31 @@ func fileBackedEmbeddingArrays(in module: Module) -> [MLXArray] {
     #endif
 }
 
+/// The bytes of the pages of `arrays` that are paged in. Each buffer counts once.
+func pagedBytes(of arrays: [MLXArray]) -> Int {
+    #if canImport(Darwin)
+    let page = Int(getpagesize())
+    var counted = Set<UInt>()
+    var pages = 0
+    for array in arrays {
+        array.asData(access: .noCopy).data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress, !bytes.isEmpty else { return }
+            let start = UInt(bitPattern: base) / UInt(page) * UInt(page)
+            guard counted.insert(start).inserted else { return }
+            let length = Int(UInt(bitPattern: base) - start) + bytes.count
+            var status = [CChar](repeating: 0, count: (length + page - 1) / page)
+            guard mincore(UnsafeRawPointer(bitPattern: start), length, &status) == 0 else {
+                return
+            }
+            pages += status.count { Int32($0) & MINCORE_INCORE != 0 }
+        }
+    }
+    return pages * page
+    #else
+    return 0
+    #endif
+}
+
 #if canImport(Darwin)
 
 /// Copy one array into page-aligned temporary storage. The mapping owns its disk blocks.
