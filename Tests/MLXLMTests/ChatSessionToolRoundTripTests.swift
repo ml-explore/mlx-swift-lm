@@ -692,11 +692,14 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
     func testCancelledPrefillKeepsTheChunksItCompleted() async throws {
         let tokenizer = FixedTemplateTokenizer()
         let model = CancellingPrefillModel(Self.makeModel())
+        // Tool-result prefills stop between pieces of this size.
+        var parameters = GenerateParameters(maxTokens: 48)
+        parameters.prefill.stepSize = 2
         // The test awaits each use before the next.
         nonisolated(unsafe) let session = ChatSession(
             Self.makeContext(
                 tokenizer: tokenizer, messageGenerator: DefaultMessageGenerator(), model: model),
-            generateParameters: GenerateParameters(maxTokens: 48), tools: [Self.weatherTool])
+            generateParameters: parameters, tools: [Self.weatherTool])
         var calls: [ToolCall] = []
         for try await generation in session.streamDetails(
             to: "Weather in Rome and Paris?", images: [], videos: [])

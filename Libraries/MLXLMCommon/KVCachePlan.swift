@@ -188,21 +188,19 @@ package final class KVCacheStorage {
         lastRound = nil
     }
 
-    /// Commit the positions the leaves hold past the timeline.
+    /// Trims the leaves back to the timeline after a prefill that stopped partway.
     ///
-    /// A prefill commits its tokens only when it returns, but each chunk writes every leaf. A
-    /// prefill that stops between chunks, as a cancelled one does, leaves those chunks out of
-    /// the timeline. A staged round is out of step on purpose, so this commits nothing while one
-    /// is open.
-    ///
-    /// - Returns: the number of positions committed.
-    @discardableResult
-    package func commitWrittenPositions() -> Int {
-        guard !roundIsOpen else { return 0 }
-        let written = Self.inferProcessedTokenCount(from: cache) - processedTokenCount
-        guard written > 0 else { return 0 }
-        commitProcessedTokens(written)
-        return written
+    /// Only attention leaves count the positions they hold, so this returns `false` when any
+    /// leaf is recurrent, or when the trim falls short. The cache is unusable after `false`.
+    package func discardUncommittedWrites() -> Bool {
+        let leaves = KVCacheTree.leaves(in: cache)
+        guard !roundIsOpen, leaves.allSatisfy(\.isAttentionCache) else { return false }
+        let written = (leaves.map { $0.cache.offset }.max() ?? 0) - processedTokenCount
+        if written > 0 {
+            guard trimPromptCache(cache, numTokens: written) == written else { return false }
+            lastRound = nil
+        }
+        return nativeAttentionOffsetsAreAligned
     }
 
     /// Trim cache state and the shared logical timeline atomically.
