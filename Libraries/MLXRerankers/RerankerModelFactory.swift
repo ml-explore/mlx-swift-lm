@@ -114,6 +114,35 @@ public final class RerankerModelFactory: Sendable {
             using: tokenizerLoader)
     }
 
+    /// Whether the configuration gate accepts the checkpoint in `directory`.
+    ///
+    /// Reads only `config.json` and applies the same gate as
+    /// `loadContainer(from:using:family:allowUnverifiedModel:)`. A `true` result does not
+    /// promise that loading succeeds: weights and scoring metadata are validated later.
+    ///
+    /// - Parameters:
+    ///   - directory: Directory containing the model configuration.
+    ///   - family: The reranking protocol of a checkpoint with an opaque directory name.
+    ///   - allowUnverifiedModel: Assert the official Qwen3-Reranker protocol, or the Jina
+    ///     protocol its configuration declares, for a trusted custom checkpoint.
+    /// - Returns: `false` when the gate refuses the checkpoint.
+    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed.
+    public func supports(
+        _ directory: URL,
+        family: RerankerFamily? = nil,
+        allowUnverifiedModel: Bool = false
+    ) throws -> Bool {
+        let descriptor = try loadDescriptor(from: directory)
+        do {
+            return try descriptor.architecture(
+                modelID: ResolvedModelConfiguration(directory: directory).name,
+                family: family,
+                allowUnverifiedModel: allowUnverifiedModel) != nil
+        } catch RerankerError.unsupportedModel {
+            return false
+        }
+    }
+
     private func loadContainer(
         resolved: ResolvedModelConfiguration,
         modelID: String,

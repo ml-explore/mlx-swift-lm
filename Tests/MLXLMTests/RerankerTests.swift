@@ -1222,6 +1222,58 @@ struct RerankerTests {
             try slidingJina.architecture(modelID: "lampo/listwise", allowUnverifiedModel: true)
                 == .jina(.v35))
     }
+
+    @Test func supportsAppliesTheLoaderGateWithoutReadingWeights() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func checkpoint(_ name: String, _ modelType: String, _ architecture: String) throws -> URL {
+            let directory = root.appending(path: name)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            try Data(
+                "{\"model_type\":\"\(modelType)\",\"architectures\":[\"\(architecture)\"]}".utf8
+            ).write(to: directory.appending(path: "config.json"))
+            return directory
+        }
+
+        let factory = RerankerModelFactory.shared
+        let encoder = try checkpoint("bge-reranker-v2-m3", "bert", "BertForSequenceClassification")
+        let classifier = try checkpoint(
+            "sentiment-classifier", "bert", "BertForSequenceClassification")
+        let causal = try checkpoint("Qwen3-Reranker-0.6B", "qwen3", "Qwen3ForCausalLM")
+        let chat = try checkpoint("Qwen3-0.6B", "qwen3", "Qwen3ForCausalLM")
+        let listwise = try checkpoint("jina-reranker-v3-mlx", "qwen3", "JinaForRanking")
+        let renamedListwise = try checkpoint("listwise", "qwen3", "JinaForRanking")
+        let language = try checkpoint("llama-reranker", "llama", "LlamaForCausalLM")
+
+        #expect(try factory.supports(encoder))
+        #expect(try factory.supports(causal))
+        #expect(try factory.supports(listwise))
+        #expect(try factory.supports(chat, family: .zerank2))
+        #expect(try factory.supports(chat) == false)
+        #expect(try factory.supports(classifier) == false)
+        #expect(try factory.supports(renamedListwise) == false)
+        #expect(try factory.supports(language) == false)
+        #expect(try factory.supports(chat, family: .jinaV35) == false)
+        #expect(try factory.supports(language, allowUnverifiedModel: true) == false)
+        #expect(try factory.supports(chat, allowUnverifiedModel: true))
+        #expect(try factory.supports(classifier, allowUnverifiedModel: true))
+        #expect(try factory.supports(renamedListwise, allowUnverifiedModel: true))
+    }
+
+    @Test func supportsThrowsForAnUnreadableConfiguration() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        #expect(throws: ModelFactoryError.self) {
+            try RerankerModelFactory.shared.supports(root)
+        }
+        try Data("{\"model_type\":".utf8).write(to: root.appending(path: "config.json"))
+        #expect(throws: ModelFactoryError.self) {
+            try RerankerModelFactory.shared.supports(root)
+        }
+    }
 }
 
 private func makeConstantReranker(
