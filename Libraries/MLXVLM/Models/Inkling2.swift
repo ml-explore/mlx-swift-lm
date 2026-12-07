@@ -1902,7 +1902,9 @@ private final class Inkling2Vision: Module {
 
 /// Inkling 2 Mini and Inkling 2 Small: a multimodal mixture-of-experts model whose text stack
 /// can run its middle layers several times per token.
-public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
+public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "language_model") private var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") private var visionTower: Inkling2VisionModel?
     @ModuleInfo(key: "lm_head") private var lmHead: Linear
@@ -1927,6 +1929,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         return text.layerVisits.map { text.isSliding($0) ? text.slidingKVHeads : text.kvHeads }
     }
     public var kvCacheStart: KVCacheStart { .deferred }
+    public var inputOnlyEmbeddings: [Embedding] { [languageModel.embedTokens] }
 
     public init(_ config: Inkling2Configuration) {
         self.config = config
