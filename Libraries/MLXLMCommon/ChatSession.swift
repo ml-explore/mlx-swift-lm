@@ -567,6 +567,19 @@ public final class ChatSession {
         }
     }
 
+    /// What a step had when its prefill began, so a step that stops before it records can
+    /// return there: a cancelled prefill keeps neither its writes nor anything that tracks them.
+    private struct PrefillStart {
+        let main: KVCacheStorage
+        let mainCheckpoint: KVCacheStorage.Checkpoint
+        let draft: (storage: KVCacheStorage, checkpoint: KVCacheStorage.Checkpoint)?
+        let state: LMOutput.State?
+        let mtpDrafterContinuation: MTPDrafterContinuation?
+        /// The tokens the main cache holds, for a session with a transcript.
+        let cachedTokens: [Int]?
+        let allowsMTPRecovery: Bool?
+    }
+
     private enum Cache {
         /// `state` is the per-call model state (e.g. M-RoPE rope deltas)
         /// from the last prefill against this cache. It must survive across
@@ -1528,6 +1541,8 @@ public final class ChatSession {
                         // Set once a prefill may write the cache. One that stops partway leaves
                         // positions its timeline and the carried state do not account for.
                         var prefillStarted = false
+                        // Where that prefill began, when the step can return there.
+                        var prefillStart: PrefillStart?
                         defer {
                             if !recordedStep, let messageCheckpoint {
                                 conversation?.messages.removeSubrange(messageCheckpoint...)
@@ -1540,15 +1555,37 @@ public final class ChatSession {
                                 conversation?.messages.append(contentsOf: dispatchedResults)
                             }
                             if !recordedStep, prefillStarted {
-                                // The next response rebuilds from the transcript. Without one,
-                                // only a cache whose leaves all count their positions can return.
-                                if let conversation {
-                                    cache = .history(conversation.messages)
-                                } else if kvCache.discardUncommittedWrites() {
+                                let start = prefillStart
+                                // A drafter's state changes only after the main cache commits.
+                                let mainMoved =
+                                    start.map {
+                                        $0.main.processedTokenCount
+                                            != $0.mainCheckpoint.processedTokenCount
+                                    } ?? true
+                                if let start, start.main.restore(start.mainCheckpoint) {
+                                    kvCache = start.main
+                                    draftKVCache = start.draft.flatMap {
+                                        $0.storage.restore($0.checkpoint) ? $0.storage : nil
+                                    }
+                                    lmState = start.state
+                                    mtpDrafterContinuation =
+                                        mainMoved ? nil : start.mtpDrafterContinuation
+                                    if let tokens = start.cachedTokens {
+                                        conversation?.cachedTokens = tokens
+                                        conversation?.checkpoints.keep(prefixing: tokens)
+                                    }
+                                    if let allowsMTPRecovery = start.allowsMTPRecovery {
+                                        conversation?.allowsMTPRecovery = allowsMTPRecovery
+                                    }
                                     cache = .kvcache(
                                         .init(
-                                            main: kvCache, draft: nil, state: lmState,
-                                            mtpDrafterContinuation: nil, conversation: nil))
+                                            main: kvCache, draft: draftKVCache,
+                                            state: lmState,
+                                            mtpDrafterContinuation: mtpDrafterContinuation,
+                                            conversation: conversation))
+                                } else if let conversation {
+                                    // The next response rebuilds from the transcript.
+                                    cache = .history(conversation.messages)
                                 } else {
                                     cache = .invalidated
                                 }
@@ -1991,6 +2028,27 @@ public final class ChatSession {
                             pendingOnDemandComponents(
                                 of: model, among: ModelComponent.needed(by: input)))
                         prefillStarted = true
+                        // A raw cache cannot rebuild, so it pays for any copy. A transcript
+                        // rebuilds instead, so it checkpoints only when that copies nothing.
+                        let heldTokens = conversation.map {
+                            Array($0.cachedTokens.prefix(kvCache.processedTokenCount))
+                        }
+                        if conversation == nil
+                            || !(kvCache.checkpointCopiesState
+                                || draftKVCache?.checkpointCopiesState == true),
+                            (heldTokens?.count ?? kvCache.processedTokenCount)
+                                == kvCache.processedTokenCount,
+                            let mainCheckpoint = kvCache.checkpoint()
+                        {
+                            prefillStart = PrefillStart(
+                                main: kvCache, mainCheckpoint: mainCheckpoint,
+                                draft: draftKVCache.flatMap { draft in
+                                    draft.checkpoint().map { (draft, $0) }
+                                },
+                                state: lmState, mtpDrafterContinuation: mtpDrafterContinuation,
+                                cachedTokens: heldTokens,
+                                allowsMTPRecovery: conversation?.allowsMTPRecovery)
+                        }
 
                         // Select the token iterator based on speculative decoding configuration.
                         typealias GenerationRun = (
@@ -2001,6 +2059,8 @@ public final class ChatSession {
                         func startGeneration(_ iterator: consuming any TokenIteratorProtocol)
                             -> GenerationRun
                         {
+                            // The prefill is done, and a pending checkpoint would copy on eviction.
+                            prefillStart = nil
                             var base = TextToolTokenLoopHandler(
                                 tokenizer: tokenizer,
                                 stopStrings: modelConfiguration.effectiveStopStrings,

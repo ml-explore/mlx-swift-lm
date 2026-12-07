@@ -4,6 +4,7 @@ import Foundation
 import MLX
 @_spi(Testing) import MLXLLM
 import MLXNN
+import MLXScriptedLM
 import Testing
 
 @testable import MLXLMCommon
@@ -47,47 +48,197 @@ struct CancelledPrefillTests {
         try expectWarmMatchesCold(model, prompt: try #require(tokenizer.renders.last))
     }
 
-    @Test("A raw recurrent cache stopped in its prefill refuses to respond until cleared")
+    @Test("A raw recurrent cache stopped in its prefill returns to where it was")
     func rawRecurrentCacheAfterCancelledResponse() async throws {
-        let model = SSMStateRecordingModel(try mamba2())
-        let session = makeSession(
-            model, tokenizer: ScriptedTokenizer(), rawCache: model.base.newCache(parameters: nil))
-
-        model.cancelsPrefill = true
-        await #expect(throws: CancellationError.self) {
+        func lastTurnStates(cancelling: Bool) async throws -> [MLXArray] {
+            let model = SSMStateRecordingModel(try mamba2())
+            let session = makeSession(
+                model, tokenizer: ScriptedTokenizer(),
+                rawCache: model.base.newCache(parameters: nil))
             for try await _ in session.streamDetails(to: "Weather?", images: [], videos: []) {}
+            if cancelling {
+                model.cancelsPrefill = true
+                await #expect(throws: CancellationError.self) {
+                    for try await _ in session.streamDetails(
+                        to: "And in Paris and Berlin?", images: [], videos: [])
+                    {}
+                }
+                model.cancelsPrefill = false
+            }
+            model.calls = []
+            for try await _ in session.streamDetails(to: "And Rome?", images: [], videos: []) {}
+            return try #require(model.calls.first).ssmStates
         }
-        model.cancelsPrefill = false
 
-        // The cache cannot be trimmed back, and no transcript can rebuild it.
-        await #expect {
-            for try await _ in session.streamDetails(to: "Weather?", images: [], videos: []) {}
-        } throws: { error in
-            if case .noHistoryAvailable = error as? ChatSessionError { true } else { false }
+        let cancelled = try await lastTurnStates(cancelling: true)
+        let reference = try await lastTurnStates(cancelling: false)
+        #expect(cancelled.count == reference.count)
+        for (cancelled, reference) in zip(cancelled, reference) {
+            #expect(all(cancelled .== reference).item(Bool.self))
         }
+    }
+}
 
-        await session.clear()
-        for try await _ in session.streamDetails(to: "Weather?", images: [], videos: []) {}
+/// An attention-only cache restores for free, so a cancelled response leaves no trace: the next
+/// response matches one from a session that never saw it, and speculative decoding carries on.
+@Suite("Cancelled prefill on an attention cache")
+struct CancelledAttentionPrefillTests {
+
+    @Test(
+        "A transcript session reuses its cache after a cancelled response",
+        arguments: [false, true])
+    func transcriptSession(speculative: Bool) async throws {
+        try await expectNoTrace(raw: false, speculative: speculative, cancelling: .main)
     }
 
-    @Test("Discarding uncommitted writes trims attention leaves and refuses recurrent ones")
-    func discardUncommittedWrites() {
-        let attention = KVCacheStorage([KVCacheSimple(), KVCacheSimple()], plan: .disabled)
-        for leaf in attention.cache {
-            _ = leaf.update(
-                keys: MLXArray.zeros([1, 2, 5, 4]), values: MLXArray.zeros([1, 2, 5, 4]))
-        }
-        attention.commitProcessedTokens(3)
-        #expect(attention.discardUncommittedWrites())
-        #expect(attention.cache.map(\.offset) == [3, 3])
-        #expect(attention.processedTokenCount == 3)
+    @Test(
+        "A raw session returns to where it was, cancelled in either prefill",
+        arguments: [CancelledPrefill.main, .draft])
+    func rawSession(cancelling: CancelledPrefill) async throws {
+        try await expectNoTrace(raw: true, speculative: true, cancelling: cancelling)
+    }
 
-        let recurrent = KVCacheStorage([KVCacheSimple(), MambaCache()], plan: .disabled)
-        #expect(!recurrent.discardUncommittedWrites())
+    @Test("A raw session without a draft returns to where it was")
+    func rawSessionWithoutDraft() async throws {
+        try await expectNoTrace(raw: true, speculative: false, cancelling: .main)
+    }
+
+    /// Runs two responses, with a cancelled one between them or not, and compares the last.
+    private func expectNoTrace(
+        raw: Bool, speculative: Bool, cancelling: CancelledPrefill
+    ) async throws {
+        func lastResponse(cancelled: Bool) async throws -> (
+            text: String, info: GenerateCompletionInfo, main: Int?, draft: Int?
+        ) {
+            let main = CancellingModel(llama(seed: 1))
+            let draft = CancellingModel(llama(seed: 2))
+            let session = try llamaSession(main: main, draft: speculative ? draft : nil, raw: raw)
+            _ = try await respond(session, "Tell me about Rome")
+            if cancelled {
+                let before = await session.cacheProgress()
+                let model = cancelling == .main ? main : draft
+                model.cancelsPrefill = true
+                await #expect(throws: CancellationError.self) {
+                    _ = try await respond(session, "And about Paris, Berlin and Madrid?")
+                }
+                model.cancelsPrefill = false
+                let after = await session.cacheProgress()
+                #expect(after?.main == before?.main)
+                #expect(after?.draft == before?.draft)
+            }
+            let (text, info) = try await respond(session, "And Lisbon?")
+            let progress = await session.cacheProgress()
+            return (text, info, progress?.main, progress?.draft)
+        }
+
+        let cancelled = try await lastResponse(cancelled: true)
+        let reference = try await lastResponse(cancelled: false)
+        #expect(cancelled.text == reference.text)
+        #expect(cancelled.info.cachedPromptTokenCount == reference.info.cachedPromptTokenCount)
+        #expect(cancelled.info.promptTokenCount == reference.info.promptTokenCount)
+        #expect(cancelled.main == reference.main)
+        #expect(cancelled.draft == reference.draft)
+        if !raw {
+            #expect(cancelled.info.cachedPromptTokenCount > 0)
+        }
+        if speculative {
+            #expect(cancelled.info.speculativeDecodingFallbackReason == nil)
+        }
     }
 }
 
 // MARK: - Helpers
+
+/// Which model's prefill a test cancels.
+enum CancelledPrefill: Sendable {
+    case main, draft
+}
+
+/// A tiny Llama. Its cache holds only attention layers, so a checkpoint of it copies nothing.
+private func llama(seed: UInt64) -> LlamaModel {
+    let configuration = LlamaConfiguration(
+        hiddenSize: 64, hiddenLayers: 2, intermediateSize: 128, attentionHeads: 8,
+        rmsNormEps: 1e-5, vocabularySize: 100, kvHeads: 4)
+    let model = withRandomState(MLXRandom.RandomState(seed: seed)) { LlamaModel(configuration) }
+    eval(model)
+    return model
+}
+
+/// Prefills two positions at a time. While `cancelsPrefill` is set, it cancels its task once
+/// the first chunk is in the cache, as the main model or as a draft.
+private final class CancellingModel: Module, LanguageModel {
+    let base: any LanguageModel
+    var cancelsPrefill = false
+
+    init(_ base: any LanguageModel) {
+        self.base = base
+        super.init()
+    }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        var prefill = prefill
+        prefill.stepSize = 2
+        prefill.chunking = .remainder
+        if cancelsPrefill {
+            prefill.progress = { _, _ in withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        return try base.prepare(input, cache: cache, state: state, prefill: prefill)
+    }
+
+    func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        base(input, cache: cache, state: state)
+    }
+
+    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try base.newCache(parameters: parameters)
+    }
+}
+
+/// A greedy session over `main`, speculating with `draft` when there is one. A `raw` session
+/// starts from an empty cache with no transcript.
+private func llamaSession(
+    main: CancellingModel, draft: CancellingModel?, raw: Bool
+) throws -> ChatSession {
+    let tokenizer = PseudoWordTokenizer(vocabularySize: 100)
+    let processor = TestInputProcessor(
+        tokenizer: tokenizer, configuration: ModelConfiguration(id: "test"),
+        messageGenerator: DefaultMessageGenerator())
+    func context(_ model: CancellingModel) -> ModelContext {
+        ModelContext(
+            configuration: processor.configuration, model: model, processor: processor,
+            tokenizer: tokenizer)
+    }
+    let parameters = GenerateParameters(maxTokens: 6, temperature: 0)
+    let speculativeDecoding = draft.map {
+        SpeculativeDecodingConfig(draftModel: ModelContainer(context: context($0)))
+    }
+    if raw {
+        return ChatSession(
+            context(main), cache: try main.newCache(parameters: parameters),
+            speculativeDecoding: speculativeDecoding, generateParameters: parameters)
+    }
+    return ChatSession(
+        context(main), speculativeDecoding: speculativeDecoding, generateParameters: parameters)
+}
+
+private func respond(
+    _ session: ChatSession, _ prompt: String
+) async throws -> (text: String, info: GenerateCompletionInfo) {
+    var text = ""
+    var info: GenerateCompletionInfo?
+    for try await generation in session.streamDetails(to: prompt, images: [], videos: []) {
+        switch generation {
+        case .chunk(let chunk): text += chunk
+        case .info(let completion): info = completion
+        default: break
+        }
+    }
+    return (text, try #require(info))
+}
 
 /// A tiny Mamba2 whose SSM state barely decays, so every earlier token stays in it.
 private func mamba2() throws -> Mamba2Model {
