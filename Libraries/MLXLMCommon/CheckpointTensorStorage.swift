@@ -62,7 +62,7 @@ package final class CheckpointTensorStorage {
                 span.byteCount <= status.st_size - span.byteOffset
             else { throw POSIXError(.EINVAL) }
             // Typed reads need aligned views, so tensors at other offsets are copied first.
-            return if span.byteOffset.isMultiple(of: Int64(MemoryLayout<UInt64>.alignment)) {
+            return if span.byteOffset.isMultiple(of: Int64(array.itemSize)) {
                 try fileBackedArray(
                     like: array, mapping: handle.fileDescriptor, offset: span.byteOffset)
             } else {

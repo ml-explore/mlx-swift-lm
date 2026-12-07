@@ -649,6 +649,10 @@ final class FileBackedEmbeddingTests: XCTestCase {
                     try autoreleasepool {
                         let original = Model(embedding(dtype: dtype, bits: bits))
                         try saveCheckpoint(original, url: url, offset: offset)
+                        let offsets = Dictionary(
+                            uniqueKeysWithValues: try safetensorSpansInFileOrder(url: url).map {
+                                ($0.name, $0.byteOffset)
+                            })
                         let model = Model(embedding(dtype: dtype, bits: bits))
                         let storage = try XCTUnwrap(
                             CheckpointTensorStorage(
@@ -680,10 +684,14 @@ final class FileBackedEmbeddingTests: XCTestCase {
                             assertIdentical(
                                 value.view(dtype: .uint64) + MLXArray(UInt64(1)),
                                 expected.view(dtype: .uint64) + MLXArray(UInt64(1)))
-                            let remainder = value.asData(access: .noCopy).data.withUnsafeBytes {
-                                $0.baseAddress.map { Int(UInt(bitPattern: $0) % 8) }
-                            }
-                            XCTAssertEqual(remainder, 0)
+                            // A tensor at a multiple of its element size is mapped in place and
+                            // keeps its offset within the page. Others are copied to a page start.
+                            let offset = try XCTUnwrap(offsets["embedding." + name])
+                            let page = Int64(getpagesize())
+                            let leading = try XCTUnwrap(address(of: value)) % UInt(page)
+                            XCTAssertEqual(
+                                Int64(leading),
+                                offset.isMultiple(of: Int64(value.itemSize)) ? offset % page : 0)
                         }
                         let input = original.embedding(MLXArray([0, 1]))
                         assertIdentical(

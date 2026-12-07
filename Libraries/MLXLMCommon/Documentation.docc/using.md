@@ -42,8 +42,9 @@ pass then waits once for the CPU. On an M6 this adds about 0.17 ms to each decod
 checkpoint files are larger than `GPU.maxRecommendedWorkingSetBytes()`. Models that fit
 keep normal storage and do not pay this cost.
 
-Tables at 8-byte aligned file offsets map straight from the checkpoint. Other tables are
-copied once per load from the checkpoint into temporary files, which use extra disk space.
+Tables at file offsets that are a multiple of their element size map straight from the
+checkpoint. Other tables are copied once per load from the checkpoint into temporary files,
+which use extra disk space.
 Neither way loads the whole table into memory, whatever names the model gives the checkpoint
 tensors. A table that the model changes while it prepares the checkpoint is read into memory
 first, with a warning.
