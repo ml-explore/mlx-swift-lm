@@ -229,6 +229,7 @@ extension ModelLoadingSuite.MultiTurnToolCallingTests {
             transcript: try continuationTranscript(),
             enabledTools: [flashlightTool()],
             generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(thinking: reasoningLevel != nil),
                 maximumResponseTokens: 128,
                 toolCallingMode: .required),
             contextOptions: ContextOptions(reasoningLevel: reasoningLevel))

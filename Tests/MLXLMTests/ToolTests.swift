@@ -1360,6 +1360,72 @@ struct ToolTests {
         #expect(toolCall.function.arguments["query"] == .string("machine learning"))
     }
 
+    @Test("GLM4 string arguments keep their whitespace")
+    func testGLM4StringArgumentsKeepWhitespace() throws {
+        let parser = GLM4ToolCallParser()
+        let tools: [[String: any Sendable]] = [
+            [
+                "type": "function",
+                "function": [
+                    "name": "write",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "path": ["type": "string"] as [String: any Sendable],
+                            "content": ["type": "string"] as [String: any Sendable],
+                            "line": ["type": "integer"] as [String: any Sendable],
+                            "options": ["type": "object"] as [String: any Sendable],
+                        ] as [String: any Sendable],
+                    ] as [String: any Sendable],
+                ] as [String: any Sendable],
+            ]
+        ]
+        let body = "    return 1\n"
+        let content =
+            "<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>a.py</arg_value>\n"
+            + "<arg_key>content</arg_key>\n<arg_value>\(body)</arg_value>\n"
+            + "<arg_key>line</arg_key>\n<arg_value> 3 </arg_value>\n"
+            + "<arg_key>options</arg_key>\n<arg_value>\n{\"mode\": \"a\"}\n</arg_value>\n</tool_call>"
+
+        let toolCall = try #require(parser.parse(content: content, tools: tools))
+
+        #expect(toolCall.function.name == "write")
+        #expect(toolCall.function.arguments["path"] == .string("a.py"))
+        #expect(toolCall.function.arguments["content"] == .string(body))
+        // Values of other types are read without the whitespace, as before.
+        #expect(toolCall.function.arguments["line"] == .string("3"))
+        #expect(toolCall.function.arguments["options"] == .object(["mode": .string("a")]))
+    }
+
+    @Test("GLM4 arguments of no declared type keep their text unless they are JSON")
+    func testGLM4ArgumentsWithoutSchema() throws {
+        let parser = GLM4ToolCallParser()
+        let content =
+            "<tool_call>edit<arg_key>old</arg_key><arg_value>  x = 1\n</arg_value>"
+            + "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+            + "<arg_key>ranges</arg_key><arg_value>\n[1, 2]\n</arg_value></tool_call>"
+
+        let toolCall = try #require(parser.parse(content: content, tools: nil))
+
+        #expect(toolCall.function.arguments["old"] == .string("  x = 1\n"))
+        #expect(toolCall.function.arguments["city"] == .string("Paris"))
+        #expect(toolCall.function.arguments["ranges"] == .array([.int(1), .int(2)]))
+    }
+
+    @Test("GLM4 streamed string arguments keep their whitespace")
+    func testGLM4StreamedArgumentsKeepWhitespace() throws {
+        let processor = ToolCallProcessor(format: .glm4)
+        for chunk in [
+            "<tool_call>", "write\n<arg_key>content</arg_key>\n<arg_value>", "    return 1", "\n",
+            "</arg_value>\n</tool_call>",
+        ] {
+            _ = processor.processChunk(chunk)
+        }
+
+        let toolCall = try #require(processor.toolCalls.first)
+        #expect(toolCall.function.arguments["content"] == .string("    return 1\n"))
+    }
+
     // MARK: - Gemma Format Tests
 
     @Test("Test Gemma Function Parser")

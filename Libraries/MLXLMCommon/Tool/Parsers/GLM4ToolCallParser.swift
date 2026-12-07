@@ -66,14 +66,17 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
                     of: "</arg_value>", range: valueStart.upperBound ..< text.endIndex)
             else { break }
 
+            // The template writes values verbatim: strings and untyped non-JSON
+            // values keep their whitespace (indentation, a final newline).
             let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // GLM4: deserialize if NOT a string type in schema
-            if !isStringType(funcName: funcName, argName: key, tools: tools) {
-                arguments[key] = tryParseJSON(value) ?? value
-            } else {
+            if isStringType(funcName: funcName, argName: key, tools: tools) {
                 arguments[key] = value
+            } else if getParameterType(funcName: funcName, paramName: key, tools: tools) == nil {
+                arguments[key] = tryParseJSON(trimmed) ?? value
+            } else {
+                arguments[key] = tryParseJSON(trimmed) ?? trimmed
             }
 
             searchRange = valueEnd.upperBound ..< text.endIndex
