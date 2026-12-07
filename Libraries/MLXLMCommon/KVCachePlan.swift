@@ -92,6 +92,28 @@ package struct KVCachePlan: Sendable, Equatable {
         return application.result
     }
 
+    /// The input position where a prefill stops so the cache compresses before the rest
+    /// of `input` is written, or `nil` when it does not stop. Caches that started compressed
+    /// (``KVCacheStart/compressed(headDim:)``) have nothing to convert, so they do not stop.
+    ///
+    /// See ``PrefillParameters/CacheCompression/whilePrefilling``.
+    package func compressionSplit(
+        of input: LMInput, after processedTokens: Int, cache: [KVCache],
+        prefill: PrefillParameters
+    ) -> Int? {
+        guard case .affine(let affine) = configuration?.strategy.storage,
+            prefill.cacheCompression == .whilePrefilling, prefill.chunking == .balanced,
+            input.image == nil, input.video == nil, input.audio == nil,
+            input.multimodalTokenTypes == nil, input.text.mask == nil,
+            KVCacheTree.leaves(in: cache).contains(where: {
+                if case .simple = $0.kind { true } else { false }
+            })
+        else { return nil }
+        // A layer compresses once it holds more than its start.
+        let split = affine.compressionStart + 1 - processedTokens
+        return (1 ..< input.text.cacheSequenceLength).contains(split) ? split : nil
+    }
+
     package func report(for cache: [KVCache]) -> KVCacheRuntimeReport? {
         configuration.map { kvCacheRuntimeReport(cache: cache, configuration: $0) }
     }

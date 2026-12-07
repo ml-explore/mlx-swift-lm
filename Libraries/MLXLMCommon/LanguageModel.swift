@@ -620,7 +620,10 @@ extension LanguageModel {
         if let configuration {
             try validateKVCacheCompatibility(cache, configuration: configuration)
         }
-        let estimate = try GenerationEstimator.Cache(probed: cache, configuration: configuration) {
+        let estimate = try GenerationEstimator.Cache(
+            probed: cache, configuration: configuration,
+            prefillCompression: parameters?.prefill.cacheCompression ?? .whilePrefilling
+        ) {
             try newCache(parameters: parameters)
         }
         return GenerationEstimator(cache: estimate)

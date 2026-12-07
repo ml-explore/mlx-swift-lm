@@ -65,10 +65,14 @@ extension GenerationEstimator {
     /// and the model's weights are not.
     ///
     /// A compressed cache stores tokens in full precision until it holds more than
-    /// its compression start. Generation compresses it after a prefill or a decode
-    /// step, so a prompt that crosses the start is first written in full precision,
-    /// and while it converts the cache holds both copies.
-    /// ``peakBytes(tokens:promptTokens:)`` includes that moment.
+    /// its compression start. Generation compresses it after the prefill or decode
+    /// step that crosses the start. With
+    /// ``PrefillParameters/CacheCompression/whilePrefilling``, an affine cache instead
+    /// stops a text prompt right after the start to compress. While a layer converts
+    /// it holds both copies; ``peakBytes(tokens:promptTokens:)`` includes that moment.
+    ///
+    /// A ``ChatSession`` also keeps copies of some layers at prompt checkpoints;
+    /// ``checkpointBytes(tokens:)`` estimates one of them.
     public struct Cache: Sendable, Hashable {
         /// The memory one cache layer will hold.
         public struct Layer: Sendable, Hashable {
@@ -84,7 +88,8 @@ extension GenerationEstimator {
             /// Bytes each retained token adds, once a compressed layer has compressed.
             public let bytesPerToken: Int
 
-            /// Bytes each retained token adds before the layer compresses. Equal to
+            /// Bytes each retained token adds in full precision: before the layer compresses,
+            /// and past the last complete tile of a variance-normalized layer. Equal to
             /// ``bytesPerToken`` for a layer that does not compress.
             public let uncompressedBytesPerToken: Int
 
@@ -100,6 +105,25 @@ extension GenerationEstimator {
             /// `nil` when the layer is unbounded.
             public let capacity: Int?
 
+            /// What a prompt checkpoint copies from the layer.
+            public let checkpoint: Checkpoint
+
+            /// What a prompt checkpoint copies from a layer.
+            ///
+            /// A ``ChatSession`` checkpoints a conversation's prompt, so a later prompt that
+            /// rewrites what followed resumes there instead of prefilling from the start.
+            /// A layer that can trim back to the checkpoint copies nothing.
+            public enum Checkpoint: Sendable, Hashable {
+                /// Nothing: the layer trims back to the checkpoint.
+                case trims
+                /// The tokens the layer retains and its fixed bytes, as a sliding window,
+                /// recurrent state, or a requested capacity once the live cache evicts.
+                case copiesRetained
+                /// The tokens past the last complete tile, which the layer has not
+                /// compressed yet, as a variance-normalized layer.
+                case copiesIncompleteTile(tileSize: Int)
+            }
+
             public init(
                 path: [Int],
                 kind: CacheLayerKind,
@@ -108,7 +132,8 @@ extension GenerationEstimator {
                 fixedBytes: Int,
                 capacity: Int?,
                 uncompressedBytesPerToken: Int? = nil,
-                compressionStart: Int? = nil
+                compressionStart: Int? = nil,
+                checkpoint: Checkpoint = .trims
             ) {
                 self.path = path
                 self.kind = kind
@@ -118,12 +143,13 @@ extension GenerationEstimator {
                 self.compressionStart = compressionStart
                 self.fixedBytes = fixedBytes
                 self.capacity = capacity
+                self.checkpoint = checkpoint
             }
 
             /// Bytes the layer holds after `tokens` tokens, once generation has
             /// compressed it.
             public func bytes(tokens: Int) -> Int {
-                heldBytes(tokens: tokens, converting: false) ?? .max
+                heldBytes(tokens: tokens) ?? .max
             }
 
             /// Bytes the layer reads for one decoded token.
@@ -137,38 +163,70 @@ extension GenerationEstimator {
                     } else {
                         tokens
                     }
-                return heldBytes(tokens: attended, converting: false) ?? .max
+                return heldBytes(tokens: attended) ?? .max
+            }
+
+            /// The most bytes a prompt checkpoint taken at up to `tokens` tokens copies
+            /// from the layer.
+            ///
+            /// A requested capacity copies a checkpoint once the live cache evicts, which
+            /// this counts from the start.
+            public func checkpointBytes(tokens: Int) -> Int {
+                exactCheckpointBytes(tokens: tokens) ?? .max
+            }
+
+            fileprivate func exactCheckpointBytes(tokens: Int) -> Int? {
+                switch checkpoint {
+                case .trims:
+                    return 0
+                case .copiesRetained:
+                    return heldBytes(tokens: tokens)
+                case .copiesIncompleteTile(let tileSize):
+                    // A layer that started compressed has no start to cross.
+                    if let compressionStart, tokens <= compressionStart { return 0 }
+                    return uncompressedBytes(tokens: min(tokens, tileSize - 1))
+                }
             }
 
             /// Bytes held after `tokens` tokens, or `nil` when they overflow `Int`.
-            ///
-            /// With `converting`, a layer past its compression start also holds the
-            /// full-precision copy it is compressing.
-            fileprivate func heldBytes(tokens: Int, converting: Bool) -> Int? {
+            fileprivate func heldBytes(tokens: Int) -> Int? {
+                if let compressionStart, tokens <= compressionStart {
+                    return uncompressedBytes(tokens: tokens)
+                }
+                return compressedBytes(tokens: tokens)
+            }
+
+            /// Bytes of `tokens` tokens once compressed, or `nil` when they overflow `Int`.
+            fileprivate func compressedBytes(tokens: Int) -> Int? {
+                bytes(tokens: tokens, perToken: bytesPerToken, fixed: fixedBytes)
+            }
+
+            /// Bytes of `tokens` tokens in full precision, or `nil` when they overflow `Int`.
+            fileprivate func uncompressedBytes(tokens: Int) -> Int? {
+                bytes(tokens: tokens, perToken: uncompressedBytesPerToken, fixed: 0)
+            }
+
+            private func bytes(tokens: Int, perToken: Int, fixed: Int) -> Int? {
                 let retained = min(max(tokens, 0), capacity ?? .max)
-                func bytes(_ perToken: Int, _ fixed: Int) -> Int? {
-                    let (product, overflow) = perToken.multipliedReportingOverflow(by: retained)
-                    guard !overflow, product <= .max - fixed else { return nil }
-                    return product + fixed
-                }
-                guard let start = compressionStart, tokens > start else {
-                    return compressionStart == nil
-                        ? bytes(bytesPerToken, fixedBytes) : bytes(uncompressedBytesPerToken, 0)
-                }
-                guard let compressed = bytes(bytesPerToken, fixedBytes) else { return nil }
-                guard converting else { return compressed }
-                guard let uncompressed = bytes(uncompressedBytesPerToken, 0),
-                    compressed <= .max - uncompressed
-                else { return nil }
-                return compressed + uncompressed
+                let (product, overflow) = perToken.multipliedReportingOverflow(by: retained)
+                guard !overflow, product <= .max - fixed else { return nil }
+                return product + fixed
             }
         }
 
         public let layers: [Layer]
 
+        /// When a prompt that crosses a compression start compresses. Only an affine cache
+        /// compresses while prefilling.
+        public let prefillCompression: PrefillParameters.CacheCompression
+
         /// Combine layers, for example a target model's and its drafter's.
-        public init(layers: [Layer]) {
+        public init(
+            layers: [Layer],
+            prefillCompression: PrefillParameters.CacheCompression = .afterPrefill
+        ) {
             self.layers = layers
+            self.prefillCompression = prefillCompression
         }
 
         /// Bytes the cache holds after `tokens` tokens, once generation has compressed it.
@@ -183,14 +241,19 @@ extension GenerationEstimator {
         ///
         /// Generation compresses a layer at the end of the prefill or decode step that
         /// takes it past its compression start, so the layer converts at most
-        /// `promptTokens` past the start. While it converts, it holds its tokens both in
-        /// full precision and compressed. Working memory of the conversion itself is not
-        /// included: variance normalization computes in float32 and needs more.
+        /// `promptTokens` past the start. Layers convert one at a time: the converting
+        /// layer holds its tokens both in full precision and compressed, the layers
+        /// before it hold them compressed, and the layers after it in full precision.
+        /// The working memory of converting one layer is not included: variance
+        /// normalization computes in float32 and needs more.
         ///
         /// - Parameters:
         ///   - tokens: The context length.
-        ///   - promptTokens: The longest prompt prefilled in one generation. `nil`
-        ///     assumes the whole context arrives as one prompt.
+        ///   - promptTokens: The most tokens written in one prefill before the cache
+        ///     can compress. `nil` assumes one token when the cache compresses
+        ///     ``PrefillParameters/CacheCompression/whilePrefilling``, because a text
+        ///     prompt stops right after the start, and the whole context otherwise. A
+        ///     prompt with media is written whole, so pass its length.
         public func peakBytes(tokens: Int, promptTokens: Int? = nil) -> Int {
             exactPeakBytes(tokens: tokens, promptTokens: promptTokens) ?? .max
         }
@@ -210,8 +273,8 @@ extension GenerationEstimator {
         ///
         /// - Parameters:
         ///   - bytes: The memory budget for the cache.
-        ///   - promptTokens: The longest prompt prefilled in one generation. `nil`
-        ///     assumes the whole context arrives as one prompt.
+        ///   - promptTokens: The most tokens written in one prefill before the cache
+        ///     can compress, as in ``peakBytes(tokens:promptTokens:)``.
         public func maxTokens(fittingIn bytes: Int, promptTokens: Int? = nil) -> Int? {
             func fits(_ tokens: Int) -> Bool {
                 exactPeakBytes(tokens: tokens, promptTokens: promptTokens).map { $0 <= bytes }
@@ -250,28 +313,73 @@ extension GenerationEstimator {
             return low
         }
 
-        /// The cache after `tokens` tokens, or `nil` when it overflows `Int`. The layers
-        /// for which `converting` is true also hold their full-precision copy.
-        private func exactBytes(tokens: Int, converting: (Layer) -> Bool = { _ in false }) -> Int? {
+        /// The most bytes one prompt checkpoint taken at up to `tokens` tokens copies.
+        ///
+        /// A ``ChatSession`` keeps up to three checkpoints: after the instructions and
+        /// tools, before the reply to the last user message, and before the reply to the
+        /// last tool results. Each is taken within the conversation, so three times this
+        /// at the conversation's length bounds them. A cache whose layers all trim keeps
+        /// none.
+        public func checkpointBytes(tokens: Int) -> Int {
             var total = 0
             for layer in layers {
-                guard let bytes = layer.heldBytes(tokens: tokens, converting: converting(layer)),
-                    total <= .max - bytes
-                else { return nil }
-                total += bytes
+                guard let bytes = layer.exactCheckpointBytes(tokens: tokens),
+                    let sum = adding(total, bytes)
+                else { return .max }
+                total = sum
             }
             return total
+        }
+
+        /// The cache after `tokens` tokens, or `nil` when it overflows `Int`.
+        ///
+        /// The layers for which `converting` is true are past their compression start
+        /// and may still be converting. They convert one at a time, in order.
+        private func exactBytes(tokens: Int, converting: (Layer) -> Bool = { _ in false }) -> Int? {
+            var held = 0
+            var conversions = [(compressed: Int, uncompressed: Int)]()
+            for layer in layers {
+                if converting(layer) {
+                    guard let compressed = layer.compressedBytes(tokens: tokens),
+                        let uncompressed = layer.uncompressedBytes(tokens: tokens)
+                    else { return nil }
+                    conversions.append((compressed, uncompressed))
+                } else {
+                    guard let bytes = layer.heldBytes(tokens: tokens),
+                        let sum = adding(held, bytes)
+                    else { return nil }
+                    held = sum
+                }
+            }
+            // Each converting layer adds its compressed copy, then frees its full-precision one.
+            for conversion in conversions {
+                guard let sum = adding(held, conversion.uncompressed) else { return nil }
+                held = sum
+            }
+            var peak = held
+            for conversion in conversions {
+                guard let converting = adding(held, conversion.compressed) else { return nil }
+                peak = max(peak, converting)
+                held = converting - conversion.uncompressed
+            }
+            return peak
+        }
+
+        private func adding(_ a: Int, _ b: Int) -> Int? {
+            let (sum, overflow) = a.addingReportingOverflow(b)
+            return overflow ? nil : sum
         }
 
         /// ``peakBytes(tokens:promptTokens:)``, or `nil` when it overflows `Int`.
         ///
         /// Before a layer converts it holds no more than at its conversion, and after
         /// that it only grows, so the peak is at a conversion or at `tokens`. A layer
-        /// past its start may still be converting until its latest conversion, so it
-        /// counts both copies until then, as when one prompt crosses several starts.
+        /// past its start may still be converting until its latest conversion, as when
+        /// one prompt crosses several starts.
         private func exactPeakBytes(tokens: Int, promptTokens: Int?) -> Int? {
             let tokens = max(tokens, 0)
-            let prompt = max(promptTokens ?? tokens, 1)
+            let prompt = max(
+                promptTokens ?? (prefillCompression == .whilePrefilling ? 1 : tokens), 1)
             func conversion(_ start: Int) -> Int {
                 start > tokens - prompt ? tokens : start + prompt
             }
@@ -300,6 +408,7 @@ extension GenerationEstimator.Cache {
     init(
         probed cache: [KVCache],
         configuration: KVCacheConfiguration?,
+        prefillCompression: PrefillParameters.CacheCompression,
         makeCache: () throws -> [KVCache]
     ) throws {
         let leaves = KVCacheTree.leaves(in: cache)
@@ -310,7 +419,18 @@ extension GenerationEstimator.Cache {
             } else {
                 [[Int]: Measurement]()
             }
-        self.init(layers: leaves.map { $0.estimatedLayer(compressed: compressed[$0.path]) })
+        let tileSize: Int? =
+            if case .varianceNormalized(let varn) = configuration?.strategy.storage {
+                varn.tileSize
+            } else {
+                nil
+            }
+        self.init(
+            layers: leaves.map {
+                $0.estimatedLayer(compressed: compressed[$0.path], tileSize: tileSize)
+            },
+            prefillCompression: configuration?.strategy.identifier == .affine
+                ? prefillCompression : .afterPrefill)
     }
 
     struct Measurement {
@@ -462,16 +582,27 @@ extension KVCacheLeaf {
         }
     }
 
-    fileprivate func estimatedLayer(compressed: GenerationEstimator.Cache.Measurement?)
-        -> GenerationEstimator.Cache.Layer
-    {
+    fileprivate func estimatedLayer(
+        compressed: GenerationEstimator.Cache.Measurement?, tileSize: Int?
+    ) -> GenerationEstimator.Cache.Layer {
         let state = cache.innerState()
         let kind = CacheLayerKind(cache: cache)
         guard isAttentionCache else {
             return .init(
                 path: path, kind: kind, strategy: nil, bytesPerToken: 0,
-                fixedBytes: state.reduce(0) { $0 + $1.nbytes }, capacity: nil)
+                fixedBytes: state.reduce(0) { $0 + $1.nbytes }, capacity: nil,
+                checkpoint: .copiesRetained)
         }
+        let checkpoint: GenerationEstimator.Cache.Layer.Checkpoint =
+            if let tileSize, compressed?.strategy == .varianceNormalized {
+                .copiesIncompleteTile(tileSize: tileSize)
+            } else {
+                switch checkpointStrategy {
+                case .copy, .deferredCopy: .copiesRetained
+                // A cache that cannot checkpoint keeps none, so counting the rest overestimates.
+                case .trim, .varianceNormalized, .unsupported: .trims
+                }
+            }
 
         let capacity =
             if case .rotating(let rotating) = self.kind {
@@ -487,12 +618,12 @@ extension KVCacheLeaf {
             return .init(
                 path: path, kind: kind, strategy: compressed.strategy,
                 bytesPerToken: compressed.bytesPerToken, fixedBytes: compressed.fixedBytes,
-                capacity: capacity,
-                uncompressedBytesPerToken: compressed.compressionStart == nil ? nil : bytesPerToken,
-                compressionStart: compressed.compressionStart)
+                capacity: capacity, uncompressedBytesPerToken: bytesPerToken,
+                compressionStart: compressed.compressionStart, checkpoint: checkpoint)
         }
         return .init(
             path: path, kind: kind, strategy: state.isEmpty ? nil : strategy,
-            bytesPerToken: bytesPerToken, fixedBytes: 0, capacity: capacity)
+            bytesPerToken: bytesPerToken, fixedBytes: 0, capacity: capacity,
+            checkpoint: checkpoint)
     }
 }

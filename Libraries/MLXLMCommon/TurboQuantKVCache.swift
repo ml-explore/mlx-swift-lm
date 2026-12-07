@@ -1881,17 +1881,20 @@ public func maybeTurboQuantizeKVCache(
     valueBits: Int,
     quantizedKVStart: Int
 ) -> Bool {
-    let leaves = KVCacheTree.leaves(in: cache)
-    logRotatingKVCacheSkipOnce(leaves: leaves)
-
     // Boundary layer protection: the first and last TurboQuant-eligible
     // attention layers are disproportionately sensitive to KV quantization.
     // Two on each end use near-lossless 8-bit affine protection instead of
     // the requested fragile strategy. Recurrent, rotating, and unsupported
     // cache kinds are excluded from the rank count so mixed topologies protect
     // the right global-attention layers.
-    let protectedPaths = KVCacheTree.turboQuantProtectedPaths(
-        in: leaves, keyBits: keyBits, valueBits: valueBits)
+    let protectedPaths: Set<[Int]>
+    // Keeping the leaves would keep every full-precision layer alive while the next converts.
+    do {
+        let leaves = KVCacheTree.leaves(in: cache)
+        logRotatingKVCacheSkipOnce(leaves: leaves)
+        protectedPaths = KVCacheTree.turboQuantProtectedPaths(
+            in: leaves, keyBits: keyBits, valueBits: valueBits)
+    }
 
     var awaitsCompressionStart = false
     KVCacheTree.rewrite(&cache) { leaf in
@@ -1915,7 +1918,7 @@ public func maybeTurboQuantizeKVCache(
             guard let quantized = try? simple.toQuantized(groupSize: 64, bits: 8) else {
                 return simple
             }
-            return quantized
+            return evaluatedConversion(quantized)
         }
 
         // Affine-K mode (keyBits == 8) quantizes keys in groups, resolve the
@@ -1946,7 +1949,7 @@ public func maybeTurboQuantizeKVCache(
             let values = state[1][.ellipsis, ..<offset, 0...]
             _ = turbo.update(keys: keys, values: values)
         }
-        return turbo
+        return evaluatedConversion(turbo)
     }
     return !awaitsCompressionStart
 }
