@@ -69,7 +69,7 @@ final class Qwen35MTPPredictor: Module {
     }
 }
 
-public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+public final class Qwen35MTPDraftModel: Module, PrefillableMTPDrafterModel {
     public let configuration: Qwen35TextConfiguration
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
@@ -221,6 +221,37 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: lmHead, sampler: sampler)
         state.proposalAppended = 0
+        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+    }
+
+    public func prefillDrafterState(
+        target: any LanguageModel,
+        suffixTokens: MLXArray,
+        suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray,
+        positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool {
+        let suffix = normalizedMTPTokenBatch(suffixTokens)
+        let suffixLength = suffix.dim(-1)
+        guard suffixLength > 0,
+            suffixTargetHidden.dim(1) >= suffixLength,
+            targetBoundaryHidden.dim(1) == 1,
+            state.proposalAppended == 0,
+            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        else { return false }
+
+        // Each token pairs with the hidden state before it, so the last row bridges the next suffix.
+        let (targetEmbedTokens, _) = targetEmbeddingAndHead(target)
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+        let hiddens = concatenated(
+            [targetBoundaryHidden, suffixTargetHidden[0..., ..<(suffixLength - 1), 0...]], axis: 1)
+        _ = mtp(
+            inputsEmbeds: inputEmbedding(suffix), hiddenStates: hiddens,
+            cache: state.cache, positionOffset: state.nextPosition)
+        state.nextPosition += suffixLength
+        state.seedToken = nil
+        state.seedHidden = nil
         return state.cache.allSatisfy { $0.offset == state.nextPosition }
     }
 
