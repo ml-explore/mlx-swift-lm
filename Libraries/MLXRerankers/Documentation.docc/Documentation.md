@@ -56,6 +56,22 @@ language or sequence-classification model. Those architectures can produce valid
 without having been trained for relevance ranking. Neither option bypasses malformed or
 incompatible scoring metadata.
 
+## Checking A Checkpoint
+
+`supports(_:family:allowUnverifiedModel:)` applies the same configuration gate as
+`loadContainer(from:using:family:allowUnverifiedModel:)` and reads only `config.json`:
+
+```swift
+if try RerankerModelFactory.shared.supports(directory) {
+    let reranker = try await RerankerModelFactory.shared.loadContainer(
+        from: directory, using: tokenizerLoader)
+}
+```
+
+A checkpoint the gate refuses returns `false`; a missing or malformed configuration throws.
+A `true` result does not promise that loading succeeds, because weights and scoring metadata
+are validated later.
+
 ## Reranking Documents
 
 Use `rerank` to return results sorted by descending relevance:
