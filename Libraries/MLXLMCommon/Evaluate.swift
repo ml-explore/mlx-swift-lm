@@ -1740,6 +1740,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let inputLength = input.text.cacheSequenceLength
 
         // Prefill main model
+        let mainSampledFirstToken: Bool
         switch try mainModel.prepare(
             input, cache: mainCache, state: state, prefill: prefill)
         {
@@ -1750,6 +1751,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
                 "Main model prepare returned more tokens than it received")
             mainCacheStorage.commitProcessedTokens(inputLength - remainingLength)
             y = tokens
+            mainSampledFirstToken = false
             // the remaining tokens are consumed by the first verify pass; the
             // prompt is as processed as prefill will make it
             let total = input.text.tokens.size
@@ -1767,6 +1769,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             // silently start at the second generated token.
             pendingTokens.append(token.item(Int.self))
             recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
+            mainSampledFirstToken = true
         }
 
         // Prefill draft model, don't call didSample here -- processor tracks main model's accepted sequence only
@@ -1782,14 +1785,25 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
                 remainingLength <= inputLength,
                 "Draft model prepare returned more tokens than it received")
             draftCacheStorage.commitProcessedTokens(inputLength - remainingLength)
-            draftY = tokens
-        case .logits(let result):
+            // When the main model sampled the first token, the draft reads it too: its first
+            // proposal must be for the token after `y`. A vision processor's prompt has a batch
+            // axis, the sampled token does not.
+            draftY =
+                mainSampledFirstToken
+                ? .init(tokens: concatenated([tokens.tokens.reshaped(-1), y.tokens])) : tokens
+        case .logits:
+            // The draft read the whole prompt and its own next token is not used. It reads the
+            // token the main model sampled, or, when the main model left the end of the prompt
+            // for the first verify pass, steps back one token so that its first proposal is for
+            // the token after the prompt.
             draftCacheStorage.commitProcessedTokens(inputLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let token = sampler.sample(logits: logits)
-            draftY = .init(tokens: token)
-            asyncEval(draftY.tokens)
+            if mainSampledFirstToken {
+                draftY = y
+            } else if draftCache.isEmpty || draftCacheStorage.trim(1) == 1 {
+                draftY = .init(tokens: y.tokens.reshaped(-1)[(-1)...])
+            } else {
+                passthroughReason = "draft KV cache could not rewind to the main model's position"
+            }
         }
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
