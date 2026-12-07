@@ -6,10 +6,14 @@ import MLXNN
 
 #if canImport(Darwin)
 import Darwin
-import os
 #endif
 
-/// Keep source buffers alive while checkpoint preparation can rename or replace arrays.
+/// File-back the eligible tables of a checkpoint while it loads, so they are never read into
+/// memory.
+///
+/// Tables are matched by identity, not by name. The loader leaves candidate tensors unread, the
+/// model prepares the checkpoint as usual, and each parameter of an eligible table that is still
+/// an unread tensor gets file-backed storage. A model can rename its checkpoint in any way.
 package final class CheckpointTensorStorage {
     #if canImport(Darwin)
     fileprivate final class File: Sendable {
@@ -17,7 +21,6 @@ package final class CheckpointTensorStorage {
         let url: URL
         let status: stat
         let directory: URL
-        private let mappedAddresses = OSAllocatedUnfairLock(initialState: Set<UInt>())
 
         init(url: URL, directory: URL) throws {
             let handle = try FileHandle(forReadingFrom: url)
@@ -50,10 +53,6 @@ package final class CheckpointTensorStorage {
             return !checkPath || (stat(url.path, &current) == 0 && matches(current))
         }
 
-        func containsMappedAddress(_ address: UInt) -> Bool {
-            mappedAddresses.withLock { $0.contains(address) }
-        }
-
         /// The tensor in file-backed storage, or nil if the file changed.
         func array(for array: MLXArray, span: SafetensorSpan) throws -> MLXArray? {
             guard unchanged(checkPath: false) else { return nil }
@@ -63,56 +62,40 @@ package final class CheckpointTensorStorage {
                 span.byteCount <= status.st_size - span.byteOffset
             else { throw POSIXError(.EINVAL) }
             // Typed reads need aligned views, so tensors at other offsets are copied first.
-            let result =
-                if span.byteOffset.isMultiple(of: Int64(MemoryLayout<UInt64>.alignment)) {
-                    try fileBackedArray(
-                        like: array, mapping: handle.fileDescriptor, offset: span.byteOffset)
-                } else {
-                    try fileBackedArray(
-                        like: array, copying: handle.fileDescriptor, offset: span.byteOffset,
-                        directory: directory)
-                }
-            if let address = result.asData(access: .noCopy).data.withUnsafeBytes({
-                $0.baseAddress.map(UInt.init(bitPattern:))
-            }) {
-                mappedAddresses.withLock { _ = $0.insert(address) }
+            return if span.byteOffset.isMultiple(of: Int64(MemoryLayout<UInt64>.alignment)) {
+                try fileBackedArray(
+                    like: array, mapping: handle.fileDescriptor, offset: span.byteOffset)
+            } else {
+                try fileBackedArray(
+                    like: array, copying: handle.fileDescriptor, offset: span.byteOffset,
+                    directory: directory)
             }
-            return result
         }
+    }
+
+    private struct Location {
+        let file: File
+        let span: SafetensorSpan
     }
 
     private struct Source {
-        let snapshot: MLXArray
-        let strides: [Int]
-        let location: Mapping
+        let array: MLXArray
+        let location: Location
     }
 
-    private let locations: [String: Mapping]
-    private let vocabularySizes: Set<Int>
-    private var sources: [UInt: Source] = [:]
+    private let locations: [String: Location]
+    /// Unread candidates by identity. Each source keeps its array, so no identity is reused.
+    private var sources: [ObjectIdentifier: Source] = [:]
+    /// The file-backed arrays made by ``backTables(in:of:)``, by data address.
+    private var backed: [UInt: MLXArray] = [:]
     #endif
 
-    package struct Mapping: Sendable {
-        #if canImport(Darwin)
-        fileprivate let file: File
-        fileprivate let span: SafetensorSpan
-        #endif
-
-        func array(for array: MLXArray) throws -> MLXArray? {
-            #if canImport(Darwin)
-            return try file.array(for: array, span: span)
-            #else
-            return nil
-            #endif
-        }
-    }
-
-    let mappings: [String: Mapping]
+    /// Whether the loader leaves a tensor unread: a matrix with as many rows as an eligible table.
+    let isCandidate: @Sendable (MLXArray) -> Bool
 
     /// Tensors that cannot map in place are copied into unlinked files in `directory`.
     init?(
         model: BaseLanguageModel, policy: EmbeddingStoragePolicy, urls: [URL],
-        quantization: BaseConfiguration.PerLayerQuantization? = nil,
         directory: URL = FileManager.default.temporaryDirectory
     ) {
         #if canImport(Darwin)
@@ -121,82 +104,110 @@ package final class CheckpointTensorStorage {
             !provider.inputOnlyEmbeddings.isEmpty,
             GPU.deviceInfo().maxBufferSize > 0
         else { return nil }
-        var locations: [String: Mapping] = [:]
+        var locations: [String: Location] = [:]
         do {
             for url in urls {
                 let file = try File(url: url, directory: directory)
                 for span in try safetensorSpansInFileOrder(url: url) {
-                    locations[span.name] = Mapping(file: file, span: span)
+                    locations[span.name] = Location(file: file, span: span)
                 }
                 guard file.unchanged(checkPath: true) else { return nil }
             }
         } catch { return nil }
         self.locations = locations
-        self.vocabularySizes = Set(provider.inputOnlyEmbeddings.map { $0.weight.dim(0) })
-        let eligible = Set(provider.inputOnlyEmbeddings.map(ObjectIdentifier.init))
-        var mappings: [String: Mapping] = [:]
-        for (name, module) in model.namedModules() where eligible.contains(ObjectIdentifier(module))
-        {
-            guard let embedding = module as? Embedding else { continue }
-            let parameters: [String]
-            if embedding is QuantizedEmbedding {
-                guard supportsFileBackedStorage(embedding) else { continue }
-                parameters = ["weight", "scales", "biases"]
-            } else if let settings = quantization?.quantization(layer: name) {
-                guard type(of: embedding) == Embedding.self,
-                    settings.mode == .affine, locations["\(name).scales"] != nil
-                else { continue }
-                parameters = ["weight", "scales", "biases"]
-            } else {
-                guard supportsFileBackedStorage(embedding) else { continue }
-                parameters = ["weight"]
-            }
-            for parameter in parameters {
-                let path = "\(name).\(parameter)"
-                mappings[path] = locations[path]
-            }
-        }
-        self.mappings = mappings
+        let rows = Set(provider.inputOnlyEmbeddings.map { $0.weight.dim(0) })
+        self.isCandidate = { $0.ndim == 2 && rows.contains($0.dim(0)) }
         #else
         return nil
         #endif
     }
 
+    /// Remember the unread candidates among the loaded `weights`.
     func record(_ weights: [String: MLXArray]) {
         #if canImport(Darwin)
-        for (name, value) in weights where value.ndim == 2 && vocabularySizes.contains(value.dim(0))
-        {
-            guard let location = locations[name], location.file.unchanged(checkPath: true),
-                location.span.byteCount == value.nbytes
-            else { continue }
-            // A second handle to the same array, which preparation cannot update in place.
-            let snapshot = value.reshaped(value.shape)
-            let data = snapshot.asData(access: .noCopy)
-            data.data.withUnsafeBytes { bytes in
-                guard let pointer = bytes.baseAddress else { return }
-                sources[UInt(bitPattern: pointer)] = Source(
-                    snapshot: snapshot, strides: data.strides, location: location)
-            }
+        for (name, value) in weights where isCandidate(value) {
+            guard let location = locations[name] else { continue }
+            sources[ObjectIdentifier(value)] = Source(array: value, location: location)
         }
         #endif
     }
 
+    /// `checkpoint`, prepared by `model`, with the parameters of its eligible tables in
+    /// file-backed storage. A table that preparation changed loads into memory and is
+    /// file-backed after loading, at the cost of a transient copy, so it is logged.
+    func backTables(in checkpoint: ModelCheckpoint, of model: BaseLanguageModel)
+        -> ModelCheckpoint
+    {
+        #if canImport(Darwin)
+        defer { sources = [:] }
+        guard let provider = model as? any InputOnlyEmbeddingsProviding else { return checkpoint }
+        let eligible = Set(provider.inputOnlyEmbeddings.map(ObjectIdentifier.init))
+        var checkpoint = checkpoint
+        for (name, module) in model.namedModules() where eligible.contains(ObjectIdentifier(module))
+        {
+            guard let embedding = module as? Embedding else { continue }
+            var unread = true
+            for parameter in Self.parameters(of: embedding, named: name, in: checkpoint) {
+                let path = "\(name).\(parameter)"
+                guard let value = checkpoint.weights[path] else { continue }
+                if let array = try? backedArray(for: value) {
+                    checkpoint.weights[path] = array
+                } else {
+                    unread = false
+                }
+            }
+            if !unread {
+                embeddingStorageLogger.warning(
+                    "\(name) is read into memory before it is file-backed, "
+                        + "because it is not an unchanged checkpoint tensor")
+            }
+        }
+        return checkpoint
+        #else
+        return checkpoint
+        #endif
+    }
+
     #if canImport(Darwin)
-    func array(matching array: MLXArray) throws -> MLXArray? {
+    /// The file-backed array that `array` refers to, if ``backTables(in:of:)`` made it.
+    func array(matching array: MLXArray) -> MLXArray? {
         let data = array.asData(access: .noCopy)
-        let source = data.data.withUnsafeBytes { bytes -> Source? in
-            guard let pointer = bytes.baseAddress else { return nil }
-            return sources[UInt(bitPattern: pointer)]
-        }
-        guard let source, source.snapshot.shape == array.shape,
-            source.snapshot.dtype == array.dtype, source.strides == data.strides,
-            source.location.file.unchanged(checkPath: false)
+        guard let address = address(of: data), let backed = backed[address],
+            backed.shape == array.shape, backed.dtype == array.dtype,
+            backed.asData(access: .noCopy).strides == data.strides
         else { return nil }
-        let address = data.data.withUnsafeBytes { $0.baseAddress.map(UInt.init(bitPattern:)) }
-        if let address, source.location.file.containsMappedAddress(address) {
-            return source.snapshot
+        return backed
+    }
+
+    /// `value` in file-backed storage, or nil if it is not an unread candidate.
+    private func backedArray(for value: MLXArray) throws -> MLXArray? {
+        guard let source = sources[ObjectIdentifier(value)],
+            let array = try source.location.file.array(
+                for: source.array, span: source.location.span),
+            let address = address(of: array.asData(access: .noCopy))
+        else { return nil }
+        backed[address] = array
+        return array
+    }
+
+    private func address(of data: MLXArray.MLXArrayData) -> UInt? {
+        data.data.withUnsafeBytes { $0.baseAddress.map(UInt.init(bitPattern:)) }
+    }
+
+    /// The parameters of `embedding` to file-back, as `checkpoint` applies to it.
+    private static func parameters(
+        of embedding: Embedding, named name: String, in checkpoint: ModelCheckpoint
+    ) -> [String] {
+        if embedding is QuantizedEmbedding {
+            return supportsFileBackedStorage(embedding) ? ["weight", "scales", "biases"] : []
         }
-        return try source.location.array(for: array)
+        if let settings = checkpoint.perLayerQuantization?.quantization(layer: name) {
+            guard type(of: embedding) == Embedding.self, settings.mode == .affine,
+                checkpoint.weights["\(name).scales"] != nil
+            else { return [] }
+            return ["weight", "scales", "biases"]
+        }
+        return supportsFileBackedStorage(embedding) ? ["weight"] : []
     }
     #endif
 }

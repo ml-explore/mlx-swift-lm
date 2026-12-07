@@ -171,17 +171,20 @@ func loadWeightArrays(urls: [URL]) throws -> (
 /// still supplies its metadata.
 func loadModelCheckpoint(
     urls: [URL], excludedNamespaces: [String] = [],
-    mappings: [String: CheckpointTensorStorage.Mapping] = [:]
+    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false }
 ) throws
     -> ModelCheckpoint
 {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    return try loadModelCheckpoint(urls: urls, mappings: mappings) { exclusions.mapName($0) != nil }
+    return try loadModelCheckpoint(urls: urls, leavesUnread: leavesUnread) {
+        exclusions.mapName($0) != nil
+    }
 }
 
-/// Only tensors whose names pass `isRead` are read.
+/// Only tensors whose names pass `isRead` are read. Tensors that pass `leavesUnread` are
+/// returned unevaluated, so they are read only if they are used.
 func loadModelCheckpoint(
-    urls: [URL], mappings: [String: CheckpointTensorStorage.Mapping] = [:],
+    urls: [URL], leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false },
     isRead: @escaping @Sendable (String) -> Bool
 ) throws
     -> ModelCheckpoint
@@ -254,14 +257,9 @@ func loadModelCheckpoint(
                     selected = all.filter { isRead($0.key) }
                 }
 
-                for (name, mapping) in mappings {
-                    if let array = selected[name], let mapped = try? mapping.array(for: array) {
-                        selected[name] = mapped
-                    }
-                }
-
                 // force this range's I/O here, on this stream, in file-offset order
-                if !selected.isEmpty { eval(Array(selected.values)) }
+                let read = selected.values.filter { !leavesUnread($0) }
+                if !read.isEmpty { eval(read) }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
             }
         } catch {
@@ -465,17 +463,19 @@ public func loadWeights(
         },
         workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
     var checkpointStorage = CheckpointTensorStorage(
-        model: model, policy: embeddingStorage, urls: weightURLs,
-        quantization: perLayerQuantization)
+        model: model, policy: embeddingStorage, urls: weightURLs)
     // The checkpoint goes out of scope before materialization, so tensors that preparation
     // replaces are freed by then.
     do {
         var checkpoint = try loadModelCheckpoint(
             urls: weightURLs, excludedNamespaces: excludedNamespaces,
-            mappings: checkpointStorage?.mappings ?? [:])
+            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
         checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
+        if let checkpointStorage {
+            checkpoint = checkpointStorage.backTables(in: checkpoint, of: model)
+        }
         try applyCheckpoint(checkpoint, to: model)
     }
     // Runs after the checkpoint is released, so old embedding buffers can be reclaimed.

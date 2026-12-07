@@ -34,7 +34,7 @@ public protocol InputOnlyEmbeddingsProviding: Module {
 }
 
 #if canImport(Darwin)
-private let embeddingStorageLogger = MLXLogger(label: "embedding-storage")
+let embeddingStorageLogger = MLXLogger(label: "embedding-storage")
 #endif
 
 package func prepareEmbeddingStorage(
@@ -291,7 +291,7 @@ package func prepareEmbeddingStorage(
             continue
         }
         func backed(_ array: MLXArray) throws -> MLXArray {
-            if let mapped = try? checkpoint?.array(matching: array) { return mapped }
+            if let mapped = checkpoint?.array(matching: array) { return mapped }
             return try fileBackedArray(array, directory: directory)
         }
         let replacement: Embedding
