@@ -46,6 +46,8 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
 
     /// - Parameter toolCallFormat: one of ``ScriptedToolCallRenderer/supportedFormats``.
     ///   Its tags join the markers, so `nonAtomicMarkers` can name them too.
+    /// - Parameter markers: atomic marker tokens
+    /// - Parameter nonAtomicMarkers: multi-token markers
     public init(
         markers: Markers = .init(), nonAtomicMarkers: Set<String> = [],
         toolCallFormat: ToolCallFormat? = nil
