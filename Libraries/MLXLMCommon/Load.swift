@@ -229,9 +229,11 @@ func loadModelCheckpoint(
 
     let state = ConcurrentLoadState(fileCount: urls.count)
     let progress = ModelLoadProgressScope.reporter
+    let cancellation = ModelLoadCancellation.current
     DispatchQueue.concurrentPerform(iterations: items.count) { index in
         let item = items[index]
         do {
+            try cancellation?.check()
             // A caller's withError does not reach this worker thread.
             try withLoaderThreadError {
                 // Explicitly the CPU stream: `Load` has no GPU implementation and the arrays
@@ -452,6 +454,7 @@ public func loadWeights(
     let perLayerQuantization =
         perLayerQuantization
         ?? quantization.map { .init(quantization: $0, perLayerQuantization: [:]) }
+    try ModelLoadCancellation.current?.check()
     let excludedNamespaces =
         try prepareComponents(
             of: model, urls: weightURLs, excluded: excludedComponents,
@@ -473,6 +476,7 @@ public func loadWeights(
         checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
+        try ModelLoadCancellation.current?.check()
         if let checkpointStorage {
             checkpoint = checkpointStorage.backTables(in: checkpoint, of: model)
         }
@@ -508,6 +512,9 @@ func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
 /// Swift concurrency's cooperative threads must never block, so this overload runs the load
 /// on a global queue and suspends the caller instead. Async callers resolve to this overload;
 /// the synchronous one remains for synchronous code such as model conversion.
+///
+/// Cancelling the task stops the load before its next read and throws `CancellationError`.
+/// A model whose load was cancelled may be partly prepared; discard it.
 public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
@@ -519,26 +526,51 @@ public func loadWeights(
 ) async throws {
     let model = SendableBox(model)
     let progress = ModelLoadProgressScope.reporter
-    try await withCheckedThrowingContinuation {
-        (continuation: CheckedContinuation<Void, any Error>) in
-        DispatchQueue.global(qos: .userInitiated).async {
-            // The caller's withError does not reach this thread.
-            continuation.resume(
-                with: Result {
-                    try ModelLoadProgressScope.$reporter.withValue(progress) {
-                        try withLoaderThreadError {
-                            try loadWeights(
-                                modelDirectory: modelDirectory, model: model.consume(),
-                                quantization: quantization,
-                                perLayerQuantization: perLayerQuantization,
-                                weightFileSelection: weightFileSelection,
-                                excludedComponents: excludedComponents,
-                                componentLoading: componentLoading,
-                                embeddingStorage: embeddingStorage)
+    let cancellation = ModelLoadCancellation()
+    try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, any Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                // The caller's withError, task locals and cancellation do not reach this thread.
+                continuation.resume(
+                    with: Result {
+                        try ModelLoadProgressScope.$reporter.withValue(progress) {
+                            try ModelLoadCancellation.$current.withValue(cancellation) {
+                                try withLoaderThreadError {
+                                    try loadWeights(
+                                        modelDirectory: modelDirectory, model: model.consume(),
+                                        quantization: quantization,
+                                        perLayerQuantization: perLayerQuantization,
+                                        weightFileSelection: weightFileSelection,
+                                        excludedComponents: excludedComponents,
+                                        componentLoading: componentLoading,
+                                        embeddingStorage: embeddingStorage)
+                                }
+                            }
                         }
-                    }
-                })
+                    })
+            }
         }
+    } onCancel: {
+        cancellation.cancel()
+    }
+}
+
+/// Set when the task awaiting an async load is cancelled. The loader runs on other threads, so
+/// it checks this flag instead of the task.
+final class ModelLoadCancellation: @unchecked Sendable {
+    @TaskLocal static var current: ModelLoadCancellation?
+
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
+
+    /// Throws `CancellationError` once cancelled.
+    func check() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
     }
 }
 
