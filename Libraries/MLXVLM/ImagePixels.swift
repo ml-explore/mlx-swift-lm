@@ -463,11 +463,16 @@ struct OrientedImage: Sendable {
     init(contentsOf url: URL) throws {
         let data: Data
         if url.scheme?.lowercased() == "data" {
-            // `load_image` decodes everything after the first comma as base64.
+            // `load_image` decodes everything after the first comma as base64. The URL may
+            // percent-encode it: `URL(string:)` encodes line breaks, for one.
             let text = url.absoluteString
-            guard let comma = text.firstIndex(of: ","),
+            guard let comma = text.firstIndex(of: ",") else {
+                throw VLMError.imageProcessingFailure("invalid data URL")
+            }
+            let encoded = text[text.index(after: comma)...]
+            guard
                 let decoded = Data(
-                    base64Encoded: String(text[text.index(after: comma)...]),
+                    base64Encoded: encoded.removingPercentEncoding ?? String(encoded),
                     options: .ignoreUnknownCharacters)
             else {
                 throw VLMError.imageProcessingFailure("invalid data URL")
