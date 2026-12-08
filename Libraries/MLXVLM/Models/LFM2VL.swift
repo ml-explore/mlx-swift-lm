@@ -391,10 +391,13 @@ public struct LFM2VLProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // transformers' `Lfm2VlProcessor` has no video input. Without this check the video would
-        // be dropped, and the LFM2.5-VL template would print its part as JSON.
+        // transformers' `Lfm2VlProcessor` has no video or audio input. Without these checks they
+        // would be dropped, and the LFM2.5-VL template would print a video part as JSON.
         guard input.videos.isEmpty else {
             throw VLMError.processing("LFM2-VL does not accept video")
+        }
+        guard input.audios.isEmpty else {
+            throw VLMError.processing("LFM2-VL does not accept audio")
         }
 
         let messages = Qwen2VLMessageGenerator().generate(
