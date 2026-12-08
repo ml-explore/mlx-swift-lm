@@ -61,13 +61,19 @@ private final class Qwen4MoEVision: Module {
     }
 }
 
-public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider {
+public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "model") var model: Qwen4ExpModelInner
     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
 
     let config: Qwen4MoEConfiguration
     private let onDemandVision: OnDemandComponent<Qwen4MoEVision>
+
+    public var inputOnlyEmbeddings: [Embedding] {
+        model.ngramTables + (lmHead == nil ? [] : [model.embedTokens])
+    }
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
