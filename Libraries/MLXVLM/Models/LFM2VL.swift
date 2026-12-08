@@ -434,9 +434,8 @@ public struct LFM2VLProcessor: UserInputProcessor {
         }
         let ids = try processing.expand(promptTokens, tokenRuns: tokenRuns)
 
-        let promptArray = MLXArray(ids).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+            text: .init(tokens: MLXArray(ids).expandedDimensions(axis: 0)),
             image: LMInput.ProcessedImage(
                 pixels: patches.pixels,
                 frames: patches.spatialShapes.map { THW(1, $0.0, $0.1) })

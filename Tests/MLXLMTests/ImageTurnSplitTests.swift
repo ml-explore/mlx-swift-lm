@@ -13,7 +13,7 @@ import Testing
 /// or any position that ignores the cache, shows up as a difference.
 ///
 /// Tiny random models; no weights are downloaded.
-@Suite(.serialized) struct ImageTurnSplitTests {
+@Suite struct ImageTurnSplitTests {
 
     /// A model under test, with the payload of one of its images.
     struct Subject: CustomTestStringConvertible, Sendable {
@@ -66,53 +66,60 @@ import Testing
 
     @Test(arguments: subjects)
     func imageTurnMatchesColdPrefill(_ subject: Subject) throws {
-        MLXRandom.seed(3)
-        let model = try subject.make()
-        let first = subject.image()
-        let second = subject.image()
-        let firstTurn = text(4, subject, seed: 1) + run(subject) + text(5, subject, seed: 2)
-        let tokens =
-            firstTurn + text(3, subject, seed: 3) + run(subject) + text(3, subject, seed: 4)
-        let full = input(tokens, image: combined([first, second]))
+        try withRandomState(MLXRandom.RandomState(seed: 3)) {
+            let model = try subject.make()
+            let first = subject.image()
+            let second = subject.image()
+            let firstTurn = text(4, subject, seed: 1) + run(subject) + text(5, subject, seed: 2)
+            let tokens =
+                firstTurn + text(3, subject, seed: 3) + run(subject) + text(3, subject, seed: 4)
+            let full = input(tokens, image: combined([first, second]))
 
-        let cold = try lastLogits(model, full, cache: try model.newCache(parameters: nil))
+            let cold = try lastLogits(model, full, cache: try model.newCache(parameters: nil))
 
-        let cache = try model.newCache(parameters: nil)
-        _ = try lastLogits(model, input(firstTurn, image: first), cache: cache)
-        let suffix = try #require(model.splitPreparedInput(full, droppingFirst: firstTurn.count))
-        #expect(suffix.text.tokens.asArray(Int.self) == Array(tokens[firstTurn.count...]))
-        #expect(suffix.image?.pixels.dim(0) == first.pixels.dim(0))
-        let warm = try lastLogits(model, suffix, cache: cache)
+            let cache = try model.newCache(parameters: nil)
+            _ = try lastLogits(model, input(firstTurn, image: first), cache: cache)
+            let suffix = try #require(
+                model.splitPreparedInput(full, droppingFirst: firstTurn.count))
+            #expect(suffix.text.tokens.asArray(Int.self) == Array(tokens[firstTurn.count...]))
+            let kept = try #require(suffix.image?.pixels)
+            #expect(
+                kept.shape == second.pixels.shape && arrayEqual(kept, second.pixels).item(Bool.self)
+            )
+            let warm = try lastLogits(model, suffix, cache: cache)
 
-        let drift = abs(warm - cold).max().item(Float.self)
-        let rounding = try textContinuationDrift(model, subject)
-        #expect(
-            drift <= Self.roundingMargin * rounding,
-            "warm and cold logits differ by \(drift); a text continuation by \(rounding)")
+            let drift = abs(warm - cold).max().item(Float.self)
+            let rounding = try textContinuationDrift(model, subject)
+            #expect(
+                drift <= Self.roundingMargin * rounding,
+                "warm and cold logits differ by \(drift); a text continuation by \(rounding)")
+        }
     }
 
     @Test(arguments: subjects)
     func textTurnMatchesColdPrefill(_ subject: Subject) throws {
-        MLXRandom.seed(4)
-        let model = try subject.make()
-        let image = subject.image()
-        let firstTurn = text(4, subject, seed: 1) + run(subject) + text(5, subject, seed: 2)
-        let tokens = firstTurn + text(6, subject, seed: 5)
-        let full = input(tokens, image: image)
+        try withRandomState(MLXRandom.RandomState(seed: 4)) {
+            let model = try subject.make()
+            let image = subject.image()
+            let firstTurn = text(4, subject, seed: 1) + run(subject) + text(5, subject, seed: 2)
+            let tokens = firstTurn + text(6, subject, seed: 5)
+            let full = input(tokens, image: image)
 
-        let cold = try lastLogits(model, full, cache: try model.newCache(parameters: nil))
+            let cold = try lastLogits(model, full, cache: try model.newCache(parameters: nil))
 
-        let cache = try model.newCache(parameters: nil)
-        _ = try lastLogits(model, input(firstTurn, image: image), cache: cache)
-        let suffix = try #require(model.splitPreparedInput(full, droppingFirst: firstTurn.count))
-        #expect(suffix.image == nil)
-        let warm = try lastLogits(model, suffix, cache: cache)
+            let cache = try model.newCache(parameters: nil)
+            _ = try lastLogits(model, input(firstTurn, image: image), cache: cache)
+            let suffix = try #require(
+                model.splitPreparedInput(full, droppingFirst: firstTurn.count))
+            #expect(suffix.image == nil)
+            let warm = try lastLogits(model, suffix, cache: cache)
 
-        let drift = abs(warm - cold).max().item(Float.self)
-        let rounding = try textContinuationDrift(model, subject)
-        #expect(
-            drift <= Self.roundingMargin * rounding,
-            "warm and cold logits differ by \(drift); a text continuation by \(rounding)")
+            let drift = abs(warm - cold).max().item(Float.self)
+            let rounding = try textContinuationDrift(model, subject)
+            #expect(
+                drift <= Self.roundingMargin * rounding,
+                "warm and cold logits differ by \(drift); a text continuation by \(rounding)")
+        }
     }
 
     @Test(arguments: subjects)
@@ -136,7 +143,7 @@ import Testing
         let tokens = prefix + text(9, subject, seed: 9)
         func plain(_ tokens: [Int]) -> LMInput {
             let ids = MLXArray(tokens).expandedDimensions(axis: 0)
-            return LMInput(text: .init(tokens: ids, mask: ones(like: ids).asType(.int8)))
+            return LMInput(text: .init(tokens: ids))
         }
         let cold = try lastLogits(model, plain(tokens), cache: try model.newCache(parameters: nil))
         let cache = try model.newCache(parameters: nil)
@@ -162,7 +169,7 @@ import Testing
 
     private func input(_ tokens: [Int], image: LMInput.ProcessedImage) -> LMInput {
         let ids = MLXArray(tokens).expandedDimensions(axis: 0)
-        return LMInput(text: .init(tokens: ids, mask: ones(like: ids).asType(.int8)), image: image)
+        return LMInput(text: .init(tokens: ids), image: image)
     }
 
     private func lastLogits(_ model: any LanguageModel, _ input: LMInput, cache: [any KVCache])

@@ -865,10 +865,8 @@ public struct GlmOcrProcessor: UserInputProcessor {
             }
         }
 
-        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
             image: processedImage)
     }
 }
