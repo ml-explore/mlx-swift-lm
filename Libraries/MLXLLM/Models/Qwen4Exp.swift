@@ -12,7 +12,13 @@ import MLXNN
 
 public typealias Qwen4ExpConfiguration = MLXLMCommon.Qwen4ExpConfiguration
 
-public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] {
+        model.ngramTables + (lmHead == nil ? [] : [model.embedTokens])
+    }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .deferred }

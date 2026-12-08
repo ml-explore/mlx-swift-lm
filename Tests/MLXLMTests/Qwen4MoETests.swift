@@ -461,6 +461,15 @@ final class Qwen4MoETests: XCTestCase {
         return model
     }
 
+    /// The quantized model in bfloat16, as published checkpoints are.
+    private func quantizedBFloat16Model() throws -> Qwen4MoE {
+        let model = try quantizedModel()
+        model.update(
+            parameters: model.mapParameters { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 })
+        eval(model)
+        return model
+    }
+
     private func quantizeProjections(_ model: Module) {
         quantize(model: model, groupSize: 32, bits: 4) { path, module in
             guard module is Quantizable, !path.hasPrefix("vision_tower"),
@@ -474,16 +483,8 @@ final class Qwen4MoETests: XCTestCase {
     /// In bfloat16, as published checkpoints are, the prepared model matches the plain one
     /// bit for bit: the float32 router copy and the fused projections, in prefill and decode.
     func testPreparedBFloat16ModelMatchesThePlainOne() throws {
-        func model() throws -> Qwen4MoE {
-            let model = try quantizedModel()
-            model.update(
-                parameters: model.mapParameters { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
-            )
-            eval(model)
-            return model
-        }
-        let plain = try model()
-        let prepared = try model()
+        let plain = try quantizedBFloat16Model()
+        let prepared = try quantizedBFloat16Model()
         try prepared.prepare()
         assertBitIdentical(
             try prefillThenDecode(prepared, prefill: 4), try prefillThenDecode(plain, prefill: 4),
@@ -948,6 +949,55 @@ final class Qwen4MoETests: XCTestCase {
             tables.count, text.pleLayerIds.count * (text.ngramSize - 1) * text.headsPerNgram)
         XCTAssertEqual(Set(tables), Set(expected))
         XCTAssertEqual(tables.count, expected.count)
+    }
+
+    func testInputOnlyTablesAreTheNGramAndUntiedTokenTables() throws {
+        for tied in [false, true] {
+            let json = Qwen4MoEReferenceValues.configuration.replacingOccurrences(
+                of: "\"ngram_size\": 3,",
+                with: "\"ngram_size\": 3, \"tie_word_embeddings\": \(tied),")
+            let configuration = try JSONDecoder.json5().decode(
+                Qwen4MoEConfiguration.self, from: Data(json.utf8))
+            let text = configuration.text.text
+            XCTAssertEqual(text.tieWordEmbeddings, tied)
+            let models: [any InputOnlyEmbeddingsProviding] = [
+                Qwen4MoE(configuration), Qwen4ExpModel(configuration.text),
+            ]
+            for model in models {
+                let names = model.inputOnlyEmbeddings.compactMap { table in
+                    model.namedModules().first { $0.1 === table }?.0
+                }
+                XCTAssertEqual(names.count, model.inputOnlyEmbeddings.count)
+                let ngram = names.filter { $0.contains(".ple.ple_embedding.ngram_embedding.") }
+                XCTAssertEqual(
+                    ngram.count, text.pleLayerIds.count * (text.ngramSize - 1) * text.headsPerNgram)
+                XCTAssertEqual(
+                    Set(names).subtracting(ngram), tied ? [] : ["model.embed_tokens"], "\(model)")
+            }
+        }
+    }
+
+    /// File-backed tables skip the n-gram kernel, and still give the logits of resident ones
+    /// bit for bit.
+    func testFileBackedTablesMatchResidentOnes() throws {
+        let resident = try quantizedBFloat16Model()
+        let backed = try quantizedBFloat16Model()
+        let headsPerNgram = try configuration().text.text.headsPerNgram
+        XCTAssertTrue(
+            qwen4ExpSupportsNGramEmbedding(resident.model.ngramTables, headsPerNgram: headsPerNgram)
+        )
+        XCTAssertEqual(
+            try prepareEmbeddingStorage(
+                in: backed, directory: FileManager.default.temporaryDirectory),
+            backed.inputOnlyEmbeddings.count)
+        XCTAssertTrue(backed.inputOnlyEmbeddings.allSatisfy { $0 is FileBackedQuantizedEmbedding })
+        XCTAssertFalse(
+            qwen4ExpSupportsNGramEmbedding(backed.model.ngramTables, headsPerNgram: headsPerNgram))
+        try resident.prepare()
+        try backed.prepare()
+        assertBitIdentical(
+            try prefillThenDecode(backed, prefill: 4), try prefillThenDecode(resident, prefill: 4),
+            "file-backed")
     }
 
     /// The n-gram embedding kernel against the int64 hash and the table lookups it replaces,
