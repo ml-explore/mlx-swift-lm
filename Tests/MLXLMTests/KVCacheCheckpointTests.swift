@@ -29,7 +29,11 @@ final class KVCacheCheckpointTests: XCTestCase {
         return storage
     }
 
-    private func write(_ positions: Range<Int>, into storage: KVCacheStorage) {
+    /// Writes `positions` into every leaf. Without `commit`, the timeline stays behind, as after
+    /// a prefill that stopped between chunks.
+    private func write(
+        _ positions: Range<Int>, into storage: KVCacheStorage, commit: Bool = true
+    ) {
         for position in positions {
             let row = rows(position ..< position + 1)
             for entry in KVCacheTree.leaves(in: storage.cache).map(\.cache) {
@@ -41,7 +45,7 @@ final class KVCacheCheckpointTests: XCTestCase {
                 }
             }
         }
-        storage.commitProcessedTokens(positions.count)
+        if commit { storage.commitProcessedTokens(positions.count) }
     }
 
     private func contents(_ storage: KVCacheStorage) -> [[[Float]]] {
@@ -200,6 +204,35 @@ final class KVCacheCheckpointTests: XCTestCase {
                 actualKeys.asArray(Float.self), expectedKeys.asArray(Float.self), line: line)
             XCTAssertEqual(
                 actualValues.asArray(Float.self), expectedValues.asArray(Float.self), line: line)
+        }
+    }
+
+    func testRestoreDropsWritesPastTheTimeline() throws {
+        let live = storage(0 ..< 4)
+        let checkpoint = try XCTUnwrap(live.checkpoint())
+        write(4 ..< 6, into: live)
+        write(6 ..< 11, into: live, commit: false)
+
+        XCTAssertTrue(live.restore(checkpoint))
+        assertSameContents(live, storage(0 ..< 4))
+    }
+
+    func testRequestedCapacityDropsWritesPastTheTimeline() throws {
+        for (written, evicts) in [(7, false), (14, true)] {
+            func makeStorage() throws -> KVCacheStorage {
+                KVCacheStorage([try requested(maxSize: 8), KVCacheSimple()], plan: .disabled)
+            }
+            let live = try makeStorage()
+            write(0 ..< 5, into: live)
+            let checkpoint = try XCTUnwrap(live.checkpoint())
+            write(5 ..< 6, into: live)
+            write(6 ..< written, into: live, commit: false)
+            XCTAssertEqual(live.cache[0].evictedTokenCount > 0, evicts)
+
+            XCTAssertTrue(live.restore(checkpoint))
+            let reference = try makeStorage()
+            write(0 ..< 5, into: reference)
+            assertSameNextAttention(live, reference)
         }
     }
 

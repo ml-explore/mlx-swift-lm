@@ -416,14 +416,24 @@ public final class ChatSession {
                         && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
             else { return 0 }
 
+            // Each piece writes all of its tokens or none, and returns the state that follows
+            // them, so cancelling between pieces keeps exactly the pieces that finished.
             var parameters = parameters
             parameters.progress = nil
-            cachedTokens.removeAll()
-            state = try model.prefill(
-                LMInput(tokens: MLXArray(suffix)), into: cache, state: state,
-                parameters: parameters)
-            eval(cache.cache)
-            cachedTokens = stable
+            parameters.checksCancellation = false
+            let pieceLength = parameters.chunkLength(forChunking: suffix.count) ?? suffix.count
+            var end = start
+            while end < stable.count {
+                try Task.checkCancellation()
+                let piece = Array(stable[end ..< min(end + pieceLength, stable.count)])
+                cachedTokens.removeAll()
+                state = try model.prefill(
+                    LMInput(tokens: MLXArray(piece)), into: cache, state: state,
+                    parameters: parameters)
+                eval(cache.cache)
+                end += piece.count
+                cachedTokens = Array(stable.prefix(end))
+            }
             return suffix.count
         }
     }
@@ -557,6 +567,19 @@ public final class ChatSession {
         }
     }
 
+    /// What a step had when its prefill began, so a step that stops before it records can
+    /// return there: a cancelled prefill keeps neither its writes nor anything that tracks them.
+    private struct PrefillStart {
+        let main: KVCacheStorage
+        let mainCheckpoint: KVCacheStorage.Checkpoint
+        let draft: (storage: KVCacheStorage, checkpoint: KVCacheStorage.Checkpoint)?
+        let state: LMOutput.State?
+        let mtpDrafterContinuation: MTPDrafterContinuation?
+        /// The tokens the main cache holds, for a session with a transcript.
+        let cachedTokens: [Int]?
+        let allowsMTPRecovery: Bool?
+    }
+
     private enum Cache {
         /// `state` is the per-call model state (e.g. M-RoPE rope deltas)
         /// from the last prefill against this cache. It must survive across
@@ -565,6 +588,8 @@ public final class ChatSession {
         case empty
         case kvcache(RealizedCache)
         case history([Chat.Message])
+        /// A raw cache a stopped prefill left unusable, with no transcript to rebuild it from.
+        case invalidated
 
         var isRealized: Bool {
             if case .kvcache = self { true } else { false }
@@ -1411,6 +1436,9 @@ public final class ChatSession {
                     var mtpDrafterContinuation: MTPDrafterContinuation?
                     var conversation: Conversation?
                     switch cache {
+                    case .invalidated:
+                        throw ChatSessionError.noHistoryAvailable
+
                     case .empty:
                         kvCache = KVCacheStorage(
                             try model.newCache(parameters: generateParameters), plan: kvCachePlan)
@@ -1510,6 +1538,11 @@ public final class ChatSession {
                         var dispatchedResults: [Chat.Message] = []
                         var recordedStep = false
                         var finishedStep = false
+                        // Set once a prefill may write the cache. One that stops partway leaves
+                        // positions its timeline and the carried state do not account for.
+                        var prefillStarted = false
+                        // Where that prefill began, when the step can return there.
+                        var prefillStart: PrefillStart?
                         defer {
                             if !recordedStep, let messageCheckpoint {
                                 conversation?.messages.removeSubrange(messageCheckpoint...)
@@ -1521,7 +1554,42 @@ public final class ChatSession {
                             if recordedStep && !finishedStep {
                                 conversation?.messages.append(contentsOf: dispatchedResults)
                             }
-                            if recordedStep || cache.isRealized {
+                            if !recordedStep, prefillStarted {
+                                let start = prefillStart
+                                // A drafter's state changes only after the main cache commits.
+                                let mainMoved =
+                                    start.map {
+                                        $0.main.processedTokenCount
+                                            != $0.mainCheckpoint.processedTokenCount
+                                    } ?? true
+                                if let start, start.main.restore(start.mainCheckpoint) {
+                                    kvCache = start.main
+                                    draftKVCache = start.draft.flatMap {
+                                        $0.storage.restore($0.checkpoint) ? $0.storage : nil
+                                    }
+                                    lmState = start.state
+                                    mtpDrafterContinuation =
+                                        mainMoved ? nil : start.mtpDrafterContinuation
+                                    if let tokens = start.cachedTokens {
+                                        conversation?.cachedTokens = tokens
+                                        conversation?.checkpoints.keep(prefixing: tokens)
+                                    }
+                                    if let allowsMTPRecovery = start.allowsMTPRecovery {
+                                        conversation?.allowsMTPRecovery = allowsMTPRecovery
+                                    }
+                                    cache = .kvcache(
+                                        .init(
+                                            main: kvCache, draft: draftKVCache,
+                                            state: lmState,
+                                            mtpDrafterContinuation: mtpDrafterContinuation,
+                                            conversation: conversation))
+                                } else if let conversation {
+                                    // The next response rebuilds from the transcript.
+                                    cache = .history(conversation.messages)
+                                } else {
+                                    cache = .invalidated
+                                }
+                            } else if recordedStep || cache.isRealized {
                                 cache = .kvcache(
                                     .init(
                                         main: kvCache, draft: draftKVCache,
@@ -1959,6 +2027,28 @@ public final class ChatSession {
                         try await loadOnDemandComponents(
                             pendingOnDemandComponents(
                                 of: model, among: ModelComponent.needed(by: input)))
+                        prefillStarted = true
+                        // A raw cache cannot rebuild, so it pays for any copy. A transcript
+                        // rebuilds instead, so it checkpoints only when that copies nothing.
+                        let heldTokens = conversation.map {
+                            Array($0.cachedTokens.prefix(kvCache.processedTokenCount))
+                        }
+                        if conversation == nil
+                            || !(kvCache.checkpointCopiesState
+                                || draftKVCache?.checkpointCopiesState == true),
+                            (heldTokens?.count ?? kvCache.processedTokenCount)
+                                == kvCache.processedTokenCount,
+                            let mainCheckpoint = kvCache.checkpoint()
+                        {
+                            prefillStart = PrefillStart(
+                                main: kvCache, mainCheckpoint: mainCheckpoint,
+                                draft: draftKVCache.flatMap { draft in
+                                    draft.checkpoint().map { (draft, $0) }
+                                },
+                                state: lmState, mtpDrafterContinuation: mtpDrafterContinuation,
+                                cachedTokens: heldTokens,
+                                allowsMTPRecovery: conversation?.allowsMTPRecovery)
+                        }
 
                         // Select the token iterator based on speculative decoding configuration.
                         typealias GenerationRun = (
@@ -1969,6 +2059,8 @@ public final class ChatSession {
                         func startGeneration(_ iterator: consuming any TokenIteratorProtocol)
                             -> GenerationRun
                         {
+                            // The prefill is done, and a pending checkpoint would copy on eviction.
+                            prefillStart = nil
                             var base = TextToolTokenLoopHandler(
                                 tokenizer: tokenizer,
                                 stopStrings: modelConfiguration.effectiveStopStrings,
@@ -2461,6 +2553,10 @@ public final class ChatSession {
     /// a checkpoint before them. It also prefills nothing when `results` answer every
     /// call. A response in progress finishes first. See <doc:tool-dispatch>.
     ///
+    /// Cancelling the task stops the prefill between pieces of at most the prefill step size
+    /// and throws `CancellationError`. The pieces it completed stay in the cache, so the next
+    /// response does not prefill them.
+    ///
     /// - Returns: the number of tokens prefilled.
     @discardableResult
     public nonisolated(nonsending) func prefill(
@@ -2616,7 +2712,8 @@ public final class ChatSession {
 public enum ChatSessionError: LocalizedError {
     /// ``ChatSession/saveCache(to:)`` was called before any generation occurred.
     case noCacheAvailable
-    /// A raw cache has no transcript from which to rebuild after eviction.
+    /// A raw cache has no transcript from which to rebuild after eviction, or after a
+    /// cancelled prefill left it unusable.
     case noHistoryAvailable
     /// The processor produced no tokens for generation.
     case emptyPreparedInput
@@ -2631,7 +2728,7 @@ public enum ChatSessionError: LocalizedError {
         case .noCacheAvailable:
             "No KV cache is available. Call respond() or streamResponse() before saveCache(to:)."
         case .noHistoryAvailable:
-            "Cannot evict a cache without its conversation history. Clear the session to start a new conversation."
+            "Cannot rebuild a cache without its conversation history. Clear the session to start a new conversation, or restore the prompt cache in a new session."
         case .emptyPreparedInput:
             "The chat template produced no uncached tokens for generation."
         case .kvCacheConfigurationChanged:
