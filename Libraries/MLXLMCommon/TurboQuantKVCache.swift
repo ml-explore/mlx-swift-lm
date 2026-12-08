@@ -1918,6 +1918,10 @@ public func maybeTurboQuantizeKVCache(
             return quantized
         }
 
+        // Keys and values are coded at one head size, so a layer whose values are
+        // narrower than its keys (MLA) stays in full precision.
+        if let headDims, headDims.key != headDims.value { return simple }
+
         // Affine-K mode (keyBits == 8) quantizes keys in groups, resolve the
         // group size against this layer's head dimension up front so the
         // TurboQuantKVCache instance never has to fall back at first encode.
