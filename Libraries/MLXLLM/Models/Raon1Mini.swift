@@ -1557,8 +1557,11 @@ public class Raon1MiniModelInner: Module {
 }
 
 public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
-    SpeculativeCacheRewindModel, ParameterCountProviding, MTPChunkedPromptPrefillModel
+    SpeculativeCacheRewindModel, ParameterCountProviding, MTPChunkedPromptPrefillModel,
+    InputOnlyEmbeddingsProviding
 {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
 
     public let model: Raon1MiniModelInner
