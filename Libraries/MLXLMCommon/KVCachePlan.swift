@@ -449,11 +449,17 @@ package final class KVCacheStorage {
             .contains { $0.checkpointStrategy == .copy }
     }
 
+    /// Whether ``checkpoint()`` can save every leaf.
+    package var canCheckpoint: Bool {
+        KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .allSatisfy { $0.checkpointStrategy != .unsupported }
+    }
+
     /// Copies only bounded state, including within composite caches. Unknown leaves refuse.
     package func checkpoint() -> Checkpoint? {
         precondition(!roundIsOpen, "cannot checkpoint while a staged round is open")
+        guard canCheckpoint else { return nil }
         let leaves = KVCacheTree.leaves(in: cache, includingAuxiliary: true)
-        guard leaves.allSatisfy({ $0.checkpointStrategy != .unsupported }) else { return nil }
         let saved = leaves.map { leaf -> Checkpoint.Leaf in
             let recovery: Checkpoint.Recovery
             switch leaf.checkpointStrategy {

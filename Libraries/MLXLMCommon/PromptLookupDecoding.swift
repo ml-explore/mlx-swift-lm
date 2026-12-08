@@ -76,20 +76,23 @@ public enum PromptLookupError: Error, LocalizedError {
 /// performs one batched argmax and readback; other modes apply processors and sample in order.
 /// Batched model kernels can differ numerically from single-token kernels near tied logits.
 ///
-/// Attention caches use staged rounds, including wrapped sliding windows. Unsupported recurrent
-/// caches and media inputs continue through ordinary decoding. Rounds stop at a dynamic
-/// compression threshold, so each position sees the cache representation ordinary decoding
-/// would use. As with ``TokenIterator``, do not advance copies of an iterator concurrently:
-/// they share the model and cache storage. If you stop iterating before `next()` returns
-/// `nil` and keep the cache, call ``finish()`` first.
+/// Attention caches use staged rounds, including wrapped sliding windows. Recurrent caches,
+/// which cannot drop positions, verify from a checkpoint and replay the accepted prefix after a
+/// rejection. Caches that cannot checkpoint and media inputs continue through ordinary decoding.
+/// Rounds stop at a dynamic compression threshold, so each position sees the cache
+/// representation ordinary decoding would use. As with ``TokenIterator``, do not advance
+/// copies of an iterator concurrently: they share the model and cache storage. If you stop
+/// iterating before `next()` returns `nil` and keep the cache, call ``finish()`` first.
 ///
 /// > Important: Verification passes the model state through every proposed token, and a
-/// > rejection rewinds only the cache. Use this iterator only with models whose
+/// > staged rejection rewinds only the cache. Use this iterator only with models whose
 /// > ``LMOutput/State`` a decode step does not rewrite, as with ``SpeculativeTokenIterator``.
 /// > Positional anchors resolved against the cache offset, such as M-RoPE deltas, qualify.
 public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var base: TokenIterator
-    private let index: PromptLookupIndex?
+    /// The index, and how the target verifies what it proposes. `nil` when the cache cannot take
+    /// back a rejected proposal.
+    private let lookup: (index: PromptLookupIndex, verification: Verification)?
     private let configuration: PromptLookupConfiguration
     private let batchGreedy: Bool
     private var proposal: [Int] = []
@@ -97,7 +100,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var pendingProbabilities: [DeferredTokenLogProbabilities?] = []
     private var pendingIndex = 0
     private var committedPending = 0
-    private var stagedPending = false
+    private var rewind = Rewind.trim
     private var speculativePending = false
     private var knownToken: Int?
     private var draftLimit: Int
@@ -170,19 +173,14 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             parameters: parameters, components: components, checkpointsAt: checkpointPositions)
         self.base = base
         self.batchGreedy = parameters.temperature == 0 && base.processor == nil
-        let leaves = KVCacheTree.leaves(in: base.cache)
-        let supportsRounds =
-            !leaves.isEmpty && leaves.count == base.cache.count
-            && leaves.allSatisfy { $0.path.count == 1 && $0.isAttentionCache }
-            && input.image == nil && input.video == nil && input.audio == nil
 
         let start = Date.timeIntervalSinceReferenceDate
-        self.index =
-            supportsRounds
-            ? PromptLookupIndex(
+        self.lookup = Verification(cacheStorage, input: input).map {
+            let index = PromptLookupIndex(
                 capacity: configuration.contextSize, maximumOrder: configuration.maxNGramLength)
-            : nil
-        index?.append(contentsOf: history ?? input.text.tokens.asArray(Int.self))
+            index.append(contentsOf: history ?? input.text.tokens.asArray(Int.self))
+            return (index, $0)
+        }
         proposal.reserveCapacity(configuration.maxDraftTokens + 1)
         pending.reserveCapacity(configuration.maxDraftTokens + 1)
         self.base.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
@@ -196,12 +194,12 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         }
         if pendingIndex == pending.count {
             // Conversion may replace cache leaves and invalidate their restore points.
-            if stagedPending { base.kvCachePlan.apply(to: cacheStorage) }
+            if rewind.defersCompression { base.kvCachePlan.apply(to: cacheStorage) }
             pending.removeAll(keepingCapacity: true)
             pendingProbabilities.removeAll(keepingCapacity: true)
             pendingIndex = 0
             committedPending = 0
-            stagedPending = false
+            rewind = .trim
             speculativePending = false
             autoreleasepool { advance() }
         }
@@ -216,10 +214,10 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
     private mutating func advance() {
         let indexedCurrent = knownToken != nil
-        if let knownToken { index?.append(knownToken) }
+        if let knownToken { lookup?.index.append(knownToken) }
         let remaining = maxTokens.map { $0 - tokenCount } ?? (configuration.maxDraftTokens + 1)
         let count = Swift.min(draftLimit, remaining - 1, positionsBeforeCompression - 1)
-        guard let index, count > 0 else {
+        guard let lookup, count > 0 else {
             singleStep(indexedCurrent: indexedCurrent)
             return
         }
@@ -230,7 +228,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return
         }
 
-        index.draft(
+        lookup.index.draft(
             maximumTokens: count + (indexedCurrent ? 0 : 1),
             minimumOrder: configuration.minNGramLength,
             minimumOccurrences: configuration.minimumOccurrences,
@@ -250,17 +248,27 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         }
         misses = 0
 
-        var round: KVCacheRound?
-        while !proposal.isEmpty {
-            round = cacheStorage.beginRound(maximumPositions: proposal.count + 1)
-            if round != nil { break }
-            proposal.removeLast()
-        }
-        guard let round else {
+        guard let pass = beginPass(lookup.verification) else {
             singleStep(indexedCurrent: indexedCurrent)
             return
         }
-        verify(round, indexedCurrent: indexedCurrent)
+        verify(pass, indexedCurrent: indexedCurrent)
+    }
+
+    /// Opens a pass for the proposal, shortening it until a staged round fits.
+    private mutating func beginPass(_ verification: Verification) -> Pass? {
+        switch verification {
+        case .staged:
+            while !proposal.isEmpty {
+                if let round = cacheStorage.beginRound(maximumPositions: proposal.count + 1) {
+                    return .staged(round)
+                }
+                proposal.removeLast()
+            }
+            return nil
+        case .replayed:
+            return cacheStorage.checkpoint().map { .replayed($0, base.state) }
+        }
     }
 
     /// Positions a round can verify before ordinary decoding would compress the cache.
@@ -278,10 +286,17 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         return offsets.min().map { start + 1 - $0 } ?? .max
     }
 
-    private mutating func verify(_ round: KVCacheRound, indexedCurrent: Bool) {
+    private mutating func verify(_ pass: Pass, indexedCurrent: Bool) {
         let current = base.y.tokens
         let input = LMInput.Text(tokens: concatenated([current, MLXArray(proposal)]))
-        let result = base.model(input[text: .newAxis], cache: round.caches, state: base.state)
+        let result: LMOutput
+        switch pass {
+        case .staged(let round):
+            result = base.model(input[text: .newAxis], cache: round.caches, state: base.state)
+        case .replayed:
+            result = base.model(input[text: .newAxis], cache: cache, state: base.state)
+            cacheStorage.commitProcessedTokens(proposal.count + 1)
+        }
         base.state = result.state
         let accepted: Int
         let correction: Int
@@ -319,18 +334,32 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             correction = final
         }
 
-        if !indexedCurrent { index?.append(pending[0]) }
-        for token in pending.dropFirst() { index?.append(token) }
-        cacheStorage.commit(round, retaining: accepted + 1)
-        committedPending = accepted + 1
-        stagedPending = true
+        if !indexedCurrent { lookup?.index.append(pending[0]) }
+        for token in pending.dropFirst() { lookup?.index.append(token) }
+        base.y = .init(tokens: MLXArray([correction]))
+        knownToken = correction
+        switch pass {
+        case .staged(let round):
+            cacheStorage.commit(round, retaining: accepted + 1)
+            rewind = .round
+        case .replayed(let checkpoint, let state) where accepted == proposal.count:
+            rewind = .replay(checkpoint, pending, state)
+        case .replayed(let checkpoint, let state):
+            // The replay reads the correction too, so it is also the step that follows it.
+            pending.append(correction)
+            pendingProbabilities.append(base.deferredLogProbabilities)
+            lookup?.index.append(correction)
+            let output = replay(pending[...], from: checkpoint, state: state)
+            base.y = .init(tokens: base.convertToToken(logits: output.logits))
+            knownToken = nil
+            rewind = .replay(checkpoint, pending, state)
+        }
+        committedPending = pending.count
         speculativePending = true
         telemetry.recordRound(
             drafted: proposal.count, accepted: accepted, targetVerified: proposal.count + 1,
             draftModelCalls: 0)
-        base.y = .init(tokens: MLXArray([correction]))
-        knownToken = correction
-        asyncEval(cache.flatMap { $0.state })
+        asyncEval([base.y.tokens] + cache.flatMap { $0.state })
         if tokenCount == 0 || tokenCount - lastMemoryClear >= 256 {
             MLX.Memory.clearCache()
             lastMemoryClear = tokenCount
@@ -357,7 +386,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         base.tokenCount = tokenCount
         guard let token = base.next() else { return }
         if tokenCount % 256 == 0 { lastMemoryClear = tokenCount }
-        if !indexedCurrent { index?.append(token) }
+        if !indexedCurrent { lookup?.index.append(token) }
         knownToken = nil
         pending.append(token)
         pendingProbabilities.append(base.lastLogProbabilities)
@@ -376,10 +405,13 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         finished = true
         let lookahead = committedPending - Swift.min(pendingIndex, committedPending)
         if lookahead > 0 {
-            if stagedPending {
-                cacheStorage.rewindLastRound(lookahead)
-            } else {
+            switch rewind {
+            case .trim:
                 cacheStorage.trim(lookahead)
+            case .round:
+                cacheStorage.rewindLastRound(lookahead)
+            case .replay(let checkpoint, let tokens, let state):
+                replay(tokens.dropLast(lookahead), from: checkpoint, state: state)
             }
             committedPending -= lookahead
         }
@@ -389,6 +421,25 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         base.finalizeGeneration()
     }
 
+    /// Returns the cache to `checkpoint` and runs `tokens` through the model again, so that
+    /// recurrent state holds them and nothing the target rejected after them.
+    ///
+    /// - Returns: The logits after the last token. Unread logits cost nothing, as MLX evaluates
+    ///   only what is read.
+    @discardableResult
+    private mutating func replay(
+        _ tokens: ArraySlice<Int>, from checkpoint: KVCacheStorage.Checkpoint,
+        state: LMOutput.State?
+    ) -> LMOutput {
+        let restored = cacheStorage.restore(checkpoint)
+        precondition(restored, "a verification checkpoint must restore the cache it saved")
+        let input = LMInput.Text(tokens: MLXArray(Array(tokens)))
+        let output = base.model.nextTokenLogits(input[text: .newAxis], cache: cache, state: state)
+        cacheStorage.commitProcessedTokens(tokens.count)
+        base.state = output.state
+        return output
+    }
+
     public mutating func recordEmittedToken(_ token: Int) {
         base.recordEmittedToken(token)
     }
@@ -396,6 +447,55 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     public mutating func discardGeneratedToken() {
         // The token collector retains stop tokens even when the text stream suppresses them.
         if speculativePending { telemetry.discardGeneratedToken() }
+    }
+}
+
+extension PromptLookupTokenIterator {
+    /// How a verification pass keeps only the prefix of the proposal the target accepts.
+    private enum Verification {
+        /// Every leaf is attention: the pass writes a staged round and commits the prefix.
+        case staged
+        /// Recurrent state cannot drop positions: the pass starts from a checkpoint, and a
+        /// rejection returns there and replays the accepted prefix.
+        case replayed
+
+        /// The verification `storage` supports for text `input`, or `nil` when it supports none.
+        init?(_ storage: KVCacheStorage, input: LMInput) {
+            guard input.image == nil, input.video == nil, input.audio == nil else { return nil }
+            let leaves = KVCacheTree.leaves(in: storage.cache)
+            if !leaves.isEmpty, leaves.count == storage.cache.count,
+                leaves.allSatisfy({ $0.path.count == 1 && $0.isAttentionCache })
+            {
+                self = .staged
+            } else if storage.canCheckpoint {
+                self = .replayed
+            } else {
+                return nil
+            }
+        }
+    }
+
+    /// A verification pass in flight.
+    private enum Pass {
+        case staged(KVCacheRound)
+        /// The cache and model state from before the pass.
+        case replayed(KVCacheStorage.Checkpoint, LMOutput.State?)
+    }
+
+    /// How ``finish()`` takes back verified tokens that ``next()`` has not returned.
+    private enum Rewind {
+        /// Ordinary steps, which a trim undoes.
+        case trim
+        /// A staged round, which the storage's record of its commit undoes.
+        case round
+        /// A replayed pass: its checkpoint, the tokens it kept and the model state before it.
+        case replay(KVCacheStorage.Checkpoint, [Int], LMOutput.State?)
+
+        /// Whether cache compression waits until the pass's tokens are returned, because
+        /// converting a leaf invalidates what undoes the pass.
+        var defersCompression: Bool {
+            if case .trim = self { false } else { true }
+        }
     }
 }
 

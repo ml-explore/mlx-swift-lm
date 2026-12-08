@@ -10,6 +10,8 @@ import Testing
 private let lookupTestBias = LMOutput.Key<Int>("tests.promptLookup.bias")
 
 /// Predictions read the cache's actual causal token history, so a bad rollback changes output.
+/// A recurrent model also carries the running sum of every token it has read, which only a
+/// replay can take back.
 private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionProvider {
     enum PrefillStyle: CaseIterable {
         case tokens
@@ -101,9 +103,12 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
         let cachedTokens = presented.1[0, 0, 0..., 0].asArray(Float.self).map {
             Int($0.rounded())
         }
+        let carried = cache?.lazy.compactMap { $0 as? MambaCache }.first.map {
+            $0[0]?.item(Int.self) ?? 0
+        }
         for layer in cache?.dropFirst() ?? [] {
             if let recurrent = layer as? MambaCache {
-                recurrent[0] = MLXArray(cachedTokens.reduce(0, +))
+                recurrent[0] = MLXArray((carried ?? 0) + tokens.reduce(0, +))
                 recurrent.offset += tokens.count
             } else {
                 _ = layer.update(keys: keys, values: values)
@@ -118,9 +123,10 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
                 return sum
                     + ((position - 7 ... position).contains(cachedPosition) ? cachedToken : 0)
             }
+            let context = carried.map { $0 + tokens[...index].reduce(0, +) } ?? contextSum
             let prediction =
                 contextSensitive && position % 9 >= 6
-                ? (contextSum + 1) % 8 : (token + 1) % 8
+                ? (context + 1) % 8 : (token + 1) % 8
             let biased = (prediction + (state?[lookupTestBias] ?? 0)) % 8
             logits[index * 8 + biased] = softLogits ? 1 : 100
         }
@@ -134,6 +140,11 @@ private func lookupConfiguration(maxDraftTokens: Int = 4) -> PromptLookupConfigu
         minimumOccurrences: 1, minimumConfidence: 0, adaptive: false)
 }
 
+/// The recurrent state of a ``LookupHistoryModel`` cache: the sum of every token it has read.
+private func runningSum(_ cache: [KVCache]) -> Int? {
+    cache.lazy.compactMap { $0 as? MambaCache }.first?[0]?.item(Int.self)
+}
+
 private func lookupDrain(_ iterator: inout some TokenIteratorProtocol) -> [Int] {
     var result = [Int]()
     while let token = iterator.next() { result.append(token) }
@@ -144,17 +155,20 @@ private func lookupDrain(_ iterator: inout some TokenIteratorProtocol) -> [Int] 
 struct PromptLookupTokenIteratorTests {
     @Test(
         arguments: [(Float(0), false), (Float(0), true), (Float(0.8), false), (Float(0.8), true)],
-        [false, true])
+        [(false, false), (true, false), (true, true)])
     func speculativeLogProbabilitiesMatchOrdinaryDecoding(
-        sampling: (Float, Bool), contextSensitive: Bool
+        sampling: (Float, Bool), history: (contextSensitive: Bool, recurrent: Bool)
     ) throws {
+        let (contextSensitive, recurrent) = history
         let (temperature, usePenalty) = sampling
         let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }
         let parameters = GenerateParameters(
             maxTokens: 32, temperature: temperature, topP: 0.95, logProbabilities: 3,
             repetitionPenalty: usePenalty ? 1.2 : nil, seed: 123)
-        let plainModel = LookupHistoryModel(contextSensitive: contextSensitive, softLogits: true)
-        let lookupModel = LookupHistoryModel(contextSensitive: contextSensitive, softLogits: true)
+        let plainModel = LookupHistoryModel(
+            contextSensitive: contextSensitive, recurrent: recurrent, softLogits: true)
+        let lookupModel = LookupHistoryModel(
+            contextSensitive: contextSensitive, recurrent: recurrent, softLogits: true)
         var plain = try TokenIterator(
             input: LMInput(tokens: MLXArray(prompt)), model: plainModel, parameters: parameters)
         var lookup = try PromptLookupTokenIterator(
@@ -221,7 +235,7 @@ struct PromptLookupTokenIteratorTests {
             iterator.recordEmittedToken(token)
             #expect(iterator.reasoningTokenCount == count)
         }
-        #expect(((iterator.speculativeDecodingTelemetry?.roundCount ?? 0) > 0) == !recurrent)
+        #expect((iterator.speculativeDecodingTelemetry?.roundCount ?? 0) > 0)
         iterator.finish()
         iterator.finish()
         #expect(iterator.reasoningTokenCount == nil)
@@ -483,7 +497,7 @@ struct PromptLookupTokenIteratorTests {
         #expect(abs(Double(preferred) / Double(total) - expected) < 0.08)
     }
 
-    @Test func recurrentCacheFallsBackWithoutChangingOutput() throws {
+    @Test func recurrentCacheReplaysTheAcceptedPrefix() throws {
         let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }
         let parameters = GenerateParameters(maxTokens: 32, temperature: 0)
         var plain = try TokenIterator(
@@ -494,9 +508,30 @@ struct PromptLookupTokenIteratorTests {
             parameters: parameters, configuration: lookupConfiguration())
 
         #expect(lookupDrain(&lookup) == lookupDrain(&plain))
-        #expect(lookup.speculativeDecodingTelemetry?.roundCount == 0)
-        #expect(lookup.fallbackTokenCount == 32)
+        let telemetry = try #require(lookup.speculativeDecodingTelemetry)
+        #expect(telemetry.acceptedDraftTokenCount > 0)
+        #expect(telemetry.rejectedDraftTokenCount > 0)
         #expect(lookup.cacheStorage.nativeAttentionOffsetsAreAligned)
+        #expect(runningSum(lookup.cache) == runningSum(plain.cache))
+    }
+
+    @Test(arguments: [1, 2, 3, 5, 9, 13, 21])
+    func earlyStopReplaysTheReturnedPrefix(stopAfter: Int) throws {
+        let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }
+        var lookup = try PromptLookupTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)),
+            model: LookupHistoryModel(contextSensitive: false, recurrent: true),
+            parameters: GenerateParameters(maxTokens: 80, temperature: 0),
+            configuration: lookupConfiguration())
+        var emitted = [Int]()
+        while emitted.count < stopAfter, let token = lookup.next() { emitted.append(token) }
+        lookup.finalizeGeneration()
+
+        let timeline = lookup.cacheStorage.processedTokenCount
+        #expect(timeline <= prompt.count + emitted.count)
+        #expect(timeline >= prompt.count + emitted.count - 1)
+        #expect(lookup.cacheStorage.nativeAttentionOffsetsAreAligned)
+        #expect(runningSum(lookup.cache) == (prompt + emitted).prefix(timeline).reduce(0, +))
     }
 
     @Test func typedCompressionAppliesAcrossAThreshold() throws {
