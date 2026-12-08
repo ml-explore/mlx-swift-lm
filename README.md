@@ -54,6 +54,18 @@ Add the core package to your `Package.swift`:
 .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")),
 ```
 
+JACCL, the MLX distributed backend for RDMA over Thunderbolt 5, is disabled by default. To enable it, select the `JACCL` trait and retain the default traits:
+
+```swift
+.package(
+    url: "https://github.com/ml-explore/mlx-swift-lm",
+    .upToNextMinor(from: "3.32.3"),
+    traits: [.defaults, "JACCL"]
+),
+```
+
+SwiftPM enables JACCL if any dependency in the package graph requests it.
+
 Then chose an [integration package for downloaders and tokenizers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#Integration-Packages).
 
 > [!NOTE]
