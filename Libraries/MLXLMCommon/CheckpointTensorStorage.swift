@@ -1,7 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
-import MLX
+@_spi(UpdateCount) import MLX
 import MLXNN
 
 #if canImport(Darwin)
@@ -14,6 +14,7 @@ import Darwin
 /// Tables are matched by identity, not by name. The loader leaves candidate tensors unread, the
 /// model prepares the checkpoint as usual, and each parameter of an eligible table that is still
 /// an unread tensor gets file-backed storage. A model can rename its checkpoint in any way.
+/// A tensor that preparation updated in place is not unread, so it loads as usual.
 package final class CheckpointTensorStorage {
     #if canImport(Darwin)
     fileprivate final class File: Sendable {
@@ -81,6 +82,8 @@ package final class CheckpointTensorStorage {
     private struct Source {
         let array: MLXArray
         let location: Location
+        /// The in-place updates of `array` when it was recorded.
+        let updateCount: Int
     }
 
     private let locations: [String: Location]
@@ -127,7 +130,8 @@ package final class CheckpointTensorStorage {
         #if canImport(Darwin)
         for (name, value) in weights where isCandidate(value) {
             guard let location = locations[name] else { continue }
-            sources[ObjectIdentifier(value)] = Source(array: value, location: location)
+            sources[ObjectIdentifier(value)] = Source(
+                array: value, location: location, updateCount: value.updateCount)
         }
         #endif
     }
@@ -182,6 +186,7 @@ package final class CheckpointTensorStorage {
     /// `value` in file-backed storage, or nil if it is not an unread candidate.
     private func backedArray(for value: MLXArray) throws -> MLXArray? {
         guard let source = sources[ObjectIdentifier(value)],
+            source.array.updateCount == source.updateCount,
             let array = try source.location.file.array(
                 for: source.array, span: source.location.span),
             let address = address(of: array.asData(access: .noCopy))

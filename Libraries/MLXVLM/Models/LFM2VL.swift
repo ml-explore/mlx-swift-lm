@@ -391,10 +391,13 @@ public struct LFM2VLProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // transformers' `Lfm2VlProcessor` has no video input. Without this check the video would
-        // be dropped, and the LFM2.5-VL template would print its part as JSON.
+        // transformers' `Lfm2VlProcessor` has no video or audio input. Without these checks they
+        // would be dropped, and the LFM2.5-VL template would print a video part as JSON.
         guard input.videos.isEmpty else {
             throw VLMError.processing("LFM2-VL does not accept video")
+        }
+        guard input.audios.isEmpty else {
+            throw VLMError.processing("LFM2-VL does not accept audio")
         }
 
         let messages = Qwen2VLMessageGenerator().generate(
@@ -415,8 +418,14 @@ public struct LFM2VLProcessor: UserInputProcessor {
         let processing = try LFM2VLImageProcessing(
             settings: settings, tokenizer: tokenizer, imageToken: config.imageToken)
         let resize = input.processing.resize
-        let (patches, tokenRuns) = try processing.process(input.images) {
-            let image = try OrientedImage($0)
+        // Fetched before decoding, so that cancelling the task stops a download.
+        var fetched: [Data?] = []
+        for image in input.images {
+            fetched.append(try await OrientedImage.remoteData(image))
+        }
+        let (patches, tokenRuns) = try processing.process(Array(zip(input.images, fetched))) {
+            let (source, data) = $0
+            let image = try data.map { try OrientedImage(encoded: $0) } ?? OrientedImage(source)
             guard let resize else { return image }
             return try Self.fitted(image, in: resize, filter: settings.resample)
         }
