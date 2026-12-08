@@ -299,7 +299,7 @@ struct ScriptedToolCallSessionTests {
         _ = try await session.respond(to: "What time is it?")
 
         let prepares = scenario.model.callLog.calls.filter { $0.kind == .prepare }
-        #expect(prepares.count == 2)
+        #expect(prepares.count == 4)
         #expect(prepares[1].cacheOffsetBefore > 0, "the tool restart should reuse the cache")
         #expect(scenario.model.callLog.calls.last?.cursor?.turn == 1)
     }
