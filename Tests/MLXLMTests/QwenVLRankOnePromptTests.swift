@@ -40,6 +40,29 @@ import Testing
         return withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen3VL(config) }
     }
 
+    private func makeQwen35() throws -> Qwen35 {
+        let json = """
+            {
+                "model_type": "qwen3_5_vl", \(Self.ids),
+                "text_config": {
+                    "model_type": "qwen3_5", "hidden_size": 64, "num_hidden_layers": 2,
+                    "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2,
+                    "head_dim": 32, "vocab_size": 512, "full_attention_interval": 2,
+                    "linear_num_value_heads": 4, "linear_num_key_heads": 2,
+                    "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+                    "linear_conv_kernel_dim": 4, "max_position_embeddings": 4096,
+                    "rope_parameters": {
+                        "type": "default", "mrope_section": [8, 4, 4], "rope_theta": 100000.0,
+                        "partial_rotary_factor": 1.0
+                    }
+                },
+                \(Self.visionConfig)
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35Configuration.self, from: Data(json.utf8))
+        return withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen35(config) }
+    }
+
     private struct NoLogits: Error {}
 
     /// Last-position logits of a cold prefill.
@@ -85,5 +108,9 @@ import Testing
 
     @Test func qwen3VL() throws {
         try expectRanksAgree(makeQwen3VL())
+    }
+
+    @Test func qwen35() throws {
+        try expectRanksAgree(makeQwen35())
     }
 }
