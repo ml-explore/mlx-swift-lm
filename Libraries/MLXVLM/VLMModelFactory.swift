@@ -115,6 +115,7 @@ public enum VLMTypeRegistry {
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+        "qwen4_exp": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
         "qwen4_moe": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
     ])
 }

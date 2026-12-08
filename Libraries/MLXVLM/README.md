@@ -90,7 +90,7 @@ Currently supported model types are:
 - inkling2, inkling2_loop
 - diffusion_gemma
 - granite_docling
-- qwen4_moe
+- qwen4_exp, qwen4_moe
 
 ## DiffusionGemma
 
@@ -165,6 +165,7 @@ Qwen4-35B-A3B (`qwen4_moe`) loads through `VLMModelFactory` with image and video
 and through `LLMModelFactory` as text only. Both read the mlx-lm conversions, such as
 `mlx-community/Qwen4-35B-A3B-4bit` and its `-text` variants, and the transformers and
 mlx-vlm layouts. The vision tower is the Qwen3.5 one and loads on the first image.
+Qwen3.8-Flash-Next (`qwen4_exp`) has the same vision tower and loads the same way.
 
 The MTP head drafts one token a round for text turns. Load it with
 `MTPDrafterModelFactory.visionLanguage` (`.shared` for a text target) from a checkpoint

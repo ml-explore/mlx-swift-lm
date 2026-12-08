@@ -104,7 +104,7 @@ extension Qwen4MoEMTPDraftModel: ModelConversionMetadataProvider {
 }
 
 extension Qwen4MoEMTPDraftModel: MTPDrafterArchitecture {
-    public static var modelTypes: [String] { ["qwen4_moe"] }
+    public static var modelTypes: [String] { ["qwen4_exp", "qwen4_moe"] }
 
     public static var registry: MTPDrafterTypeRegistry.Kind { .visionLanguage }
 

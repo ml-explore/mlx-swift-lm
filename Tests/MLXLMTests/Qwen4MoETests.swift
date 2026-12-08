@@ -134,6 +134,27 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertEqual(processorType, "Qwen3VLProcessor")
     }
 
+    /// Qwen3.8-Flash-Next (`qwen4_exp`) has the Qwen4 MoE vision tower.
+    func testFlashNextLoadsAsAVisionModel() async throws {
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: configurationData) as? [String: Any])
+        root["model_type"] = "qwen4_exp"
+        let configuration = try JSONSerialization.data(withJSONObject: root)
+
+        let vlm = try await VLMTypeRegistry.shared.createModel(
+            configuration: configuration, modelType: "qwen4_exp")
+        XCTAssertTrue(vlm is Qwen4MoE)
+        let processorType = try VLMProcessorLoadingRegistry.shared.processorType(
+            for: VLMProcessorLoadingContext(
+                modelId: "mlx-community/Qwen3.8-Flash-Next-OptiQ-2bit", modelType: "qwen4_exp",
+                configurationData: configuration),
+            declaredProcessorType: nil)
+        XCTAssertEqual(processorType, "Qwen3VLProcessor")
+        let drafter = try await MTPDrafterTypeRegistry.visionLanguage.createModel(
+            configuration: configuration, modelType: "qwen4_exp")
+        XCTAssertTrue(drafter is Qwen4MoEMTPDraftModel)
+    }
+
     func testReleasedConfigurationDecodes() throws {
         // Qwen/Qwen4-35B-A3B config.json; `layer_types` repeats 3 linear + 1 full.
         let layerTypes = Array(
