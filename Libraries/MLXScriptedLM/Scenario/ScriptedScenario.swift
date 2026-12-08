@@ -93,7 +93,7 @@ public struct ScriptedScenario {
         if !transcript.toolCalls.isEmpty, template.toolCallFormat == nil {
             throw TranscriptError.noToolCallFormat
         }
-        let tools = tools ?? (transcript.toolCalls.isEmpty ? nil : transcript.inferredTools)
+        let tools = try tools ?? (transcript.toolCalls.isEmpty ? nil : transcript.inferredTools)
         var configuration = configuration
         if configuration.toolCallFormat == nil {
             configuration.toolCallFormat = template.toolCallFormat

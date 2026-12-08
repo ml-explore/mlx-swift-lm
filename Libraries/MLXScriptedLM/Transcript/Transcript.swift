@@ -249,7 +249,15 @@ public struct Transcript: Sendable, Equatable, Codable {
     /// A `null` value adds `"null"` to the parameter's type, so formats that write values
     /// as text, such as `xmlFunction`, read it back as `null`. They still read it as the
     /// string `"null"` when the same parameter is a string in another call.
+    ///
+    /// `integer` and `number` together become `number`. Any other mix, such as `"42"` and
+    /// `42`, throws ``TranscriptError/mixedArgumentTypes(tool:parameter:types:)``: formats
+    /// that write values as text cannot read both back.
     public var inferredTools: [ToolSpec] {
+        get throws { try inferTools() }
+    }
+
+    private func inferTools() throws -> [ToolSpec] {
         var names: [String] = []
         var calls: [String: [ToolCall]] = [:]
         for call in toolCalls {
@@ -257,33 +265,27 @@ public struct Transcript: Sendable, Equatable, Codable {
             calls[call.function.name, default: []].append(call)
         }
 
-        return names.map { name in
+        return try names.map { name in
             let calls = calls[name]!
-            var types: [String: String] = [:]
-            var nullable: Set<String> = []
+            var types: [String: Set<String>] = [:]
             for call in calls {
                 for (key, value) in call.function.arguments {
-                    guard let type = Self.schemaType(value) else {
-                        nullable.insert(key)
-                        continue
-                    }
-                    if let existing = types[key], existing != type {
-                        types[key] =
-                            [existing, type].allSatisfy { $0 == "integer" || $0 == "number" }
-                            ? "number" : existing
-                    } else {
-                        types[key] = type
-                    }
+                    types[key, default: []].insert(Self.schemaType(value))
                 }
             }
-            let keys = Set(types.keys).union(nullable)
-            let required = keys.filter { key in
+            let required = types.keys.filter { key in
                 calls.allSatisfy { $0.function.arguments[key] != nil }
             }.sorted()
             var properties: [String: any Sendable] = [:]
-            for key in keys {
+            for (key, var observed) in types {
+                if observed.contains("number") { observed.remove("integer") }
+                let nonNull = observed.subtracting(["null"]).sorted()
+                if nonNull.count > 1 {
+                    throw TranscriptError.mixedArgumentTypes(
+                        tool: name, parameter: key, types: nonNull)
+                }
                 let type: any Sendable =
-                    switch (types[key], nullable.contains(key)) {
+                    switch (nonNull.first, observed.contains("null")) {
                     case (let type?, false): type
                     case (let type?, true): [type, "null"]
                     case (nil, _): "null"
@@ -300,9 +302,9 @@ public struct Transcript: Sendable, Equatable, Codable {
         }
     }
 
-    private static func schemaType(_ value: JSONValue) -> String? {
+    private static func schemaType(_ value: JSONValue) -> String {
         switch value {
-        case .null: nil
+        case .null: "null"
         case .bool: "boolean"
         case .int: "integer"
         case .double: "number"
@@ -391,6 +393,9 @@ public enum TranscriptError: Error, Equatable {
     case noToolCallFormat
     /// An assistant turn's dialect has no ``ScriptedToolCallRenderer``.
     case unsupportedDialect(ToolCallFormat)
+    /// A tool parameter is passed with incompatible types, so ``Transcript/inferredTools``
+    /// cannot type it. Pass explicit tool specs or use one type.
+    case mixedArgumentTypes(tool: String, parameter: String, types: [String])
 }
 
 // MARK: - Tokenizer and scripts

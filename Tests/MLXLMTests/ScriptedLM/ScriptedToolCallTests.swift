@@ -19,7 +19,7 @@ struct ScriptedToolCallRendererTests {
     static let call = Transcript.call(
         "time", ["when": "now", "offset": 2, "precise": true, "scale": 1.5, "tags": ["a", "b"]])
 
-    static let tools = Transcript([.assistant(toolCalls: [call])]).inferredTools
+    static let tools = try! Transcript([.assistant(toolCalls: [call])]).inferredTools
 
     @Test(arguments: ScriptedToolCallRenderer.supportedFormats)
     func `the library parser reads the rendered call back`(format: ToolCallFormat) throws {
@@ -40,7 +40,7 @@ struct ScriptedToolCallRendererTests {
             Transcript.call("f", ["z": NSNull(), "n": NSNull()]),
             Transcript.call("f", ["z": NSNull(), "n": 2]),
         ]
-        let tools = Transcript([.assistant(toolCalls: calls)]).inferredTools
+        let tools = try Transcript([.assistant(toolCalls: calls)]).inferredTools
         let renderer = try #require(ScriptedToolCallRenderer(format: format))
 
         for call in calls {
@@ -85,7 +85,7 @@ struct ScriptedToolCallRendererTests {
             "f",
             ["where": ["city": "Paris, France", "tags": ["a", "b"]] as [String: any Sendable]])
         let renderer = try #require(ScriptedToolCallRenderer(format: .gemma4))
-        let tools = declared ? Transcript([.assistant(toolCalls: [call])]).inferredTools : nil
+        let tools = declared ? try Transcript([.assistant(toolCalls: [call])]).inferredTools : nil
 
         let processor = ToolCallProcessor(format: .gemma4, tools: tools)
         let leaked = processor.processChunk(try renderer.render(call)) ?? ""
@@ -178,7 +178,7 @@ struct TranscriptToolCallTests {
                 Transcript.call("f", ["s": "y", "n": 2.5, "b": true, "z": 3, "u": NSNull()]),
             ])
         ])
-        let tools = transcript.inferredTools
+        let tools = try transcript.inferredTools
         #expect(tools.count == 1)
 
         let function = try #require(tools[0]["function"] as? [String: any Sendable])
@@ -197,6 +197,29 @@ struct TranscriptToolCallTests {
                 "integer", "null",
             ])
         #expect(parameters["required"] as? [String] == ["n", "s", "u", "z"])
+    }
+
+    @Test func `inferred tools reject mixed argument types`() throws {
+        func infer(_ a: any Sendable, _ b: any Sendable) throws {
+            _ = try Transcript([
+                .assistant(toolCalls: [
+                    Transcript.call("search", ["query": a]),
+                    Transcript.call("search", ["query": b, "n": NSNull()]),
+                ])
+            ]).inferredTools
+        }
+        let error = TranscriptError.mixedArgumentTypes(
+            tool: "search", parameter: "query", types: ["integer", "string"])
+        #expect(throws: error) { try infer("42", 42) }
+        #expect(throws: error) { try infer(42, "42") }
+
+        let pairs: [(any Sendable, any Sendable)] = [
+            ("true", true), (1, true), (["a"], ["k": "v"]),
+        ]
+        for (a, b) in pairs {
+            #expect(throws: TranscriptError.self) { try infer(a, b) }
+            #expect(throws: TranscriptError.self) { try infer(b, a) }
+        }
     }
 
     @Test func `the scripted call is the template's rendering then EOS`() throws {

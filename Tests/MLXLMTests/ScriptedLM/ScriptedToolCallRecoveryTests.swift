@@ -203,7 +203,8 @@ struct ScriptedToolCallRecoveryTests {
         ])
         let tools =
             recoveryCase.declared
-            ? nil : Transcript([.assistant(toolCalls: [Transcript.call("other")])]).inferredTools
+            ? nil
+            : try Transcript([.assistant(toolCalls: [Transcript.call("other")])]).inferredTools
         let scenario = try ScriptedScenario(
             transcript: transcript,
             template: MinimalChatTemplate(toolCallFormat: recoveryCase.format),
