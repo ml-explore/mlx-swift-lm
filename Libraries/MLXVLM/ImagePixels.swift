@@ -492,6 +492,21 @@ struct OrientedImage: Sendable {
         self = try OrientedImage(encoded: data)
     }
 
+    /// The bytes of an http(s) image, fetched with `URLSession` so that cancelling the task stops
+    /// the download. Nil for other images, which `init(_:)` reads.
+    static func remoteData(_ image: UserInput.Image) async throws -> Data? {
+        guard case .url(let url) = image.source,
+            let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return nil }
+        do {
+            return try await URLSession.shared.data(from: url).0
+        } catch {
+            try Task.checkCancellation()
+            throw VLMError.imageProcessingFailure(
+                "\(url.absoluteString): \(error.localizedDescription)")
+        }
+    }
+
     /// Decodes the first frame of encoded image bytes and reads its EXIF orientation. RGB JPEG
     /// renders through Core Image, because ImageIO's raw 4:2:0 samples differ from libjpeg-turbo
     /// by up to about 50 levels; other formats, HEIC included, take the CGImage path.

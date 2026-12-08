@@ -418,8 +418,14 @@ public struct LFM2VLProcessor: UserInputProcessor {
         let processing = try LFM2VLImageProcessing(
             settings: settings, tokenizer: tokenizer, imageToken: config.imageToken)
         let resize = input.processing.resize
-        let (patches, tokenRuns) = try processing.process(input.images) {
-            let image = try OrientedImage($0)
+        // Fetched before decoding, so that cancelling the task stops a download.
+        var fetched: [Data?] = []
+        for image in input.images {
+            fetched.append(try await OrientedImage.remoteData(image))
+        }
+        let (patches, tokenRuns) = try processing.process(Array(zip(input.images, fetched))) {
+            let (source, data) = $0
+            let image = try data.map { try OrientedImage(encoded: $0) } ?? OrientedImage(source)
             guard let resize else { return image }
             return try Self.fitted(image, in: resize, filter: settings.resample)
         }
