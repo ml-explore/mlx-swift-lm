@@ -1562,6 +1562,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// > survives speculation. The vision models' M-RoPE anchors qualify — they position from the
     /// > cache offset, which the same trim rewinds.
     public internal(set) var state: LMOutput.State?
+    /// Model state carried by the draft model across rounds, as ``state`` is for the main model.
+    var draftState: LMOutput.State?
     let mainCacheStorage: KVCacheStorage
     let draftCacheStorage: KVCacheStorage
     var mainCache: [KVCache] {
@@ -1791,12 +1793,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             draftY =
                 mainSampledFirstToken
                 ? .init(tokens: concatenated([tokens.tokens.reshaped(-1), y.tokens])) : tokens
-        case .logits:
+        case .logits(let result):
             // The draft read the whole prompt and its own next token is not used. It reads the
             // token the main model sampled, or, when the main model left the end of the prompt
             // for the first verify pass, steps back one token so that its first proposal is for
             // the token after the prompt.
             draftCacheStorage.commitProcessedTokens(inputLength)
+            draftState = result.state
             if mainSampledFirstToken {
                 draftY = y
             } else if draftCache.isEmpty || draftCacheStorage.trim(1) == 1 {
@@ -1845,7 +1848,6 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         // Draft generation: autoregressive loop with draft model
         var draftProcessor = processor?.copy()  // Copy to discard later
         var draftTokens = [MLXArray]()
-        var draftState: LMOutput.State?
         for _ in 0 ..< numDraft {
             let draftResult = draftModel(
                 draftY[text: .newAxis], cache: draftCache, state: draftState)
@@ -2048,7 +2050,9 @@ extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             passthroughReason == nil, !Task.isCancelled
         {
             let lastDraft = LMInput.Text(tokens: draftY.tokens[0 ..< 1])
-            _ = draftModel(lastDraft[text: .newAxis], cache: draftCache, state: nil)
+            draftState =
+                draftModel(lastDraft[text: .newAxis], cache: draftCache, state: draftState)
+                .state
             eval(draftCache)
             draftCacheStorage.commitProcessedTokens(1)
             draftCommittedPendingTokenCount += 1
