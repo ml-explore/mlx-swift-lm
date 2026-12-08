@@ -237,6 +237,10 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
 
     private static func checkpointName(_ original: String) -> String {
         var key = original.hasPrefix("model.") ? String(original.dropFirst(6)) : original
+        // LiquidAI's MLX checkpoints name the audio encoder audio_tower.
+        if key == "audio_tower" || key.hasPrefix("audio_tower.") {
+            key = "audio_encoder" + key.dropFirst("audio_tower".count)
+        }
         if key.hasPrefix("language_model."), key != "language_model.model",
             key != "language_model.lm_head", !key.hasPrefix("language_model.model."),
             !key.hasPrefix("language_model.lm_head.")
@@ -332,7 +336,14 @@ extension LFM3Omni: ModelComponentsProviding, AdditionalWeightFilesProviding {
     var modelComponents: [ModelComponent: [CheckpointComponent]] {
         [
             .vision: .modules("vision_tower", "multi_modal_projector"),
-            .audio: .modules("audio_encoder", "audio_projector"),
+            .audio: [
+                CheckpointComponent(
+                    name: "audio_encoder",
+                    namespaces: [
+                        "audio_encoder", "model.audio_encoder", "audio_tower", "model.audio_tower",
+                    ],
+                    destination: "audio_encoder")
+            ] + .modules("audio_projector"),
             .speech: .modules("depth_decoder", "codebook_embedding") + [
                 CheckpointComponent(
                     name: "audio_tokenizer",

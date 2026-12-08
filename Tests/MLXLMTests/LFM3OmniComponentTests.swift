@@ -56,7 +56,9 @@ final class LFM3OmniComponentTests: XCTestCase {
         return try LFM3Omni(config, codecConfiguration: codec)
     }
 
-    private func checkpoint(convertedCodec: Bool = false) throws -> URL {
+    private func checkpoint(convertedCodec: Bool = false, audioNamespace: String = "audio_encoder")
+        throws -> URL
+    {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
         try FileManager.default.createDirectory(
@@ -83,6 +85,8 @@ final class LFM3OmniComponentTests: XCTestCase {
                         || (key.hasPrefix("frontend.") && weight.ndim == 3)
                     codec[key] = transpose ? weight.transposed(0, 2, 1) : weight
                 }
+            } else if name.hasPrefix("audio_encoder.") {
+                main[audioNamespace + name.dropFirst("audio_encoder".count)] = weight
             } else {
                 main[name] = weight
             }
@@ -423,6 +427,83 @@ final class LFM3OmniComponentTests: XCTestCase {
                 try originalModel.speech().codec.decode(codes),
                 try convertedModel.speech().codec.decode(codes), rtol: 0.001, atol: 0.0001
             ).item(Bool.self))
+    }
+
+    func testAudioTowerAliasesLoadImmediatelyAndOnDemand() throws {
+        let canonical = try checkpoint()
+        defer { try? FileManager.default.removeItem(at: canonical) }
+        let reference = try model()
+        try loadWeights(modelDirectory: canonical, model: reference)
+        let expected = try hidden(reference, component: .audio)
+        eval(expected)
+        for namespace in ["audio_tower", "model.audio_tower", "model.audio_encoder"] {
+            let directory = try checkpoint(audioNamespace: namespace)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            for loading in [ComponentLoading.onFirstUse, .immediate] {
+                let candidate = try model()
+                try loadWeights(
+                    modelDirectory: directory, model: candidate, componentLoading: loading)
+                if case .onFirstUse = loading {
+                    XCTAssertTrue(candidate.onDemandComponents.allSatisfy { !$0.isLoaded })
+                }
+                XCTAssertTrue(
+                    allClose(
+                        try hidden(candidate, component: .audio), expected, rtol: 1e-5, atol: 1e-5
+                    )
+                    .item(Bool.self))
+                if case .onFirstUse = loading {
+                    XCTAssertEqual(
+                        candidate.onDemandComponents.filter(\.isLoaded).map(\.component), [.audio])
+                }
+            }
+        }
+    }
+
+    func testAudioTowerAliasesRespectAudioExclusion() throws {
+        for namespace in ["audio_tower", "model.audio_tower"] {
+            let directory = try checkpoint(audioNamespace: namespace)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            for loading in [ComponentLoading.onFirstUse, .immediate] {
+                let candidate = try model()
+                try loadWeights(
+                    modelDirectory: directory, model: candidate, excludedComponents: [.audio],
+                    componentLoading: loading)
+                XCTAssertNoThrow(try hidden(candidate))
+                XCTAssertThrowsError(try hidden(candidate, component: .audio)) { error in
+                    guard case OnDemandComponentError.unavailable(.audio) = error else {
+                        return XCTFail("Unexpected error: \(error)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testAudioTowerRenamingPreservesMLXLayoutsAndPrecision() throws {
+        let model = try model()
+        let path = "audio_encoder.downsample.conv_in.weight"
+        let tensor = try XCTUnwrap(model.parameters().flattened().first { $0.0 == path }).1
+        for namespace in ["audio_tower", "model.audio_tower"] {
+            let name = namespace + ".downsample.conv_in.weight"
+            let checkpoint = ModelCheckpoint(
+                weights: [name: tensor],
+                perLayerQuantization: .init(
+                    quantization: .init(groupSize: 64, bits: 4),
+                    perLayerQuantization: [
+                        namespace: .skip, namespace + ".downsample.conv_in": .skip,
+                    ]))
+            let prepared = try model.prepareCheckpoint(checkpoint)
+            let renamed = try XCTUnwrap(prepared.weights[path])
+            XCTAssertEqual(renamed.shape, tensor.shape)
+            XCTAssertEqual(renamed.dtype, tensor.dtype)
+            XCTAssertTrue(arrayEqual(renamed, tensor).item(Bool.self))
+            for key in ["audio_encoder", "audio_encoder.downsample.conv_in"] {
+                guard case .skip = prepared.perLayerQuantization?.perLayerQuantization[key] else {
+                    return XCTFail("Audio precision must follow its renamed module")
+                }
+            }
+            XCTAssertThrowsError(
+                try model.prepareCheckpoint(.init(weights: [name: tensor, path: tensor])))
+        }
     }
 
     func testCodecRenamingPreservesPackedWeightsAndLayerPrecision() throws {

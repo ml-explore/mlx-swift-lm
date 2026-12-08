@@ -571,8 +571,9 @@ differences between streaming and batched decoding; use `MLX_ENABLE_TF32=0` when
 comparing numerical results with the full-precision reference.
 
 Download the complete checkpoint, including `audio_tokenizer/config.json` and
-`audio_tokenizer/model.safetensors`. The original BF16 checkpoint is supported;
-no conversion or tokenizer code from the checkpoint runs in the Swift loader.
+`audio_tokenizer/model.safetensors`. The original BF16 checkpoint and LiquidAI's
+`LFM3-Omni-2B-MLX-4bit` and `LFM3-Omni-2B-MLX-8bit` builds are supported.
+No conversion or tokenizer code from the checkpoint runs in the Swift loader.
 Use a tokenizer with the fixes in swift-transformers 1.4.0 or newer. Loading
 validates the tokenizer's LFM3 behavior and modality token IDs.
 
