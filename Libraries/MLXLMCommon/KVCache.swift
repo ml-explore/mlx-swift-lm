@@ -3217,7 +3217,14 @@ public func quantizedScaledDotProductAttention(
     // 4-D mask needs an extra axis to line up `B` with the batch dimension.
     func applyMask(_ maskArray: MLXArray, to scores: MLXArray) -> MLXArray {
         var maskArray = maskArray
-        if nRepeats > 1 && maskArray.ndim == 4 {
+        if nRepeats > 1 && maskArray.ndim >= 3 && maskArray.dim(-3) == nQHeads {
+            // A mask per query head splits its head axis the way the queries do. As in
+            // scaledDotProductAttention, the leading axis of a 3-D mask is the head axis.
+            let headAxis = maskArray.ndim - 3
+            var shape = maskArray.shape
+            shape[headAxis ... headAxis] = [nKVHeads, nRepeats]
+            maskArray = maskArray.reshaped(shape)
+        } else if nRepeats > 1 && maskArray.ndim == 4 {
             maskArray = expandedDimensions(maskArray, axis: -3)
         }
         if maskArray.dtype == .bool {
