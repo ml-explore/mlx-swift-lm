@@ -241,16 +241,12 @@ struct ScriptedToolCallRecoveryTests {
         #expect(try await Self.outcome(of: recoveryCase) == recoveryCase.expected)
     }
 
-    /// PR #707: Qwen3 sometimes opens `<think>` and goes straight to a call without closing
-    /// it. Remove `withKnownIssue` when that fix lands.
     @Test func `a call opening an unclosed reasoning span is dispatched`() async throws {
-        await withKnownIssue("dispatching a call in an unclosed <think> needs #707") {
-            let outcome = try await Self.outcome(
-                of: .init(
-                    name: "unclosed reasoning", edits: [.prefix("<think>\n")], expected: .dispatched
-                ))
-            #expect(outcome == .dispatched)
-        }
+        let outcome = try await Self.outcome(
+            of: .init(
+                name: "unclosed reasoning", edits: [.prefix("<think>\n")], expected: .dispatched
+            ))
+        #expect(outcome == .dispatched)
     }
 
     @Test func `ChatSession dispatches a recovered call and continues the script`() async throws {
