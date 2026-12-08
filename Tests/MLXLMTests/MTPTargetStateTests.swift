@@ -65,4 +65,31 @@ struct MTPTargetStateTests {
         #expect(output == expected)
         #expect(iterator.state?[ropeDeltasKey] != nil)
     }
+
+    @Test("A warm cache resumes with the state saved beside it")
+    func resumesWithSavedState() throws {
+        let (target, drafter) = try hybridQwen35VLM()
+        let parameters = GenerateParameters(maxTokens: 4, temperature: 0)
+        let cache = try target.newCache(parameters: parameters)
+        var first = try TokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), model: target, cache: cache,
+            parameters: parameters)
+        while first.next() != nil {}
+        let state = try #require(first.state)
+        let suffix = LMInput(tokens: MLXArray([Int32(4), 5]))
+
+        var plain = try TokenIterator(
+            input: suffix, model: target, cache: cache.map { $0.copy() }, state: state,
+            parameters: parameters)
+        let expected = Array(AnyIterator { plain.next() })
+
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: suffix, mainModel: target, drafter: drafter,
+            mainCache: cache.map { $0.copy() }, mainState: state, parameters: parameters,
+            blockSize: 2)
+        let output = Array(AnyIterator { iterator.next() })
+
+        #expect(output == expected)
+        #expect(iterator.state?[ropeDeltasKey] != nil)
+    }
 }

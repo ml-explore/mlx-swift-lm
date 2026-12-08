@@ -191,6 +191,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainModel: any LanguageModel,
         drafter: any MTPDrafterModel,
         mainCache: [KVCache]? = nil,
+        mainState: LMOutput.State? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
         components: GenerationComponents = .init()
@@ -204,6 +205,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafter: drafter,
             mainCacheStorage: KVCacheStorage(
                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
+            mainState: mainState,
             parameters: parameters,
             blockSize: blockSize,
             components: components)
