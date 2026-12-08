@@ -4,15 +4,15 @@ import Foundation
 import MLXLMCommon
 
 /// Renders a tool call as the text a model family emits, so the library's parser for that
-/// ``ToolCallFormat`` reads it back.
+/// `ToolCallFormat` reads it back.
 ///
 /// Keys are sorted and values are canonical JSON, so the same call always renders the same
 /// text. Templates use this for `tool_calls` in history, and transcripts use it for the
 /// scripted call, so the history `ChatSession` renders matches the tokens the model emitted.
 ///
-/// Supported: ``ToolCallFormat/json``, ``ToolCallFormat/xmlFunction``,
-/// ``ToolCallFormat/qwen35`` (rendered as `xmlFunction`), ``ToolCallFormat/gemma4``, and
-/// ``ToolCallFormat/mistral``.
+/// Supported: `ToolCallFormat.json`, `ToolCallFormat.xmlFunction`,
+/// `ToolCallFormat.qwen35` (rendered as `xmlFunction`), `ToolCallFormat.gemma4`, and
+/// `ToolCallFormat.mistral`.
 /// Protocol formats such as Harmony need their own template, not a renderer.
 public struct ScriptedToolCallRenderer: Sendable, Equatable {
     public let format: ToolCallFormat

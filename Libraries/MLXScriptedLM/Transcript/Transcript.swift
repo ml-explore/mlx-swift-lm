@@ -323,7 +323,8 @@ public struct Transcript: Sendable, Equatable, Codable {
     /// edited, and encoded whole. `ChatSession` records what it parsed, so the history it
     /// renders differs from what was emitted, as it does with real models.
     ///
-    /// - Parameter messageGenerator: must be the input processor's, so the script matches
+    /// - Parameter tokenizer: tokenizer to use
+    /// - Parameter generator: must be the input processor's, so the script matches
     ///   the history it renders. Each turn goes through `generate(from:)`, as the processor's
     ///   input does.
     public func scripts(
