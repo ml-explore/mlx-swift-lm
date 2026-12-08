@@ -180,7 +180,10 @@ extension RGB8Image {
                 // infinity and huge values.
                 bytes = clip(round(floats * scale), min: 0, max: 255).asType(.uint8)
             default:
-                bytes = clip(array, min: 0, max: 255).asType(.uint8)
+                // Array bounds promote the type. A scalar bound takes the array's, and an int8
+                // array traps on 255.
+                bytes = clip(array, min: MLXArray(Int32(0)), max: MLXArray(Int32(255)))
+                    .asType(.uint8)
             }
             // `asArray` copies a strided array element by element.
             return contiguous(bytes).asArray(UInt8.self)
