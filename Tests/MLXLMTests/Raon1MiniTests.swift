@@ -311,6 +311,30 @@ struct Raon1MiniTests {
         mutating func didSample(token: MLXArray) { sampled += 1 }
     }
 
+    @Test("An affine token table is file-backed with the same logits; an nvfp4 one stays")
+    func untiedTokenTableIsFileBacked() throws {
+        let tokens = MLXArray((0 ..< 6).map { Int32(($0 * 7 + 3) % 64) })[.newAxis]
+        for mode in [QuantizationMode.affine, .nvfp4] {
+            let resident = try Self.preparedModel()
+            let backed = try Self.preparedModel()
+            let groupSize = mode == .affine ? 64 : 16
+            for model in [resident, backed] {
+                quantize(model: model.model, groupSize: groupSize, bits: 4, mode: mode) { path, _ in
+                    path == "embed_tokens"
+                }
+            }
+            #expect(backed.inputOnlyEmbeddings.count == 1)
+            #expect(backed.inputOnlyEmbeddings.first === backed.model.embedTokens)
+            let count = try prepareEmbeddingStorage(
+                in: backed, directory: FileManager.default.temporaryDirectory)
+            #expect(count == (mode == .affine ? 1 : 0))
+            #expect((backed.model.embedTokens is FileBackedQuantizedEmbedding) == (mode == .affine))
+            let expected = resident(tokens, cache: try resident.newCache(parameters: nil))
+            let actual = backed(tokens, cache: try backed.newCache(parameters: nil))
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
     @Test("Token-by-token decode reproduces the logits of one prompt pass")
     func decodeMatchesPrompt() throws {
         let model = try Self.preparedModel()
