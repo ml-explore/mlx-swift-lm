@@ -1773,7 +1773,8 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
             return result
         }
 
-        let inputIds = input.text.tokens
+        let tokens = input.text.tokens
+        let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
         let textEmbeds = languageModel.model.embedTokens(inputIds)
         let (visionHidden, deepstackOutputs) = visionModel(pixelValues, gridTHW: framesList)
         let mergeSize = config.visionConfiguration.spatialMergeSize
@@ -1836,7 +1837,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let inputIds = input.text.tokens
         // Text-only follow-up processors may return rank-1 tokens. The language
         // model and continuation slicers require [batch, sequence], so normalize
-        // before choosing a warm path rather than falling through and trapping.
+        // before either path.
         let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
         let cacheOffset = cache.first?.offset ?? 0
         // Resolved before the routing decision so a warm cache fails closed on either path.
@@ -1859,7 +1860,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         // `state` is forwarded so a warm text continuation that did not take the
         // windowed path above still anchors at the cache offset rather than zero.
         let languageOutput = languageModel(
-            inputIds,
+            inputIds2D,
             cache: typedCache,
             state: state,
             inputEmbeddings: vision.inputEmbeddings,

@@ -180,7 +180,10 @@ extension RGB8Image {
                 // infinity and huge values.
                 bytes = clip(round(floats * scale), min: 0, max: 255).asType(.uint8)
             default:
-                bytes = clip(array, min: 0, max: 255).asType(.uint8)
+                // Array bounds promote the type. A scalar bound takes the array's, and an int8
+                // array traps on 255.
+                bytes = clip(array, min: MLXArray(Int32(0)), max: MLXArray(Int32(255)))
+                    .asType(.uint8)
             }
             // `asArray` copies a strided array element by element.
             return contiguous(bytes).asArray(UInt8.self)
@@ -463,11 +466,16 @@ struct OrientedImage: Sendable {
     init(contentsOf url: URL) throws {
         let data: Data
         if url.scheme?.lowercased() == "data" {
-            // `load_image` decodes everything after the first comma as base64.
+            // `load_image` decodes everything after the first comma as base64. The URL may
+            // percent-encode it: `URL(string:)` encodes line breaks, for one.
             let text = url.absoluteString
-            guard let comma = text.firstIndex(of: ","),
+            guard let comma = text.firstIndex(of: ",") else {
+                throw VLMError.imageProcessingFailure("invalid data URL")
+            }
+            let encoded = text[text.index(after: comma)...]
+            guard
                 let decoded = Data(
-                    base64Encoded: String(text[text.index(after: comma)...]),
+                    base64Encoded: encoded.removingPercentEncoding ?? String(encoded),
                     options: .ignoreUnknownCharacters)
             else {
                 throw VLMError.imageProcessingFailure("invalid data URL")
@@ -482,6 +490,21 @@ struct OrientedImage: Sendable {
             }
         }
         self = try OrientedImage(encoded: data)
+    }
+
+    /// The bytes of an http(s) image, fetched with `URLSession` so that cancelling the task stops
+    /// the download. Nil for other images, which `init(_:)` reads.
+    static func remoteData(_ image: UserInput.Image) async throws -> Data? {
+        guard case .url(let url) = image.source,
+            let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return nil }
+        do {
+            return try await URLSession.shared.data(from: url).0
+        } catch {
+            try Task.checkCancellation()
+            throw VLMError.imageProcessingFailure(
+                "\(url.absoluteString): \(error.localizedDescription)")
+        }
     }
 
     /// Decodes the first frame of encoded image bytes and reads its EXIF orientation. RGB JPEG
