@@ -15,9 +15,9 @@ It is available as a library so that downstream consumers
 can make use of it as well.
 
 Status: Tokenizers are built and integrated into the local tests.
-Scripted models follow plain-text transcripts.
+Scripted models follow transcripts with text and tool calls.
 
-Planned: tool calls and reasoning in transcripts, and speculative
+Planned: reasoning in transcripts, Harmony tool calls, and speculative
 decoding scenarios.
 
 ## Pieces
@@ -40,14 +40,22 @@ decoding scenarios.
   the vocabulary, so scenarios list only their own text.
 - `MinimalChatTemplate` — one marker per role (`<|user|>` … `<|end|>`). Not a
   real family; the default, for mechanics tests where readability matters.
+  Give it a `toolCallFormat` to render tool calls as that format's wire text.
+- `ScriptedToolCallRenderer` — renders a tool call as `json`, `xmlFunction`,
+  `qwen35`, `gemma4`, or `mistral` wire text that the library's parser reads
+  back.
 - `ChatMLTemplate` — plain ChatML (`<|im_start|>user\n` … `<|im_end|>`). Tools
   and tool calls throw `unsupported` until family variants arrive.
 
 ### Scripted Models
 
-- `Transcript` — the conversation: system, user, and assistant turns. Write
-  it as an array or load it from JSON. Each assistant turn ends with EOS
-  unless its terminator is `none`.
+- `Transcript` — the conversation: system, user, assistant, and tool turns.
+  Write it as an array or load it from JSON. Each assistant turn ends with EOS
+  unless its terminator is `none`. Tool calls are structured; the template's
+  format decides their text, so one transcript runs against every format.
+  Each tool turn is the result for the next unanswered call. An assistant
+  turn can write its calls in another `dialect` and apply `edits` to its text,
+  to script the broken output real models produce (see below).
 - `ScriptedLogitsModel` — wraps a small random-weight model and raises the
   scripted token above each logits row's maximum. The wrapped model does the
   real cache and prefill work, and samplers still see a full distribution.
@@ -57,7 +65,9 @@ decoding scenarios.
   after the template's generation prompt, and the script is indexed by
   position from there. The prompt's last user message picks the turn, so a
   turn that `ChatSession` drops (empty, cancelled) does not replay. After the
-  script, stop tokens and the turn marker are blocked until the turn ends. A
+  script, stop tokens, the turn marker, and `blockedTokens` are blocked until
+  the turn ends. `ScriptedScenario` blocks the tool call tags and its
+  `specials`, so a parser never sees an unscripted call. A
   turn past the end of the transcript emits EOS at once.
 - `TranscriptKVCache` — the tokens the model has processed, kept as the last
   cache entry. Generation trims and copies it with the rest of the cache, so
@@ -68,7 +78,13 @@ decoding scenarios.
   wrappers that change one behavior. Its parameters are the wrapped model's,
   under the same keys, so weights load and quantize through it.
 - `ScriptedScenario` — builds the tokenizer, model, and `ModelContext` from a
-  transcript. You supply the wrapped model, sized to the vocabulary.
+  transcript. You supply the wrapped model, sized to the vocabulary. With tool
+  calls it also supplies `tools` (inferred from the calls) and a
+  `toolDispatcher`, and sets the configuration's `toolCallFormat`.
+- `ScriptedToolDispatcher` — answers tool calls from the transcript in order
+  and records them. A call that differs from the script still gets the
+  scripted result but is listed in `mismatches`; `isComplete` checks that
+  every result was used and every call matched.
 
 ## Example
 
@@ -98,6 +114,60 @@ let session = ChatSession(scenario.context)
 let reply = try await session.respond(to: "hello")  // "hi there"
 ```
 
+```swift
+let scenario = try ScriptedScenario(
+    transcript: Transcript([
+        .user("What time is it?"),
+        .assistant(toolCalls: [Transcript.call("time", ["when": "now"])]),
+        .tool("11:35am 11/1/2026"),
+        .assistant("It is 11:35am."),
+    ]),
+    template: MinimalChatTemplate(toolCallFormat: .xmlFunction)
+) { Gemma3TextModel(.smallConfiguration(vocabularySize: $0)) }
+
+let session = scenario.chatSession()
+let reply = try await session.respond(to: "What time is it?")  // "It is 11:35am."
+#expect(scenario.toolDispatcher.isComplete)
+```
+
+## Damaged output
+
+Real models drift to other dialects, leave tags open, and get cut off. An
+assistant turn's `toolCalls` say what the test expects; `dialect` and `edits`
+change what the model writes. Edits apply in order to the turn's text (its
+`text`, then the rendered calls, without EOS).
+
+```swift
+// Qwen3 opening <think> and going straight to a call (PR #707)
+.assistant(toolCalls: [call], edits: [.prefix("<think>\n")])
+```
+
+| To test | Turn |
+|---|---|
+| Alternate dialect | `dialect: .gemma4` (or `.mistral`, `.xmlFunction`) |
+| Missing close tag | `edits: [.remove("</tool_call>")]` |
+| Cut off mid-call | `edits: [.truncateAfter("\"when\":")]` |
+| Malformed payload | `edits: [.replace("\"now\"", with: "now")]` |
+| Call inside reasoning | `edits: [.prefix("<think>\n"), .suffix("\n</think>")]` |
+| Call inside a code fence | `` edits: [.prefix("```\n"), .suffix("\n```")] `` |
+| Markerless `name[ARGS]{...}` | `dialect: .mistral, edits: [.remove("[TOOL_CALLS]")]` |
+| Bare JSON | `edits: [.remove("<tool_call>\n"), .remove("\n</tool_call>")]` |
+| Anything else | `edits: [.rewrite("...")]` |
+
+In a JSON transcript, `dialect` is the format's raw value, not its Swift name:
+`"json"`, `"xml_function"`, `"qwen3_5"`, `"gemma4"`, or `"mistral"`.
+
+For an undeclared tool, pass `tools:` to the scenario without it. Set the
+recovery and validation policies with `GenerateParameters.toolCallPolicy`. Pass
+`specials: ["<think>", "</think>"]` to make reasoning markers single tokens, as
+real tokenizers do; make a template's tool tags multi-token with
+`nonAtomicMarkers` to move the token boundaries.
+
+`ChatSession` records the call it parsed, so the history it renders next
+differs from what the model emitted, as it does with real models. Turn tracking
+still works, but the cache is reused only up to the difference, and
+`ForwardCallLog.inputMismatches` may report it.
+
 ## Implementation Notes
 
 - Words longer than `maxPieceLength` (default 4 bytes) are always multi-token.
@@ -108,3 +178,6 @@ let reply = try await session.respond(to: "hello")  // "hi there"
 - The end-of-turn marker (`<|end|>`, `<|im_end|>`) is the default EOS. So a
   turn's prompt plus its generated tokens is a prefix of the next turn's
   rendering.
+- An assistant turn's script is the template's rendering of that turn, so the
+  history `ChatSession` renders after a tool call matches the tokens the model
+  emitted, and the restart reuses the cache.

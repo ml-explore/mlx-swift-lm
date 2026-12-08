@@ -18,11 +18,14 @@ provides pieces you control instead.
 - term ``ScriptedChatTemplate``: The chat template protocol. ``MinimalChatTemplate``
   keeps prompts short and readable; ``ChatMLTemplate`` renders plain ChatML.
 - term ``Transcript``: The conversation to script, written in code or loaded from JSON.
+  Assistant turns can include tool calls, written in another dialect or damaged with
+  ``Transcript/Edit``s to test recovery.
 - term ``ScriptedLogitsModel``: Wraps a small random-weight model and boosts the scripted
   token in its logits, so generation follows the transcript while the cache, samplers, and
   processors stay real.
 - term ``ScriptedScenario``: Builds the tokenizer, model, and `ModelContext` from a
-  transcript.
+  transcript. With tool calls it also supplies the tool specs and a
+  ``ScriptedToolDispatcher`` that answers from the transcript.
 
 ```swift
 import MLXScriptedLM
@@ -49,11 +52,15 @@ let prompt = try tokenizer.applyChatTemplate(
 - ``ChatMLTemplate``
 - ``ScriptedTemplateMessage``
 - ``ScriptedTemplateError``
+- ``ScriptedToolCallRenderer``
 
 ### Scripted Models
 
 - ``ScriptedScenario``
 - ``Transcript``
+- ``TranscriptError``
+- ``Transcript/Edit``
+- ``ScriptedToolDispatcher``
 - ``ScriptedLogitsModel``
 - ``TurnScripts``
 - ``ForwardCallLog``
