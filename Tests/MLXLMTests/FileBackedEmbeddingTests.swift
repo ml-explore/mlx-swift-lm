@@ -841,7 +841,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
         let url = directory.appendingPathComponent("model.safetensors")
         let source = PrefixedModel(embedding(), head: embedding())
         try saveCheckpoint(source, url: url, prefix: "language_model.")
-        for change in ["none", "value", "file"] {
+        for change in ["none", "value", "in place", "file"] {
             let model = PrefixedModel(embedding(), head: embedding())
             let storage = try XCTUnwrap(
                 CheckpointTensorStorage(model: model, policy: .backed, urls: [url]))
@@ -854,6 +854,9 @@ final class FileBackedEmbeddingTests: XCTestCase {
                 prepared.weights["embedding.scales"] =
                     try XCTUnwrap(
                         prepared.weights["embedding.scales"]) + 0
+            case "in place":
+                var scales = try XCTUnwrap(prepared.weights["embedding.scales"])
+                scales *= 2
             case "file":
                 let handle = try FileHandle(forWritingTo: url)
                 try handle.seekToEnd()
@@ -864,10 +867,15 @@ final class FileBackedEmbeddingTests: XCTestCase {
             let backed = storage.backTables(in: prepared, of: model)
             for name in ["weight", "scales", "biases"] {
                 let table = try XCTUnwrap(backed.weights["embedding.\(name)"])
-                let unchanged = change == "none" || (change == "value" && name != "scales")
+                let unchanged = change == "none" || (change != "file" && name != "scales")
                 XCTAssertEqual(storage.array(matching: table) != nil, unchanged, change + name)
                 let head = try XCTUnwrap(backed.weights["head.\(name)"])
                 XCTAssertNil(storage.array(matching: head))
+            }
+            if change == "in place" {
+                assertIdentical(
+                    try XCTUnwrap(backed.weights["embedding.scales"]),
+                    try XCTUnwrap(source.embedding as? QuantizedEmbedding).scales * 2)
             }
         }
     }
