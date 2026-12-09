@@ -116,6 +116,46 @@ final class Qwen4ExpTests: XCTestCase {
             ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
     }
 
+    func testLayerTypesNeedANonzeroInterval() throws {
+        let zero = try configurationData {
+            $0.removeValue(forKey: "layer_types")
+            $0["full_attention_interval"] = 0
+        }
+        XCTAssertThrowsError(
+            try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: zero)
+        ) { error in
+            guard case DecodingError.dataCorrupted(let context) = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+            XCTAssertEqual(context.codingPath.last?.stringValue, "full_attention_interval")
+        }
+        for layers in [0, -1] {
+            let data = try configurationData {
+                $0.removeValue(forKey: "layer_types")
+                $0["num_hidden_layers"] = layers
+            }
+            XCTAssertThrowsError(
+                try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data)
+            ) { error in
+                guard case DecodingError.dataCorrupted(let context) = error else {
+                    return XCTFail("unexpected error \(error)")
+                }
+                XCTAssertEqual(context.codingPath.last?.stringValue, "num_hidden_layers")
+            }
+        }
+        // A negative interval loaded before the check and still gives its magnitude's layers.
+        for interval in [4, -4] {
+            let data = try configurationData {
+                $0.removeValue(forKey: "layer_types")
+                $0["full_attention_interval"] = interval
+            }
+            let text = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data).text
+            XCTAssertEqual(
+                text.layerTypes,
+                ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
+        }
+    }
+
     func testReleasedConfigurationDecodes() throws {
         // Qwen/Qwen3.8-Flash-Next config.json; `layer_types` repeats 3 linear + 1 full.
         let layerTypes: [String] = Array(
