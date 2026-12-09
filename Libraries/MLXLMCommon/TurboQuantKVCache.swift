@@ -649,6 +649,17 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed)
         cache.state = state
         cache.metaState = metaState
+        // The metadata has no group size; the stored keys give it. Eight-bit keys pack
+        // four values into each 32-bit word.
+        if let words = cache.affKeyW, let scales = cache.affKeyScales {
+            let packed = words.dim(-1) * 4
+            guard scales.dim(-1) > 0, packed % scales.dim(-1) == 0,
+                [32, 64, 128].contains(packed / scales.dim(-1))
+            else {
+                throw KVCacheError(message: "Corrupt TurboQuantKVCache: key group size")
+            }
+            cache.keyGroupSize = packed / scales.dim(-1)
+        }
         return cache
     }
 
