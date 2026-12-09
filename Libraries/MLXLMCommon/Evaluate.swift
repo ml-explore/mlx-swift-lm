@@ -580,7 +580,7 @@ public struct TopPSampler: LogitDistributionSampler {
 
     public func sample(logits: MLXArray) -> MLXArray {
         var logits = logits
-        if logits.dtype == .bfloat16 {
+        if logits.dtype == .bfloat16 || logits.dtype == .float16 {
             logits = logits.asType(.float32)
         }
 
@@ -963,7 +963,7 @@ private struct LogProbabilityDistribution {
 
     init(logits: MLXArray) {
         var logits = logits
-        if logits.dtype == .bfloat16 {
+        if logits.dtype == .bfloat16 || logits.dtype == .float16 {
             logits = logits.asType(.float32)
         }
         self.values = logSoftmax(logits)
