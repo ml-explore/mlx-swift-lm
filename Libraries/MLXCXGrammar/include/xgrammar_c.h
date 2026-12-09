@@ -348,12 +348,11 @@ XGStatus xg_matcher_accept_token(XGMatcher *matcher, int32_t token_id);
  * the matcher to the state it held before those commits. Accepts a
  * zero argument as a no-op.
  *
- * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. xgrammar
- * tracks a bounded rollback history sized by the `max_rollback_tokens`
- * construction argument (currently inherited as unlimited at
- * compile_grammar time); rolling back more than the history supports
- * throws an xgrammar internal error which surfaces here as
- * XG_ERR_INTERNAL with `xg_last_error_message()` populated.
+ * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. The matcher
+ * keeps the whole history (`max_rollback_tokens` is unused since v0.2.9);
+ * rolling back more tokens than were accepted throws an xgrammar internal
+ * error which surfaces here as XG_ERR_INTERNAL with
+ * `xg_last_error_message()` populated.
  *
  * Return codes:
  *   XG_OK              -- matcher state rewound `num_tokens` steps.

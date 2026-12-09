@@ -39,11 +39,10 @@ extension ModelLoadingSuite.ForkIndependenceTests {
         "fork of a matcher diverges from parent on independent commits",
         .disabled(
             """
-            xgrammar matcher Fork()/clone() requires xgrammar >= v0.1.33; the vendored \
-            version (v0.1.30) does not provide it. Production does not depend on it: \
+            Matcher clone() requires the shim to expose GrammarMatcher::Fork(), and \
+            xg_matcher_fork currently returns an error. Production does not depend on it: \
             makeConstraint() reuses compiled grammars through freshMatcher(), which \
-            needs no Fork(). Re-enable if the vendored xgrammar is bumped to a version \
-            with Fork().
+            needs no Fork(). Re-enable when xg_matcher_fork calls GrammarMatcher::Fork().
             """))
     func testForkDiverges() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
