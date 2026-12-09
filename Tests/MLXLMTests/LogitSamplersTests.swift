@@ -9,6 +9,7 @@ import XCTest
 @testable import MLXLMCommon
 
 final class LogitSamplersTests: XCTestCase {
+
     // MARK: - DRY
 
     /// After `a b c c b c y a b c`, `c` extends `a b c`, `y` extends `b c` and `b` extends `c`.
@@ -413,6 +414,18 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(try biased(["a": 1, "b": .nan]), [1, 0])
     }
 
+    /// Top-n-sigma measures the tokens the model can emit, so a suppressed token can't leave
+    /// every other token below the cutoff.
+    func testTopNSigmaIgnoresSuppressedTokens() throws {
+        let model = SuppressingModel(suppressedTokenIds: [0])
+        let components = GenerationComponents().appendingTopNSigma(1)
+        var processor = try XCTUnwrap(
+            components.logitProcessor(parameters: GenerateParameters(), model: model))
+        processor.prompt(MLXArray([Int32(1)]))
+        let logits = processor.process(logits: MLXArray([10, 0, 0] as [Float]).reshaped(1, 3))
+        XCTAssertEqual(logits.asArray(Float.self), [-.infinity, 0, 0])
+    }
+
     // MARK: - Through TokenIterator
 
     private func tinyModel() -> Gemma3TextModel {
@@ -517,6 +530,30 @@ final class LogitSamplersTests: XCTestCase {
         let logits = processor.process(logits: MLX.zeros([1, 4])).asArray(Float.self)
         XCTAssertEqual(logits[0], -0.5 * 1.75, accuracy: 1e-6)
     }
+
+    // MARK: - Generation components
+
+    /// Samplers that are off add nothing; the rest run in the order they were added.
+    func testComponentsAddOnlyTheSamplersThatAreOn() throws {
+        let off = try GenerationComponents()
+            .appendingLogitBias([:])
+            .appendingDRY(.init(multiplier: 0), tokenizer: WordTokenizer(words: []))
+            .appendingXTC(probability: 0)
+            .appendingTopNSigma(-1)
+        XCTAssertNil(off.logitProcessor(parameters: GenerateParameters()))
+
+        let on = GenerationComponents()
+            .appendingLogitBias([0: -.infinity])
+            .appendingTopNSigma(1)
+        var processor = try XCTUnwrap(on.logitProcessor(parameters: GenerateParameters()))
+        processor.prompt(MLXArray([Int32(1)]))
+        // The ban runs first, so token 0 doesn't count toward the deviation. With top-n-sigma
+        // first, the cutoff would remove token 4 too.
+        let logits = MLXArray([20, 0, 1, 2, 10] as [Float]).reshaped(1, 5)
+        XCTAssertEqual(
+            processor.process(logits: logits).asArray(Float.self),
+            [-.infinity, -.infinity, -.infinity, -.infinity, 10])
+    }
 }
 
 /// A tokenizer with one token per word.
@@ -545,7 +582,6 @@ private struct WordTokenizer: Tokenizer {
     ) throws -> [Int] { [] }
 }
 
-
 /// A small seeded generator for random test sequences.
 private struct SplitMix64 {
     var state: UInt64
@@ -560,7 +596,6 @@ private struct SplitMix64 {
         return z ^ (z >> 31)
     }
 }
-
 
 /// Encodes every text as token 0, so biases of different strings meet on one token.
 private struct MergingTokenizer: Tokenizer {
@@ -578,3 +613,27 @@ private struct MergingTokenizer: Tokenizer {
     ) throws -> [Int] { [] }
 }
 
+/// A model that only declares suppressed tokens.
+private final class SuppressingModel: Module, LanguageModel, KVCacheDimensionProvider,
+    SuppressedTokensProviding
+{
+    var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
+    var suppressedTokenIds: Set<Int>
+
+    init(suppressedTokenIds: Set<Int>) {
+        self.suppressedTokenIds = suppressedTokenIds
+        super.init()
+    }
+
+    func prepare(
+        _ input: LMInput, cache _: [KVCache], state _: LMOutput.State?,
+        prefill _: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        MLXArray.zeros([1, inputs.dim(-1), 3])
+    }
+}
