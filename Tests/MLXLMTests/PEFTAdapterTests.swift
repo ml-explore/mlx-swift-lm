@@ -51,4 +51,163 @@ struct PEFTAdapterTests {
 
         #expect(adapter.configuration.loraParameters.scale == 2)
     }
+
+    @Test(arguments: [
+        ", \"modules_to_save\": [\"lm_head\"]",
+        ", \"rank_pattern\": {\"q_proj\": 8}",
+        ", \"alpha_pattern\": {\"q_proj\": 16}",
+        ", \"lora_bias\": true",
+        ", \"alora_invocation_tokens\": [42, 43]",
+    ])
+    func settingsTheContainerCannotHoldAreRejected(extra: String) throws {
+        let directory = try adapterDirectory(config: config(extra))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    /// Trained biases are refused, but a model without biases saves none and loads.
+    @Test(arguments: ["all", "lora_only"])
+    func biasModesAreRefusedOnlyWithBiasWeights(mode: String) throws {
+        let directory = try adapterDirectory(config: config(", \"bias\": \"\(mode)\""))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try LoRAContainer.fromPEFT(directory: directory)
+
+        let url = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: url)
+        arrays["base_model.model.model.layers.0.q_proj.bias"] = MLXArray.zeros([Self.width])
+        try save(arrays: arrays, url: url)
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    @Test
+    func emptyOptionalSettingsAreAccepted() throws {
+        let directory = try adapterDirectory(
+            config: config(
+                ", \"modules_to_save\": null, \"rank_pattern\": {}, \"alpha_pattern\": {}"
+                    + ", \"lora_bias\": false, \"alora_invocation_tokens\": null"))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        _ = try LoRAContainer.fromPEFT(directory: directory)
+    }
+
+    /// Patterns that repeat the global rank and alpha change nothing.
+    @Test
+    func patternsMatchingTheGlobalSettingsAreAccepted() throws {
+        let directory = try adapterDirectory(
+            config: config(
+                ", \"rank_pattern\": {\"q_proj\": 4}, \"alpha_pattern\": {\"q_proj\": 8},"
+                    + " \"bias\": \"none\""))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory)
+
+        #expect(adapter.configuration.loraParameters.rank == 4)
+        #expect(adapter.configuration.loraParameters.scale == 2)
+    }
+
+    /// A module needs both matrices: the missing one would keep its initial value.
+    @Test(arguments: ["lora_A", "lora_B"])
+    func aModuleWithOneMatrixIsRejected(missing: String) throws {
+        let directory = try adapterDirectory(config: config())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let weightsURL = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: weightsURL)
+        arrays["base_model.model.model.layers.0.q_proj.\(missing).weight"] = nil
+        try save(arrays: arrays, url: weightsURL)
+
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    /// Keys this loader cannot place, such as an embedding's matrices or matrices under an
+    /// adapter name, are refused instead of dropped, as is a file with no LoRA matrix at all.
+    @Test(arguments: [
+        ["embed_tokens.lora_embedding_A", "embed_tokens.lora_embedding_B"],
+        ["layers.0.q_proj.lora_A.default.weight", "layers.0.q_proj.lora_B.default.weight"],
+    ])
+    func loraWeightsTheLoaderCannotPlaceAreRejected(keys: [String]) throws {
+        // The file also holds a valid module, so only the unplaceable keys can fail the load.
+        let directory = try adapterDirectory(config: config())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: url)
+        for key in keys {
+            arrays["base_model.model.model.\(key)"] = MLXArray.zeros([4, Self.width])
+        }
+        try save(arrays: arrays, url: url)
+
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    /// A matrix shaped for another model fails the load, not the first forward pass.
+    @Test
+    func matricesOfTheWrongShapeAreRejected() throws {
+        let directory = try adapterDirectory(config: config())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let weightsURL = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: weightsURL)
+        arrays["base_model.model.model.layers.0.q_proj.lora_A.weight"] = MLXArray.zeros([
+            4, Self.width + 1,
+        ])
+        try save(arrays: arrays, url: weightsURL)
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory)
+        #expect(throws: (any Error).self) {
+            try adapter.load(into: TwoLayerModel())
+        }
+    }
+
+    @Test
+    func layerLimitLoadsOnlyTheLastLayers() throws {
+        let directory = try adapterDirectory(config: config(), layers: [0, 1])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = TwoLayerModel()
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory, numLayers: 1)
+        try adapter.load(into: model)
+
+        #expect(!(model.model.layers[0].qProj is LoRALinear))
+        #expect(model.model.layers[1].qProj is LoRALinear)
+    }
+}
+
+private final class Block: Module {
+    @ModuleInfo(key: "q_proj") var qProj: Linear
+
+    override init() {
+        _qProj.wrappedValue = Linear(8, 8)
+        super.init()
+    }
+}
+
+private final class Backbone: Module {
+    let layers: [Block] = [Block(), Block()]
+}
+
+private final class TwoLayerModel: Module, LanguageModel, LoRAModel, KVCacheDimensionProvider {
+    let model = Backbone()
+
+    let kvHeads: [Int] = []
+    var kvCacheStart: KVCacheStart { .deferred }
+
+    var loraLayers: [Module] { model.layers }
+    var loraDefaultKeys: [String] { ["q_proj"] }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        inputs
+    }
 }

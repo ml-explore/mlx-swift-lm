@@ -22,6 +22,18 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
     /// Whether the scale is `lora_alpha / sqrt(r)` (rank-stabilized LoRA) instead of
     /// `lora_alpha / r`.
     public let useRslora: Bool
+    /// Per-module ranks that differ from `r`.
+    public let rankPattern: [String: Int]
+    /// Per-module alphas that differ from `lora_alpha`.
+    public let alphaPattern: [String: Float]
+    /// Modules trained in full and saved beside the LoRA weights.
+    public let modulesToSave: [String]
+    /// Which biases were trained: `none`, `all` or `lora_only`.
+    public let bias: String
+    /// Whether the B matrices were trained with a bias.
+    public let loraBias: Bool
+    /// The token sequence that switches an activated LoRA (aLoRA) on.
+    public let aloraInvocationTokens: [Int]
 
     enum CodingKeys: String, CodingKey {
         case peftType = "peft_type"
@@ -31,6 +43,12 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         case targetModules = "target_modules"
         case useDora = "use_dora"
         case useRslora = "use_rslora"
+        case rankPattern = "rank_pattern"
+        case alphaPattern = "alpha_pattern"
+        case modulesToSave = "modules_to_save"
+        case bias = "bias"
+        case loraBias = "lora_bias"
+        case aloraInvocationTokens = "alora_invocation_tokens"
     }
 
     public init(from decoder: Decoder) throws {
@@ -48,6 +66,13 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         targetModules = try c.decode([String].self, forKey: .targetModules)
         useDora = try c.decodeIfPresent(Bool.self, forKey: .useDora) ?? false
         useRslora = try c.decodeIfPresent(Bool.self, forKey: .useRslora) ?? false
+        rankPattern = try c.decodeIfPresent([String: Int].self, forKey: .rankPattern) ?? [:]
+        alphaPattern = try c.decodeIfPresent([String: Float].self, forKey: .alphaPattern) ?? [:]
+        modulesToSave = try c.decodeIfPresent([String].self, forKey: .modulesToSave) ?? []
+        bias = try c.decodeIfPresent(String.self, forKey: .bias) ?? "none"
+        loraBias = try c.decodeIfPresent(Bool.self, forKey: .loraBias) ?? false
+        aloraInvocationTokens =
+            try c.decodeIfPresent([Int].self, forKey: .aloraInvocationTokens) ?? []
     }
 
     /// The factor applied to the adapter's output.
@@ -97,7 +122,10 @@ extension LoRAContainer {
     /// - Returns: A ``LoRAContainer`` ready to be loaded into any
     ///   ``LoRAModel``-conforming model.
     /// - Throws: ``ModelAdapterError/unsupportedAdapterType(_:)`` if the
-    ///   adapter is not LORA, or if `use_dora=true` is set.
+    ///   adapter is not LORA, or if it sets `use_dora=true`, a `rank_pattern` or
+    ///   `alpha_pattern` that differs from `r` or `lora_alpha`, `modules_to_save`, trained
+    ///   biases (`bias` other than `none` with bias weights in the file), `lora_bias`, or
+    ///   `alora_invocation_tokens`.
     public static func fromPEFT(directory: URL, numLayers: Int = 1024) throws -> LoRAContainer {
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
@@ -111,9 +139,36 @@ extension LoRAContainer {
             throw ModelAdapterError.unsupportedAdapterType(
                 "PEFT LORA with use_dora=true")
         }
+        // One rank and scale apply to every adapted layer.
+        if peft.rankPattern.values.contains(where: { $0 != peft.r })
+            || peft.alphaPattern.values.contains(where: { $0 != peft.loraAlpha })
+        {
+            throw ModelAdapterError.unsupportedAdapterType(
+                "PEFT LORA with rank_pattern or alpha_pattern")
+        }
+        // Fully trained modules and biases would otherwise be dropped with the other
+        // non-LoRA keys.
+        if !peft.modulesToSave.isEmpty {
+            throw ModelAdapterError.unsupportedAdapterType(
+                "PEFT LORA with modules_to_save")
+        }
+        if peft.loraBias {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with lora_bias=true")
+        }
+        // An activated LoRA is off until its invocation tokens appear; applied as a plain LoRA it
+        // would change every position.
+        if !peft.aloraInvocationTokens.isEmpty {
+            throw ModelAdapterError.unsupportedAdapterType(
+                "PEFT LORA with alora_invocation_tokens")
+        }
+
         let weightsURL = directory.appending(component: "adapter_model.safetensors")
         let raw = try MLX.loadArrays(url: weightsURL)
-        let (renamed, keys) = renamePEFTWeights(raw, targetModules: peft.targetModules)
+        // A model without biases in the adapted layers saves none, and then nothing is lost.
+        if peft.bias != "none", raw.keys.contains(where: { $0.hasSuffix(".bias") }) {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with bias=\(peft.bias)")
+        }
+        let (renamed, keys) = try renamePEFTWeights(raw, targetModules: peft.targetModules)
 
         let configuration = LoRAConfiguration(
             numLayers: numLayers,
@@ -130,9 +185,11 @@ extension LoRAContainer {
     /// Returns (renamed_weights, mlx_target_keys).
     private static func renamePEFTWeights(
         _ raw: [String: MLXArray], targetModules: [String]
-    ) -> ([String: MLXArray], [String]) {
+    ) throws -> ([String: MLXArray], [String]) {
         var renamed: [String: MLXArray] = [:]
         var seenTargetKeys = Set<String>()
+        var modulesWithA = Set<String>()
+        var modulesWithB = Set<String>()
 
         for (key, tensor) in raw {
             // Drop the leading "base_model.model." prefix that PEFT injects.
@@ -146,12 +203,17 @@ extension LoRAContainer {
             if k.hasSuffix(".lora_A.weight") {
                 suffix = ".lora_A.weight"
                 mlxParam = ".lora_a"
+                modulesWithA.insert(String(k.dropLast(suffix.count)))
             } else if k.hasSuffix(".lora_B.weight") {
                 suffix = ".lora_B.weight"
                 mlxParam = ".lora_b"
+                modulesWithB.insert(String(k.dropLast(suffix.count)))
+            } else if k.contains("lora_") {
+                // An embedding's lora_embedding_A, or a key with an adapter name such as
+                // lora_A.default.weight, holds deltas this loader would drop.
+                throw ModelAdapterError.unsupportedAdapterType("PEFT LORA weight \(key)")
             } else {
-                // Unknown key — skip rather than fail loudly so PEFT exports
-                // with extra bookkeeping tensors still load.
+                // Other bookkeeping tensors hold no LoRA weights.
                 continue
             }
 
@@ -168,6 +230,16 @@ extension LoRAContainer {
             // PEFT stores lora_A as [r, in] and lora_B as [out, r]. MLX wants
             // lora_a as [in, r] and lora_b as [r, out]. Transpose both.
             renamed[modulePath + mlxParam] = tensor.transposed()
+        }
+
+        guard !renamed.isEmpty else {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA without lora_A or lora_B")
+        }
+
+        // A missing matrix would keep its initial value in the model.
+        if let incomplete = modulesWithA.symmetricDifference(modulesWithB).sorted().first {
+            throw ModelAdapterError.unsupportedAdapterType(
+                "PEFT LORA module \(incomplete) without both lora_A and lora_B")
         }
 
         // Sort for determinism in tests.

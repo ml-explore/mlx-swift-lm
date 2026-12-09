@@ -179,6 +179,8 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     /// training or evaluation mode. Models placed in a ``ModelContext`` are in
     /// evaluation mode by default.
     ///
+    /// Adapter weights for layers before the last `numLayers` are not loaded.
+    ///
     /// - Throws: ``ModelAdapterError/unsupportedLayer(key:type:)`` if a targeted layer is a
     ///   `Linear` subclass the adapters cannot reproduce. The model is unchanged in that case.
     public func load(into model: LanguageModel) throws {
@@ -190,11 +192,13 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
+        let loadable = adapterParameters(
+            parameters, excluding: lora.loraLayers.dropLast(configuration.numLayers), of: model)
         apply(adapters, to: model)
 
         try model.update(
-            parameters: parameters,
-            verify: .noUnusedKeys
+            parameters: loadable,
+            verify: [.noUnusedKeys, .shapeMismatch]
         )
     }
 
@@ -277,6 +281,19 @@ private func replacements<T>(
         }
         return children.isEmpty ? nil : (layer, children)
     }
+}
+
+/// `parameters` without the weights under `layers`, which get no adapters.
+private func adapterParameters(
+    _ parameters: ModuleParameters, excluding layers: some Collection<Module>, of model: Module
+) -> ModuleParameters {
+    guard !layers.isEmpty else { return parameters }
+    let excluded = Set(layers.map(ObjectIdentifier.init))
+    let prefixes = model.namedModules().compactMap { path, module in
+        excluded.contains(ObjectIdentifier(module)) ? path + "." : nil
+    }
+    return .unflattened(
+        parameters.flattened().filter { key, _ in !prefixes.contains { key.hasPrefix($0) } })
 }
 
 /// Applies `replacements` to the model's layers.
