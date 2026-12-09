@@ -77,6 +77,129 @@ public struct TopNSigmaProcessor: LogitProcessor, Sendable {
     }
 }
 
+/// An error in sampler settings.
+public enum LogitSamplerError: Error, Equatable {
+    /// The XTC probability isn't in `0 ... 1`.
+    case invalidXTCProbability(Float)
+    /// The XTC threshold isn't in `0 ... 0.5`.
+    case invalidXTCThreshold(Float)
+}
+
+/// Removes the most likely tokens at random steps, making text less predictable.
+///
+/// With chance `probability`, the processor removes every token more likely than `threshold`
+/// except the least likely of them, so one good choice always remains. Special tokens, such as
+/// the end of text, are never removed. This matches `apply_xtc` in mlx-lm.
+///
+/// The chance is drawn on the CPU from a seeded generator, so a step that doesn't apply XTC
+/// skips its work on the GPU. The processor runs before the sampler: without top-p and min-p it
+/// sees the same probabilities as the mlx-lm sampler chain. Unlike mlx-lm, which skips XTC at
+/// temperature 0, it also runs before greedy sampling.
+public struct XTCProcessor: LogitProcessor, Sendable {
+    let probability: Float
+    let threshold: Float
+    let specialTokens: [Int32]
+    var random: RandomNumbers
+
+    /// Creates a processor that removes the top choices at random steps.
+    ///
+    /// - Parameters:
+    ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
+    ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
+    ///   - specialTokens: Tokens that are never removed, usually from
+    ///     ``specialTokens(of:)``.
+    ///   - seed: A seed for repeatable results.
+    public init(
+        probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
+    ) throws {
+        try Self.validate(probability: probability, threshold: threshold)
+        self.probability = probability
+        self.threshold = threshold
+        self.specialTokens = specialTokens.compactMap { Int32(exactly: $0) }.filter { $0 >= 0 }
+        random = RandomNumbers(seed: seed ?? UInt64.random(in: 0 ... UInt64.max))
+    }
+
+    static func validate(probability: Float, threshold: Float) throws {
+        guard (0 ... 1).contains(probability) else {
+            throw LogitSamplerError.invalidXTCProbability(probability)
+        }
+        guard (0 ... 0.5).contains(threshold) else {
+            throw LogitSamplerError.invalidXTCThreshold(threshold)
+        }
+    }
+
+    /// Returns the newline and end-of-text tokens, which XTC shouldn't remove.
+    ///
+    /// Only the tokenizer's own end-of-text token is known here. Models that stop on several
+    /// tokens, such as an end-of-turn token, need the ``ModelContext`` overload.
+    public static func specialTokens(of tokenizer: any Tokenizer) -> [Int] {
+        tokenizer.encode(text: "\n", addSpecialTokens: false)
+            + [tokenizer.eosTokenId].compactMap { $0 }
+    }
+
+    /// Returns the newline token and every token that ends generation for the model, which
+    /// XTC shouldn't remove. This matches `apply_xtc`, which keeps all of the tokenizer's
+    /// `eos_token_ids`.
+    public static func specialTokens(of context: ModelContext) -> [Int] {
+        specialTokens(of: context.tokenizer, configuration: context.configuration)
+    }
+
+    /// Returns the newline token and the tokens that end generation under `configuration`:
+    /// the tokenizer's end-of-text token, `eosTokenIds` and `extraEOSTokens`.
+    public static func specialTokens(
+        of tokenizer: any Tokenizer, configuration: ModelConfiguration
+    ) -> [Int] {
+        var stopTokens = configuration.eosTokenIds
+        for token in configuration.extraEOSTokens {
+            if let id = tokenizer.convertTokenToId(token) {
+                stopTokens.insert(id)
+            }
+        }
+        return specialTokens(of: tokenizer) + stopTokens.sorted()
+    }
+
+    public mutating func prompt(_ prompt: MLXArray) {}
+
+    public mutating func didSample(token: MLXArray) {
+        // `process(logits:)` can't mutate, so draw for the next step here.
+        random.next()
+    }
+
+    public func process(logits: MLXArray) -> MLXArray {
+        let rows = logits.ndim > 1 ? logits.dim(0) : 1
+        let applies = random.draws(rows).map { $0 < probability }
+        guard applies.contains(true) else { return logits }
+        let removed = xtcMask([logits, MLXArray(threshold)])[0]
+        // Image placeholders and padded vocabularies can put ids past the logits.
+        let protected = specialTokens.filter { Int($0) < logits.dim(-1) }
+        if !protected.isEmpty {
+            removed[.ellipsis, MLXArray(protected)] = MLXArray(false)
+        }
+        let rowApplies = MLXArray(applies).reshaped(Array(logits.shape.dropLast()) + [1])
+        return which(removed .&& rowApplies, -Float.infinity, logits)
+    }
+
+    /// A SplitMix64 generator.
+    struct RandomNumbers: Sendable {
+        var state: UInt64
+
+        init(seed: UInt64) { state = seed }
+
+        mutating func next() { state &+= 0x9E37_79B9_7F4A_7C15 }
+
+        /// Uniform values in `0 ..< 1` for the current step, one per row.
+        func draws(_ count: Int) -> [Float] {
+            (0 ..< count).map { row in
+                var z = state &+ UInt64(row) &* 0xD1B5_4A32_D192_ED03
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                z ^= z >> 31
+                return Float(z >> 40) / Float(1 << 24)
+            }
+        }
+    }
+}
+
 // Compiled once so each step runs as a single fused kernel.
 private let topNSigmaFilter = compile { (inputs: [MLXArray]) -> [MLXArray] in
     let (logits, n) = (inputs[0].asType(.float32), inputs[1])
@@ -88,6 +211,17 @@ private let topNSigmaFilter = compile { (inputs: [MLXArray]) -> [MLXArray] in
     let cutoff = logits.max(axis: -1, keepDims: true) - n * sqrt(variance)
     return [which(logits .< cutoff, -Float.infinity, logits)]
 }
+
+// The tokens XTC removes: those above the threshold, except the least likely of them.
+private let xtcMask = compile { (inputs: [MLXArray]) -> [MLXArray] in
+    let (logits, threshold) = (inputs[0].asType(.float32), inputs[1])
+    let probabilities = softmax(logits, axis: -1)
+    let leastLikelyTop = which(probabilities .> threshold, probabilities, Float.infinity)
+        .min(axis: -1, keepDims: true)
+    return [probabilities .> leastLikelyTop]
+}
+
+extension XTCProcessor: SequentialLogitProcessor {}
 
 /// Samplers that run after the built-in penalties, in the order you add them.
 ///
@@ -129,6 +263,30 @@ extension GenerationComponents {
             }
         }
         return appendingLogitBias(ids)
+    }
+
+    /// Returns a copy with an ``XTCProcessor``, or `self` if `probability` is zero.
+    ///
+    /// - Parameters:
+    ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
+    ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
+    ///   - specialTokens: Tokens that are never removed, usually from
+    ///     ``XTCProcessor/specialTokens(of:)``.
+    ///   - seed: A seed for repeatable results. Without one, each generation draws a new seed.
+    public func appendingXTC(
+        probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
+    ) throws -> Self {
+        let xtc = try XTCProcessor(
+            probability: probability, threshold: threshold, specialTokens: specialTokens,
+            seed: seed)
+        guard probability > 0 else { return self }
+        guard seed == nil else { return appendingLogitProcessor { xtc } }
+        // Each generation draws its own chances, as a new processor would.
+        return appendingLogitProcessor {
+            var fresh = xtc
+            fresh.random = XTCProcessor.RandomNumbers(seed: UInt64.random(in: 0 ... UInt64.max))
+            return fresh
+        }
     }
 
     /// Returns a copy with a ``TopNSigmaProcessor``.
