@@ -103,6 +103,9 @@ open class Pooling: Module {
     /// The active strategy used for pooling hidden states.
     public private(set) var strategy: Strategy
 
+    /// The strategies whose results are concatenated, in order; `strategy` is the first.
+    private var strategies: [Strategy]
+
     /// Optional dimension to truncate the resulting embedding to.
     public private(set) var dimension: Int?
 
@@ -114,30 +117,30 @@ open class Pooling: Module {
         strategy: Strategy, dimension: Int? = nil
     ) {
         self.strategy = strategy
+        self.strategies = [strategy]
         self.dimension = dimension
     }
 
     /// Initializes a `Pooling` module from a `PoolingConfiguration`.
     ///
-    /// The initialization follows a priority order: CLS > Mean > Max > Last.
-    /// If no specific mode is enabled in the config, it defaults to `.first`.
+    /// As in Sentence Transformers, the CLS mode takes the first token's hidden state, and
+    /// the results of all enabled modes are concatenated in the order CLS, max, mean, last.
+    /// If no mode is enabled, it uses the first token.
     ///
     /// - Parameter config: The configuration object containing pooling flags.
     public init(
         config: PoolingConfiguration
     ) {
-        dimension = config.dimension
-        if config.poolingModeClsToken {
-            strategy = .cls
-        } else if config.poolingModeMeanTokens {
-            strategy = .mean
-        } else if config.poolingModeMaxTokens {
-            strategy = .max
-        } else if config.poolingModeLastToken {
-            strategy = .last
-        } else {
-            strategy = .first
-        }
+        var strategies = [Strategy]()
+        if config.poolingModeClsToken { strategies.append(.first) }
+        if config.poolingModeMaxTokens { strategies.append(.max) }
+        if config.poolingModeMeanTokens { strategies.append(.mean) }
+        if config.poolingModeLastToken { strategies.append(.last) }
+        if strategies.isEmpty { strategies = [.first] }
+        self.strategy = strategies[0]
+        self.strategies = strategies
+        // `word_embedding_dimension` is the width of each mode's result.
+        self.dimension = strategies.count == 1 ? config.dimension : nil
     }
 
     /// Processes the input hidden states according to the configured strategy.
@@ -154,38 +157,16 @@ open class Pooling: Module {
         normalize: Bool = false,
         applyLayerNorm: Bool = false
     ) -> MLXArray {
-        let _mask = mask ?? MLXArray.ones(Array(inputs.hiddenStates?.shape[0 ..< 2] ?? [0]))
-
-        var pooled: MLXArray
-        switch self.strategy {
-        case .mean:
-            pooled =
-                sum(
-                    inputs.hiddenStates! * _mask.expandedDimensions(axes: [-1]),
-                    axis: 1)
-                / sum(_mask, axis: -1, keepDims: true)
-        case .max:
-            pooled = MLX.max(
-                inputs.hiddenStates! * _mask.expandedDimensions(axes: [-1]), axis: 1)
-        case .first:
-            pooled = inputs.hiddenStates![0..., 0, 0...]
-        case .last:
-            let hiddenStates = inputs.hiddenStates!
-            let tokenCounts = sum(_mask.asType(.int32), axis: -1)
-            let tokenIndices = MLX.maximum(
-                tokenCounts - MLXArray(Int32(1)),
-                MLXArray(Int32(0))
-            )
-            let indices = tokenIndices.expandedDimensions(axes: [1, 2])
-            let gathered = MLX.takeAlong(hiddenStates, indices, axis: 1)
-            pooled = MLX.squeezed(gathered, axis: 1)
-        case .cls:
-            pooled =
-                inputs.pooledOutput
-                ?? inputs.hiddenStates![0..., 0, 0...]
-        case .none:
-            pooled = inputs.pooledOutput ?? inputs.hiddenStates!
+        var _mask = mask ?? MLXArray.ones(Array(inputs.hiddenStates?.shape[0 ..< 2] ?? [0]))
+        // A model that truncates a long input returns fewer positions than the mask covers.
+        if let length = inputs.hiddenStates?.dim(1), _mask.dim(-1) > length {
+            _mask = _mask[.ellipsis, ..<length]
         }
+
+        var pooled =
+            strategies.count == 1
+            ? pool(inputs, mask: _mask, strategy: strategy)
+            : concatenated(strategies.map { pool(inputs, mask: _mask, strategy: $0) }, axis: -1)
 
         if applyLayerNorm {
             pooled = MLXFast.layerNorm(pooled, eps: 1e-5)
@@ -200,5 +181,45 @@ open class Pooling: Module {
         }
 
         return pooled
+    }
+
+    private func pool(_ inputs: EmbeddingModelOutput, mask: MLXArray, strategy: Strategy)
+        -> MLXArray
+    {
+        switch strategy {
+        case .mean:
+            let hiddenStates = inputs.hiddenStates!
+            // The weights may be fractional, and are summed in the mask's own type: a count
+            // past 256 does not survive bfloat16. A row without tokens averages to zero instead
+            // of dividing zero by zero.
+            let weights = sum(mask, axis: -1, keepDims: true)
+            let counts = which(weights .== 0, MLXArray(1).asType(weights.dtype), weights)
+            return sum(hiddenStates * mask.expandedDimensions(axes: [-1]), axis: 1) / counts
+        case .max:
+            // Padding must not win the maximum, even where every token is negative.
+            let hiddenStates = inputs.hiddenStates!
+            let padding = MLXArray(-1e9).asType(hiddenStates.dtype)
+            let maximum = MLX.max(
+                which(mask.expandedDimensions(axes: [-1]) .!= 0, hiddenStates, padding), axis: 1)
+            // A row without tokens pools to zero, as mean pooling does.
+            let hasTokens = (mask .!= 0).any(axis: -1, keepDims: true)
+            return which(hasTokens, maximum, MLXArray(0).asType(hiddenStates.dtype))
+        case .first:
+            return inputs.hiddenStates![0..., 0, 0...]
+        case .last:
+            // The last unmasked position, so left padding works as well as right padding.
+            let hiddenStates = inputs.hiddenStates!
+            let positions = MLXArray(Int32(0) ..< Int32(mask.dim(-1)))
+            let lastIndices = MLX.maximum(
+                MLX.max(which(mask .!= 0, positions, MLXArray(Int32(-1))), axis: -1),
+                MLXArray(Int32(0)))
+            let gathered = MLX.takeAlong(
+                hiddenStates, lastIndices.expandedDimensions(axes: [1, 2]), axis: 1)
+            return MLX.squeezed(gathered, axis: 1)
+        case .cls:
+            return inputs.pooledOutput ?? inputs.hiddenStates![0..., 0, 0...]
+        case .none:
+            return inputs.pooledOutput ?? inputs.hiddenStates!
+        }
     }
 }

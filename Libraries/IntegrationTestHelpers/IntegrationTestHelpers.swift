@@ -668,7 +668,7 @@ public enum EmbedderTests {
 
             let result = context.pooling(
                 modelOutput,
-                normalize: true, applyLayerNorm: true
+                mask: mask, normalize: true, applyLayerNorm: true
             )
             result.eval()
             return result.map { $0.asArray(Float.self) }
@@ -733,7 +733,7 @@ public enum EmbedderTests {
             let result = context.pooling(
                 context.model(
                     padded, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: mask),
-                normalize: true, applyLayerNorm: true
+                mask: mask, normalize: true, applyLayerNorm: true
             )
             result.eval()
             return result.map { $0.asArray(Float.self) }
