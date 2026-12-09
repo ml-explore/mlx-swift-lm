@@ -1193,8 +1193,10 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
                     let firstKey = "\(prefix).mlp.experts.0.\(proj).\(key)"
                     guard newWeights[firstKey] != nil else { continue }
                     let expertCount = config.textConfiguration.nRoutedExperts ?? 1
+                    // Pop each per-expert key (as Python does) so the strict key check in
+                    // `update(parameters:)` never sees the unstacked copies.
                     let stackedExperts = (0 ..< expertCount).compactMap {
-                        newWeights["\(prefix).mlp.experts.\($0).\(proj).\(key)"]
+                        newWeights.removeValue(forKey: "\(prefix).mlp.experts.\($0).\(proj).\(key)")
                     }
                     guard !stackedExperts.isEmpty else { continue }
                     newWeights["\(prefix).mlp.switch_mlp.\(proj).\(key)"] = stacked(stackedExperts)

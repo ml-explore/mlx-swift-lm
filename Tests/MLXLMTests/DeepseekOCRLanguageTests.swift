@@ -123,6 +123,9 @@ final class DeepseekOCRLanguageTests: XCTestCase {
             sanitized["model.layers.0.mlp.switch_mlp.up_proj.weight"]?.shape, [2, 64, 32])
         XCTAssertEqual(
             sanitized["model.layers.0.mlp.switch_mlp.down_proj.weight"]?.shape, [2, 32, 64])
+        XCTAssertEqual(
+            sanitized.keys.filter { $0.contains(".mlp.experts.") }, [],
+            "per-expert keys must be removed once stacked")
     }
 
     func testSingleTokenDecodeRunsWithQuantizedSwitchMLPWeights() throws {
