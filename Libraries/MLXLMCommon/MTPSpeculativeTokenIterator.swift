@@ -804,8 +804,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             targetVerified: numDraft + 1,
             draftModelCalls: 1
         )
-        blockSizer?.record(
-            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
 
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
@@ -862,6 +860,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // at which point the target's emit-hook cannot provide full_attention
         // shared K/V and the next round transitions to passthrough.
         kvCachePlan.apply(to: mainCacheStorage)
+        blockSizer?.record(
+            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
 
         y = .init(tokens: emittedFinalToken)
     }
