@@ -9,6 +9,31 @@ import Testing
 @testable import MLXFoundationModels
 import MLXLMCommon
 
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct DestinationArgs {
+    @Guide(description: "Any city in the world.")
+    var city: String
+}
+
+/// The response text followed by any tool calls. The stream is a parameter so
+/// it stays alive while it's read; releasing it cancels the response.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+private func generatedOutput(_ stream: TestResponseStream) async throws -> String {
+    var output = ""
+    for try await event in stream {
+        switch event {
+        case .appendText(let chunk, _, .response):
+            output += chunk
+        case .toolCall(_, let name, let arguments):
+            output += "\(name)(\(arguments))"
+        default:
+            break
+        }
+    }
+    return output
+}
+
 /// On-device behavioral checks: that wired sampling actually changes output.
 ///
 /// Loads real models, so it lives in the IntegrationTesting xcodeproj (runs on a
@@ -72,6 +97,23 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
         return seen.count
     }
 
+    /// Number of distinct outputs across `sampleCount` runs of `request`. The
+    /// output is the response text followed by any tool calls.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func distinctOutputs(
+        executor: MLXLanguageModel.Executor,
+        model: MLXLanguageModel,
+        request: () -> LanguageModelExecutorGenerationRequest
+    ) async throws -> Int {
+        var seen = Set<String>()
+        for _ in 0 ..< Self.sampleCount {
+            seen.insert(
+                try await generatedOutput(
+                    try await executeResponse(executor, request: request(), model: model)))
+        }
+        return seen.count
+    }
+
     /// Greedy produces fewer distinct completions than high-top-k sampling —
     /// proving `samplingMode` actually reaches the sampler end-to-end, not just
     /// that the shim compiles. Ordinal, not absolute.
@@ -91,6 +133,145 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
         #expect(
             greedyDistinct < topKDistinct,
             "greedy distinct=\(greedyDistinct) should be < high-top-k distinct=\(topKDistinct)")
+        await releaseAllGPUMemory()
+    }
+
+    /// Guided generation honors `samplingMode`: greedy produces fewer distinct
+    /// responses than high-top-k sampling for the same schema.
+    @Test func guidedGreedyIsMoreDeterministicThanHighTopK() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = makeTestModel(TestFixtures.defaultModelID)
+        let executor = try makeMLXExecutor(for: model)
+
+        func makeRequest(_ mode: GenerationOptions.SamplingMode)
+            -> LanguageModelExecutorGenerationRequest
+        {
+            makeExecutorRequest(
+                transcript: promptTranscript(Self.creativePrompt),
+                schema: String.generationSchema,
+                generationOptions: GenerationOptions(
+                    samplingMode: mode, maximumResponseTokens: 48))
+        }
+
+        let greedyDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(.greedy) })
+        let topKDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(.random(top: 200)) })
+
+        #expect(
+            greedyDistinct < topKDistinct,
+            "guided greedy distinct=\(greedyDistinct) should be < high-top-k distinct=\(topKDistinct)"
+        )
+        await releaseAllGPUMemory()
+    }
+
+    /// Guided generation honors `temperature` without a sampling mode.
+    @Test func guidedZeroTemperatureIsMoreDeterministicThanHighTemperature() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = makeTestModel(TestFixtures.defaultModelID)
+        let executor = try makeMLXExecutor(for: model)
+
+        func makeRequest(_ temperature: Double) -> LanguageModelExecutorGenerationRequest {
+            makeExecutorRequest(
+                transcript: promptTranscript(Self.creativePrompt),
+                schema: String.generationSchema,
+                generationOptions: GenerationOptions(
+                    temperature: temperature, maximumResponseTokens: 48))
+        }
+
+        let coldDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(0) })
+        let hotDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(1.0) })
+
+        #expect(
+            coldDistinct < hotDistinct,
+            "guided temperature 0 distinct=\(coldDistinct) should be < temperature 1 distinct=\(hotDistinct)"
+        )
+        await releaseAllGPUMemory()
+    }
+
+    /// Required tool calls honor `samplingMode`: greedy produces fewer distinct
+    /// arguments than high-top-k sampling.
+    @Test func requiredToolArgumentsGreedyIsMoreDeterministicThanHighTopK() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = makeTestModel(TestFixtures.defaultModelID)
+        let executor = try makeMLXExecutor(for: model)
+        let tool = Transcript.ToolDefinition(
+            name: "visit_city",
+            description: "Plan a visit to a city.",
+            parameters: DestinationArgs.generationSchema)
+
+        func makeRequest(_ mode: GenerationOptions.SamplingMode)
+            -> LanguageModelExecutorGenerationRequest
+        {
+            makeExecutorRequest(
+                transcript: promptTranscript("Pick a city to visit. Be unpredictable."),
+                enabledTools: [tool],
+                generationOptions: GenerationOptions(
+                    samplingMode: mode, maximumResponseTokens: 64,
+                    toolCallingMode: .required))
+        }
+
+        let greedyDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(.greedy) })
+        let topKDistinct = try await distinctOutputs(
+            executor: executor, model: model, request: { makeRequest(.random(top: 200)) })
+
+        #expect(
+            greedyDistinct < topKDistinct,
+            "required-tool greedy distinct=\(greedyDistinct) should be < high-top-k distinct=\(topKDistinct)"
+        )
+        await releaseAllGPUMemory()
+    }
+}
+
+extension ModelLoadingSuite {
+    @Suite(.serialized, .timeLimit(.minutes(10))) struct GuidedSeedReproducibilityTests {}
+}
+
+extension ModelLoadingSuite.GuidedSeedReproducibilityTests {
+
+    private static let seeds: [UInt64] = [1, 2, 3, 4]
+    private static let prompt =
+        "Write one short, imaginative sentence about the sea. Be unpredictable."
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func guidedResponse(
+        executor: MLXLanguageModel.Executor, model: MLXLanguageModel, seed: UInt64
+    ) async throws -> String {
+        let request = makeExecutorRequest(
+            transcript: Transcript(entries: [
+                .prompt(
+                    Transcript.Prompt(
+                        segments: [.text(Transcript.TextSegment(content: Self.prompt))],
+                        responseFormat: nil))
+            ]),
+            schema: String.generationSchema,
+            generationOptions: GenerationOptions(
+                samplingMode: .random(top: 200, seed: seed), maximumResponseTokens: 48))
+        return try await generatedOutput(
+            try await executeResponse(executor, request: request, model: model))
+    }
+
+    /// The seed reaches the guided sampler: each seed reproduces its own
+    /// output, and different seeds don't all agree.
+    @Test func guidedSameSeedReproducesOutput() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let model = makeTestModel(TestFixtures.defaultModelID)
+        let executor = try makeMLXExecutor(for: model)
+
+        var outputs = Set<String>()
+        for seed in Self.seeds {
+            let first = try await guidedResponse(executor: executor, model: model, seed: seed)
+            let second = try await guidedResponse(executor: executor, model: model, seed: seed)
+            #expect(first == second, "seed \(seed) gave \(first) then \(second)")
+            outputs.insert(first)
+        }
+
+        #expect(
+            outputs.count > 1,
+            "\(Self.seeds.count) seeds gave \(outputs.count) distinct output(s)")
         await releaseAllGPUMemory()
     }
 }
