@@ -89,7 +89,8 @@ package enum FusedRouterTopKOrder {
 /// Whether a router tensor can use the fused single-row Metal path.
 package func supportsFusedRouterTopK(_ selection: MLXArray, k: Int) -> Bool {
     let e = selection.dim(-1)
-    return selection.size == e && e <= maxFusedRouterExperts && k > 0 && k <= e
+    return Device.defaultDevice().deviceType == .gpu
+        && selection.size == e && e <= maxFusedRouterExperts && k > 0 && k <= e
         && selection.dtype.isFloatingPoint
 }
 

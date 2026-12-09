@@ -29,6 +29,9 @@ let package = Package(
             name: "MLXRerankers",
             targets: ["MLXRerankers"]),
         .library(
+            name: "MLXDecisions",
+            targets: ["MLXDecisions"]),
+        .library(
             name: "MLXHuggingFace",
             targets: ["MLXHuggingFace"]),
         .library(
@@ -61,10 +64,17 @@ let package = Package(
             description:
                 "Enables the MLXLanguageModel adapter for Apple's FoundationModels framework. Disabling removes the MLXLanguageModel / MLXLanguageModel.Executor types."
         ),
+        .trait(
+            name: "JACCL",
+            description: "Enables the JACCL distributed backend for MLX."
+        ),
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.1")),
+        .package(
+            url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.1"),
+            traits: [.trait(name: "JACCL", condition: .when(traits: ["JACCL"]))]
+        ),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
@@ -132,6 +142,17 @@ let package = Package(
             path: "Libraries/MLXRerankers"
         ),
         .target(
+            name: "MLXDecisions",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            path: "Libraries/MLXDecisions",
+            resources: [.copy("NOTICE_MLXDecisions.md")]
+        ),
+        .target(
             name: "BenchmarkHelpers",
             dependencies: [
                 "MLXLMCommon",
@@ -150,6 +171,7 @@ let package = Package(
                 "MLXVLM",
                 "MLXEmbedders",
                 "MLXRerankers",
+                "MLXDecisions",
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Libraries/IntegrationTestHelpers",
@@ -179,6 +201,7 @@ let package = Package(
                 "MLXEmbedders",
                 "MLXRerankers",
                 "MLXScriptedLM",
+                "MLXDecisions",
             ],
             path: "Tests/MLXLMTests",
             exclude: [

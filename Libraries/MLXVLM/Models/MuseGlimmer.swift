@@ -1568,3 +1568,21 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         )
     }
 }
+
+extension MuseGlimmer: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower attends
+    /// within one image at a time, in windows and in its full-attention layers, so
+    /// dropping cached images leaves the rest unchanged. Positions come from the cache
+    /// offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            mergeSize: config.visionConfiguration.mergeSize)
+    }
+}

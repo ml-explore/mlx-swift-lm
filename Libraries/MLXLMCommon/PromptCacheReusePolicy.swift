@@ -307,6 +307,10 @@ struct AppendOnlyMediaRule: PromptCacheReuseRule {
 
 /// Trims back to the longest common prefix.
 ///
+/// A turn with media rewinds only through the model's split, which carries the media
+/// after the cut. A reasoning model needs it on every media turn: its template drops the
+/// reasoning of the reply before, so the prompt diverges where that reply began.
+///
 /// Declines when the trim is unsafe or out of reach, leaving the turn to a
 /// checkpoint or, failing that, the policy's rebuild.
 struct RewindToCommonPrefixRule: PromptCacheReuseRule {
@@ -328,7 +332,7 @@ struct RewindToCommonPrefixRule: PromptCacheReuseRule {
             && trimCount > 0
             && cache.mainCacheIsAligned
             && trimCount <= cache.maxTrimCount
-            && !turn.carriesNewMedia
+            && (!turn.carriesNewMedia || turn.canSplitPreparedMedia)
             && (!turn.carriesPreparedMedia || turn.canSplitPreparedMedia)
             && !turn.carriesAttentionMask
             && (!turn.carriesModelState || turn.canRewindModelState)
