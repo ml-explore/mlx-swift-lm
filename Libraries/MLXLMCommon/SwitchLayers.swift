@@ -24,7 +24,7 @@ public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compi
 
 public func gatherSort(x: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
     let m = indices.dim(-1)
-    let indices = indices.flattened()
+    let indices = stopGradient(indices.flattened())
     let order = argSort(indices)
     let inverseOrder = argSort(order)
 
@@ -73,9 +73,57 @@ private let weightedExpertUnsortKernel = MLXFast.metalKernel(
         """,
     ensureRowContiguous: true)
 
+private func legacyWeightedExpertUnsort(
+    sortedOutputs: MLXArray,
+    inverseOrder: MLXArray,
+    weights: MLXArray
+) -> MLXArray {
+    let unsorted = scatterUnsort(
+        x: sortedOutputs,
+        invOrder: inverseOrder,
+        shape: weights.shape)
+    return weightedExpertSum(unsorted, weights)
+}
+
+private let weightedExpertUnsortFunction: @Sendable ([MLXArray]) -> [MLXArray] = CustomFunction {
+    Forward { inputs in
+        let sortedOutputs = inputs[0]
+        let inverseOrder = inputs[1]
+        let weights = inputs[2]
+        let hidden = sortedOutputs.dim(1)
+        let tokens = weights.dim(0)
+        return weightedExpertUnsortKernel(
+            [sortedOutputs, inverseOrder, weights],
+            template: [("T", sortedOutputs.dtype), ("K", 8)],
+            grid: (hidden, tokens, 1),
+            threadGroup: (64, 4, 1),
+            outputShapes: [[tokens, hidden]],
+            outputDTypes: [.bfloat16]
+        )
+    }
+    VJP { primals, cotangents in
+        vjp(
+            { arrays in
+                [
+                    legacyWeightedExpertUnsort(
+                        sortedOutputs: arrays[0],
+                        inverseOrder: stopGradient(arrays[1]),
+                        weights: arrays[2])
+                ]
+            },
+            primals: primals,
+            cotangents: cotangents
+        ).1
+    }
+}
+
 /// Reduce sorted top-8 bfloat16 expert rows without materializing their
 /// unsorted assignment tensor. Callers must retain the established path for
-/// every unsupported dtype, shape, or training topology.
+/// every unsupported dtype or shape.
+///
+/// Uses `CustomFunction` to provide a VJP backed by ``scatterUnsort`` and
+/// ``weightedExpertSum``, so gradients can flow through frozen MoE layers
+/// during LoRA fine-tuning.
 package func weightedExpertUnsort(
     sortedOutputs: MLXArray,
     inverseOrder: MLXArray,
@@ -97,15 +145,7 @@ package func weightedExpertUnsort(
         sortedOutputs.dim(0) == weights.size && inverseOrder.size == weights.size,
         "weightedExpertUnsort assignment counts must match")
 
-    let tokens = weights.dim(0)
-    return weightedExpertUnsortKernel(
-        [sortedOutputs, inverseOrder, weights],
-        template: [("T", sortedOutputs.dtype), ("K", 8)],
-        grid: (hidden, tokens, 1),
-        threadGroup: (64, 4, 1),
-        outputShapes: [[tokens, hidden]],
-        outputDTypes: [.bfloat16]
-    )[0]
+    return weightedExpertUnsortFunction([sortedOutputs, stopGradient(inverseOrder), weights])[0]
 }
 
 /// Quantized expert projections benefit from grouping repeated expert routes at smaller batch

@@ -540,7 +540,8 @@ final class Gemma4TextRouter: Module {
 
         let scores = proj(normed)
 
-        let (topKIndices, topKScores) = moeRouterTopK(scores, k: topKExperts, normalize: false)
+        let (topKIndices, topKScores) = moeRouterTopK(
+            scores, k: topKExperts, normalize: false, useFusedKernel: !training)
         var topKWeights = MLX.softmax(topKScores, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)
         return (topKIndices, topKWeights)
