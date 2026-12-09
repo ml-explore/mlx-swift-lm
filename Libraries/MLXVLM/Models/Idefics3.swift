@@ -972,3 +972,18 @@ public struct Idefics3Processor: UserInputProcessor {
         }
     }
 }
+
+extension Idefics3: PreparedInputSplitting {
+
+    /// Keep the crops whose placeholders fall in the suffix. Each crop is one row of the
+    /// vision batch, encoded and pixel-shuffled on its own, and owns one placeholder run
+    /// between its markers, so dropping cached crops leaves the rest unchanged. Positions
+    /// come from the cache offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard input.image?.pixels.ndim == 4 else { return nil }
+        return ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
+    }
+}

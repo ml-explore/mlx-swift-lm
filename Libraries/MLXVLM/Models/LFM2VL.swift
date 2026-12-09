@@ -434,9 +434,8 @@ public struct LFM2VLProcessor: UserInputProcessor {
         }
         let ids = try processing.expand(promptTokens, tokenRuns: tokenRuns)
 
-        let promptArray = MLXArray(ids).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+            text: .init(tokens: MLXArray(ids).expandedDimensions(axis: 0)),
             image: LMInput.ProcessedImage(
                 pixels: patches.pixels,
                 frames: patches.spatialShapes.map { THW(1, $0.0, $0.1) })
@@ -1060,4 +1059,18 @@ public struct LFM2VLProcessorConfiguration: Codable, Sendable {
 
 extension LFM2VL {
     public var toolCallFormat: ToolCallFormat? { .lfm2 }
+}
+
+extension LFM2VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. Each image is one row of
+    /// the vision batch, encoded without attention across rows, so dropping cached
+    /// images leaves the rest unchanged. Positions come from the cache offset, so the
+    /// suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
+    }
 }

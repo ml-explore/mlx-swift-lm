@@ -865,10 +865,8 @@ public struct GlmOcrProcessor: UserInputProcessor {
             }
         }
 
-        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
             image: processedImage)
     }
 }
@@ -1377,5 +1375,22 @@ public struct GlmOcrMessageGenerator: MessageGenerator {
         ]
         addToolMetadata(to: &dictionary, for: message)
         return dictionary
+    }
+}
+
+extension GlmOcr: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision attention stays
+    /// inside each image, so dropping cached images leaves the rest unchanged, and the
+    /// warm prefill places the suffix from the anchor the cached images left.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.baseConfiguration.imageTokenId,
+            videoTokenId: config.baseConfiguration.videoTokenId,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
     }
 }

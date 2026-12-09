@@ -274,19 +274,11 @@ final class Qwen25VLContinuationTests: XCTestCase {
     }
 
     /// `Qwen2VL` vision attention stays inside each image, so the split is exact.
-    /// `Qwen2VL` does not conform, so the split runs through `QwenVL` directly.
     func testQwen2VLAppendOnlyMediaSplitMatchesFullPrefill() throws {
         let model = try makeTinyQwen2VL()
         try continuation.assertAppendOnlyMediaSplit(
             model,
-            split: {
-                QwenVL.splitPreparedInput(
-                    $0,
-                    droppingFirst: $1,
-                    imageTokenId: model.config.baseConfiguration.imageTokenId,
-                    videoTokenId: model.config.baseConfiguration.videoTokenId,
-                    mergeSize: model.config.visionConfiguration.spatialMergeSize)
-            },
+            split: { (model as PreparedInputSplitting).splitPreparedInput($0, droppingFirst: $1) },
             expectsIsolation: true)
     }
 }

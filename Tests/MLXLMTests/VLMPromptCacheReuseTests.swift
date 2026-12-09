@@ -5,8 +5,10 @@
 // so those models prefilled the whole conversation on every turn. The processors
 // now attach none, and these tests pin both halves of why that is safe: a
 // text-only prompt carries no mask, and each model prefilled on top of a warm
-// cache lands where one cold prefill of the whole prompt does.
+// cache lands where one cold prefill of the whole prompt does. Image prompts
+// carry no mask either, so models that split an image turn can reuse the cache.
 
+import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
@@ -79,6 +81,57 @@ struct VLMPromptCacheReuseTests {
         for (name, processor) in processors {
             let prepared = try await processor.prepare(input: input)
             #expect(prepared.text.mask == nil, "\(name) attached a mask to a text-only prompt")
+        }
+    }
+
+    /// These models split an image turn off a warm cache, but a mask makes `ChatSession`
+    /// rebuild the cache instead.
+    @Test("image prompts carry no attention mask")
+    func imagePromptsCarryNoMask() async throws {
+        let image = CIImage(color: CIColor(red: 0.5, green: 0.25, blue: 0.75))
+            .cropped(to: CGRect(x: 0, y: 0, width: 56, height: 56))
+        let input = UserInput(prompt: "describe", images: [.ciImage(image)])
+        let processors: [(String, any UserInputProcessor)] = [
+            (
+                "Gemma3",
+                Gemma3Processor(
+                    try decode(
+                        """
+                        { "processor_class": "Gemma3Processor",
+                          "image_processor_type": "Gemma3ImageProcessor", "do_normalize": true,
+                          "do_rescale": true, "do_resize": true, "image_mean": [0.5, 0.5, 0.5],
+                          "image_std": [0.5, 0.5, 0.5], "image_seq_length": 4, "resample": 2,
+                          "rescale_factor": 0.00392156862745098,
+                          "size": { "height": 8, "width": 8 } }
+                        """), tokenizer: ImagePromptTokenizer(imageTokenId: 7))
+            ),
+            (
+                "GlmOcr",
+                GlmOcrProcessor(
+                    try decode(
+                        """
+                        { "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                          "merge_size": 2, "patch_size": 14, "temporal_patch_size": 2,
+                          "size": { "shortest_edge": 3136, "longest_edge": 12544 } }
+                        """), tokenizer: ImagePromptTokenizer(imageTokenId: 7))
+            ),
+            (
+                "Inkling2",
+                Inkling2Processor(
+                    Inkling2ProcessorConfiguration(),
+                    tokenizer: ImagePromptTokenizer(
+                        imageTokenId: Inkling2ProcessorConfiguration().imageTokenId))
+            ),
+            (
+                "LFM2VL",
+                LFM2VLProcessor(try decode("{}"), tokenizer: ImagePromptTokenizer(imageTokenId: 7))
+            ),
+        ]
+
+        for (name, processor) in processors {
+            let prepared = try await processor.prepare(input: input)
+            #expect(prepared.image != nil, "\(name) dropped the image")
+            #expect(prepared.text.mask == nil, "\(name) attached a mask to an image prompt")
         }
     }
 
@@ -267,6 +320,26 @@ struct VLMPromptCacheReuseTests {
 
     private enum PrepareResultError: Error {
         case expectedLogits
+    }
+}
+
+/// Renders every prompt and every placeholder around one image token.
+private struct ImagePromptTokenizer: Tokenizer {
+    let imageTokenId: Int
+    let bosToken: String? = nil
+    let eosToken: String? = nil
+    let unknownToken: String? = nil
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [imageTokenId] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { imageTokenId }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        [40, imageTokenId, 41]
     }
 }
 
