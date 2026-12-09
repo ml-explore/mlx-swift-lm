@@ -106,6 +106,7 @@ public final class JinaRerankerModel: Module, LanguageModel, KVCacheDimensionPro
         var pending = (documentPositions + [queryPosition])[...]
         var states = [MLXArray]()
         for start in stride(from: 0, to: length, by: stepSize) {
+            try Task.checkCancellation()
             let end = min(start + stepSize, length)
             let hidden = model(tokens[0..., start ..< end], cache: cache)[0]
             let positions = pending.prefix { $0 < end }

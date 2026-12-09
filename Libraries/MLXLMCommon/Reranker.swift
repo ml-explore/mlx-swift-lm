@@ -858,6 +858,8 @@ package struct JinaRerankerInputProcessor: ListwiseRerankerInputProcessor {
         maxInputTokens: Int,
         markerTokenIds: RerankerMarkerTokenIds
     ) throws -> [Int] {
+        // Each candidate encodes the whole prompt again, so a cancelled request stops here.
+        try Task.checkCancellation()
         let requiredTemplateTokens = tokenizer.encode(
             text: renderPrompt(
                 query: query,
@@ -877,6 +879,7 @@ package struct JinaRerankerInputProcessor: ListwiseRerankerInputProcessor {
         var upperBound = maximumDocumentLength
         var bestTokenIds = requiredTemplateTokens
         while lowerBound <= upperBound {
+            try Task.checkCancellation()
             let maximumCharacters = lowerBound + (upperBound - lowerBound) / 2
             let truncatedDocuments = documents.map {
                 String($0.prefix(maximumCharacters))
