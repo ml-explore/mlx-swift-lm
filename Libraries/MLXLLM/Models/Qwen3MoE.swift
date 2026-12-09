@@ -198,9 +198,11 @@ class Qwen3MoeDecoderLayer: Module {
 public class Qwen3MoEModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
-    fileprivate let layers: [Qwen3MoeDecoderLayer]
+    @ModuleInfo fileprivate var layers: [Qwen3MoeDecoderLayer]
     let norm: RMSNorm
     let args: Qwen3MoEConfiguration
+
+    var pipeline: PipelineStage?
 
     init(_ args: Qwen3MoEConfiguration) {
         self.args = args
@@ -209,7 +211,7 @@ public class Qwen3MoEModelInner: Module {
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< args.hiddenLayers)
+        self._layers.wrappedValue = (0 ..< args.hiddenLayers)
             .map { i in
                 Qwen3MoeDecoderLayer(args, layerIdx: i)
             }
@@ -221,9 +223,13 @@ public class Qwen3MoEModelInner: Module {
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
 
+        if let pipeline { h = pipeline.receive(like: h) }
+
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
+
+        if let pipeline { h = pipeline.send(h) }
 
         return norm(h)
     }
@@ -234,7 +240,7 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
     public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
-    public let kvHeads: [Int]
+    public private(set) var kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.headDim) }
 
     public let model: Qwen3MoEModelInner
@@ -269,7 +275,11 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
         sanitizedWeights = filterLMHeadWeights(
             from: sanitizedWeights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
 
-        if sanitizedWeights["model.layers.0.mlp.experts.0.up_proj.weight"] == nil {
+        // a pipeline stage may not hold layer 0
+        let unstacked = sanitizedWeights.keys.contains {
+            $0.hasSuffix(".mlp.experts.0.up_proj.weight")
+        }
+        if !unstacked {
             return sanitizedWeights
         }
 
@@ -365,6 +375,39 @@ public struct Qwen3MoEConfiguration: Codable, Sendable {
 extension Qwen3MoEConfiguration: ModelConfigurationValidating {
     public func validateModelConfiguration() throws {
         try validateRoPEConfiguration(ropeScaling, context: "Qwen3MoEConfiguration.rope_scaling")
+    }
+}
+
+// MARK: - Pipeline
+
+extension Qwen3MoEModel: PipelineParallelModel {
+    public var pipelineLayerCount: Int { configuration.hiddenLayers }
+
+    public var pipelineStage: PipelineStage? { model.pipeline }
+
+    public func pipeline(_ stage: PipelineStage) {
+        precondition(model.pipeline == nil, "The model is already split.")
+        precondition(
+            stage.layerCount == pipelineLayerCount,
+            "The stage splits \(stage.layerCount) layers; the model has \(pipelineLayerCount).")
+        kvHeads = Array(kvHeads[stage.layers])
+        model.update(
+            modules: ModuleChildren(values: [
+                "layers": .array(model.layers[stage.layers].map { .value($0) })
+            ]))
+        model.pipeline = stage
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        model.pipeline?.excludedNamespaces(layerNamespace: "model.layers") ?? []
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try model.pipeline?.localLayers(checkpoint, layerNamespace: "model.layers")
+            ?? checkpoint
     }
 }
 

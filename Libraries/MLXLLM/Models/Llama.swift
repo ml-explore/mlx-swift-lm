@@ -122,8 +122,10 @@ public class LlamaModelInner: Module {
 
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
-    let layers: [LlamaTransformerBlock]
+    @ModuleInfo var layers: [LlamaTransformerBlock]
     let norm: RMSNorm
+
+    var pipeline: PipelineStage?
 
     init(_ args: LlamaConfiguration) {
         precondition(args.vocabularySize > 0)
@@ -131,7 +133,9 @@ public class LlamaModelInner: Module {
         self._embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< args.hiddenLayers).map { _ in LlamaTransformerBlock(args) }
+        self._layers.wrappedValue = (0 ..< args.hiddenLayers).map { _ in
+            LlamaTransformerBlock(args)
+        }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
     }
 
@@ -140,9 +144,13 @@ public class LlamaModelInner: Module {
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
 
+        if let pipeline { h = pipeline.receive(like: h) }
+
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
+
+        if let pipeline { h = pipeline.send(h) }
 
         return norm(h)
     }
@@ -153,7 +161,7 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
-    public let kvHeads: [Int]
+    public private(set) var kvHeads: [Int]
     public var kvCacheStart: KVCacheStart {
         .compressed(headDim: configuration.resolvedHeadDimensions)
     }
@@ -343,6 +351,39 @@ public struct LlamaConfiguration: Codable, Sendable {
                     debugDescription: "rope_scaling must contain either 'type' or 'rope_type'")
             }
         }
+    }
+}
+
+// MARK: - Pipeline
+
+extension LlamaModel: PipelineParallelModel {
+    public var pipelineLayerCount: Int { configuration.hiddenLayers }
+
+    public var pipelineStage: PipelineStage? { model.pipeline }
+
+    public func pipeline(_ stage: PipelineStage) {
+        precondition(model.pipeline == nil, "The model is already split.")
+        precondition(
+            stage.layerCount == pipelineLayerCount,
+            "The stage splits \(stage.layerCount) layers; the model has \(pipelineLayerCount).")
+        kvHeads = Array(kvHeads[stage.layers])
+        model.update(
+            modules: ModuleChildren(values: [
+                "layers": .array(model.layers[stage.layers].map { .value($0) })
+            ]))
+        model.pipeline = stage
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        model.pipeline?.excludedNamespaces(layerNamespace: "model.layers") ?? []
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try model.pipeline?.localLayers(checkpoint, layerNamespace: "model.layers")
+            ?? checkpoint
     }
 }
 
