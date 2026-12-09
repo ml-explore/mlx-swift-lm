@@ -2352,8 +2352,9 @@ public final class ConvolutionStatesCache: ArraysCache, KVCacheRetainedArrays {
 
     public override var maxTrimCount: Int { rewindable }
 
-    /// The states and the windows kept to rewind the last write. A state the model sliced from
-    /// its window shares that window's buffer, so the count can include its rows twice.
+    /// The states and the windows kept to rewind the last write. A state sliced from its window
+    /// shares the window's buffer, as Inkling 2's are after a write of at most `stateLength`
+    /// positions, and is then counted twice.
     package var retainedArrays: [MLXArray] { innerState() + (windows ?? []) }
 
     @discardableResult
