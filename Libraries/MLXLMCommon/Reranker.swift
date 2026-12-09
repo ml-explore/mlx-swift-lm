@@ -249,18 +249,27 @@ extension Reranker {
     /// A reranker that does not declare otherwise ignores the instruction.
     public var isInstructionAware: Bool { false }
 
+    // Overloads rather than default arguments: a method with the requirement's full
+    // signature would satisfy it, so a conformer that omits `scores` would call itself.
+
+    /// Score documents without changing their original order.
+    public func scores(query: String, documents: [String]) async throws -> RerankResponse {
+        try await scores(query: query, documents: documents, instruction: nil, options: .init())
+    }
+
     /// Score documents without changing their original order.
     public func scores(
-        query: String,
-        documents: [String],
-        instruction: String? = nil,
-        options: RerankExecutionOptions = .init()
+        query: String, documents: [String], instruction: String?
     ) async throws -> RerankResponse {
         try await scores(
-            query: query,
-            documents: documents,
-            instruction: instruction,
-            options: options)
+            query: query, documents: documents, instruction: instruction, options: .init())
+    }
+
+    /// Score documents without changing their original order.
+    public func scores(
+        query: String, documents: [String], options: RerankExecutionOptions
+    ) async throws -> RerankResponse {
+        try await scores(query: query, documents: documents, instruction: nil, options: options)
     }
 
     /// Score and sort documents by descending relevance.
@@ -1243,11 +1252,8 @@ private func validate(
 }
 
 private func resolveSpecialToken(_ token: String, tokenizer: any Tokenizer) throws -> Int {
-    if let tokenId = tokenizer.convertTokenToId(token) {
-        return tokenId
-    }
-    let tokenIds = tokenizer.encode(text: token, addSpecialTokens: false)
-    guard tokenIds.count == 1, let tokenId = tokenIds.first else {
+    // Some tokenizers map a missing token to the unknown token instead of returning nil.
+    guard let tokenId = tokenizer.singleTokenID(for: token) else {
         throw RerankerError.missingSpecialToken(token)
     }
     return tokenId

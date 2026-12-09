@@ -781,10 +781,12 @@ public struct BertConfiguration: Decodable, Sendable {
         let positiveLabels: Set<String> = [
             "entailment", "label1", "positive", "relevant", "relevance", "true", "yes",
         ]
-        return idToLabel.first { _, label in
+        let matches = idToLabel.filter { _, label in
             let normalized = label.lowercased().filter { $0.isLetter || $0.isNumber }
             return positiveLabels.contains(normalized)
-        }?.key
+        }
+        // Two positive-looking labels are ambiguous, and dictionary order would pick one.
+        return matches.count == 1 ? matches.first?.key : nil
     }
 
     var isSequenceClassification: Bool {
