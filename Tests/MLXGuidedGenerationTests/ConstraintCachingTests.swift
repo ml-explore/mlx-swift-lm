@@ -12,10 +12,10 @@ import Testing
 @Suite(
     .disabled(
         """
-        GrammarConstraint.clone() requires xgrammar's GrammarMatcher::Fork() (xgrammar >= \
-        v0.1.33); the vendored version (v0.1.30) does not provide it, so every clone() \
-        in this suite throws. Re-enable when the vendored xgrammar is bumped to a version \
-        with Fork() and xg_matcher_fork calls it.
+        GrammarConstraint.clone() requires the shim to expose xgrammar's \
+        GrammarMatcher::Fork(), and xg_matcher_fork currently returns an error, so \
+        every clone() in this suite throws. Re-enable this suite when \
+        xg_matcher_fork calls GrammarMatcher::Fork().
         """))
 struct ConstraintCachingTests {
 
