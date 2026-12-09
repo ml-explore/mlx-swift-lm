@@ -521,6 +521,20 @@ public final class ChatSession {
                 cache: stored.main.cache, state: stored.state, tokens: stored.representedTokens)
         }
 
+        /// A copy of the cache as it stood after the instructions and the tools, or `nil` when the
+        /// session kept no checkpoint there.
+        func preamble() -> PromptCacheSnapshot? {
+            guard case .kvcache(let stored) = self, stored.conversation?.checkpoints.preamble != nil
+            else { return nil }
+            let copy = stored.copy()
+            guard let checkpoint = copy.conversation?.checkpoints.preamble,
+                copy.main.restore(checkpoint.prefill.cache),
+                copy.main.processedTokenCount == checkpoint.tokens.count
+            else { return nil }
+            return PromptCacheSnapshot(
+                cache: copy.main.cache, state: checkpoint.prefill.state, tokens: checkpoint.tokens)
+        }
+
         /// `promptCache` paired with `transcript`, a conversation it was not built from.
         ///
         /// The pairing follows ``replacingTranscript(with:)``: the cache is reused only as far as
@@ -2440,6 +2454,34 @@ public final class ChatSession {
     public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
         await cache.update { cache in
             SendableBox(cache.detach())
+        }.consume()
+    }
+
+    /// Copy this session's cache as it stood after the instructions and the tools.
+    ///
+    /// Every conversation with the same instructions and tools starts with these tokens, so a
+    /// new conversation can continue from the copy instead of prefilling them, also after a
+    /// relaunch:
+    ///
+    /// ```swift
+    /// if let preamble = await session.preambleCache() {
+    ///     try savePromptCache(url: url, snapshot: preamble)
+    /// }
+    ///
+    /// // Later, or after a relaunch:
+    /// let next = ChatSession(model, instructions: instructions, tools: tools)
+    /// try await next.attachCache(loadPromptCacheSnapshot(url: url))
+    /// _ = try await next.respond(to: "What is the weather like?")  // prefills only the message
+    /// ```
+    ///
+    /// A conversation with other instructions or tools reuses only the tokens it shares with the
+    /// copy. The session keeps its own cache. A response in progress finishes before the copy.
+    ///
+    /// - Returns: the copy, or `nil` when the session kept no checkpoint after the instructions,
+    ///   as before its first response to a user message
+    public nonisolated(nonsending) func preambleCache() async -> sending PromptCacheSnapshot? {
+        await cache.read { cache in
+            SendableBox(cache.preamble())
         }.consume()
     }
 

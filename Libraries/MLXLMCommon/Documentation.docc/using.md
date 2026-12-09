@@ -267,6 +267,19 @@ if let promptCache = await session.detachCache() {
 try await session.attachCache(try loadPromptCacheSnapshot(url: fileURL))
 ```
 
+A new conversation shares only the instructions and the tools with the others.
+``ChatSession/preambleCache()`` copies the cache as it stood after them, so a new
+session, also in a later launch, prefills only its messages:
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(model, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
 Evict cached on-demand components through their model container:
 
 ```swift

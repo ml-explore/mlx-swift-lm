@@ -325,6 +325,19 @@ let resumed = ChatSession(modelContainer, history: history)
 try await resumed.attachCache(try loadPromptCacheSnapshot(url: fileURL))
 ```
 
+A new conversation shares only the instructions and the tools. `preambleCache()` copies the
+cache as it stood after them, so a new session, also in a later launch, prefills only its
+messages. The session keeps its own cache.
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(modelContainer, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
 ## 5. Secondary Workflow: VLM Inference
 
 ### Image Input Types
