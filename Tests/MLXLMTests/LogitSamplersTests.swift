@@ -49,6 +49,26 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(biased.asArray(Float.self), [0, 1e10, 0, 0])
     }
 
+    // MARK: - Top-n-sigma
+
+    /// Logits 0, 1, 2, 3 and 10 have a mean of 3.2 and a deviation of about 3.54.
+    func testTopNSigmaKeepsWhatIsCloseToTheBest() throws {
+        let logits = MLXArray([0, 1, 2, 3, 10] as [Float]).reshaped(1, 5)
+        let one = try XCTUnwrap(TopNSigmaProcessor(1)).process(logits: logits)
+        XCTAssertEqual(
+            one.asArray(Float.self), [-.infinity, -.infinity, -.infinity, -.infinity, 10])
+        let three = try XCTUnwrap(TopNSigmaProcessor(3)).process(logits: logits)
+        XCTAssertEqual(three.asArray(Float.self), [0, 1, 2, 3, 10])
+        XCTAssertNil(TopNSigmaProcessor(-1))
+    }
+
+    /// Banned tokens don't count toward the mean and deviation.
+    func testTopNSigmaIgnoresBannedTokens() throws {
+        let logits = MLXArray([0, 10, -Float.infinity] as [Float]).reshaped(1, 3)
+        let filtered = try XCTUnwrap(TopNSigmaProcessor(0.5)).process(logits: logits)
+        XCTAssertEqual(filtered.asArray(Float.self), [-.infinity, 10, -.infinity])
+    }
+
     /// A ban and an ignored `+inf` or NaN on one token must not add up to NaN and drop the entry.
     func testStringBiasesIgnoreInvalidValuesBeforeAddingThem() throws {
         func biased(_ bias: [String: Float]) throws -> [Float] {

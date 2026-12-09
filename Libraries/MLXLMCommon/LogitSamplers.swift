@@ -55,6 +55,40 @@ public struct LogitBiasProcessor: LogitProcessor {
     }
 }
 
+/// Keeps the tokens whose logit is within `n` standard deviations of the largest one.
+///
+/// The cutoff follows the spread of the logits, so it stays useful at high temperatures.
+public struct TopNSigmaProcessor: LogitProcessor, Sendable {
+    let n: Float
+
+    /// Creates a processor with the number of standard deviations to keep.
+    ///
+    /// Returns `nil` if `n` isn't positive.
+    public init?(_ n: Float) {
+        guard n > 0 else { return nil }
+        self.n = n
+    }
+
+    public mutating func prompt(_ prompt: MLXArray) {}
+    public mutating func didSample(token: MLXArray) {}
+
+    public func process(logits: MLXArray) -> MLXArray {
+        topNSigmaFilter([logits, MLXArray(n)])[0]
+    }
+}
+
+// Compiled once so each step runs as a single fused kernel.
+private let topNSigmaFilter = compile { (inputs: [MLXArray]) -> [MLXArray] in
+    let (logits, n) = (inputs[0].asType(.float32), inputs[1])
+    let allowed = logits .!= -Float.infinity
+    let allowedCount = maximum(allowed.sum(axis: -1, keepDims: true), 1)
+    let mean = which(allowed, logits, 0).sum(axis: -1, keepDims: true) / allowedCount
+    let variance =
+        which(allowed, square(logits - mean), 0).sum(axis: -1, keepDims: true) / allowedCount
+    let cutoff = logits.max(axis: -1, keepDims: true) - n * sqrt(variance)
+    return [which(logits .< cutoff, -Float.infinity, logits)]
+}
+
 /// Samplers that run after the built-in penalties, in the order you add them.
 ///
 /// Each method returns `self` if its settings turn the sampler off.
@@ -95,5 +129,13 @@ extension GenerationComponents {
             }
         }
         return appendingLogitBias(ids)
+    }
+
+    /// Returns a copy with a ``TopNSigmaProcessor``.
+    ///
+    /// - Parameter n: The number of standard deviations to keep.
+    public func appendingTopNSigma(_ n: Float) -> Self {
+        guard let sigma = TopNSigmaProcessor(n) else { return self }
+        return appendingLogitProcessor { sigma }
     }
 }
