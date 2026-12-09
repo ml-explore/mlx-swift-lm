@@ -169,6 +169,41 @@ final class StopStringTests: XCTestCase {
         XCTAssertNil(filter.finish())
     }
 
+    /// "\r\n" is a single Character, so a "\r" ending one chunk must be held as a scalar.
+    func testCarriageReturnLineFeedStopsWhenSplitAcrossChunks() {
+        var filter = StopStringFilter(stopStrings: ["\r\n"])
+
+        let first = filter.process("ab\r")
+        let second = filter.process("\ncd")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertFalse(first.stopped)
+        XCTAssertNil(second.text)
+        XCTAssertTrue(second.stopped)
+    }
+
+    func testHeldCarriageReturnIsReleasedWhenTheStopDoesNotFollow() {
+        var filter = StopStringFilter(stopStrings: ["\r\n"])
+
+        let first = filter.process("ab\r")
+        let second = filter.process("cd")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertEqual(second.text, "\rcd")
+        XCTAssertFalse(second.stopped)
+    }
+
+    /// The stop matches under canonical equivalence, so the held text must too.
+    func testDecomposedTextIsHeldForAComposedStopString() {
+        var filter = StopStringFilter(stopStrings: ["\u{E9}x"])
+
+        let first = filter.process("ab" + "e\u{301}")
+        let second = filter.process("x")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertTrue(second.stopped)
+    }
+
     func testEmptyStopStringsAreIgnored() {
         var filter = StopStringFilter(stopStrings: [""])
 
