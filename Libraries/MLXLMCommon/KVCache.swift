@@ -2748,7 +2748,7 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
     eval(arrays.values)
 
     // Unflatten metadata using tree_unflatten compatible logic
-    let unflattenedMetadata = unflattenMetadata(metadata)
+    let unflattenedMetadata = try unflattenMetadata(metadata)
 
     // Extract cache_info, user_metadata, and cache_classes from unflattened structure
     // Structure: [cache_info, user_metadata, cache_classes]
@@ -2987,17 +2987,33 @@ private func unflattenArrays(
 }
 
 /// Unflatten metadata from tree_flatten format to nested structure
-private func unflattenMetadata(_ flatMetadata: [String: String]) -> [Any] {
+private func unflattenMetadata(_ flatMetadata: [String: String]) throws -> [Any] {
+    // Each slot of a saved list has its own key, so no index of a valid file reaches the key
+    // count. A larger one would grow the lists to whatever size the file names.
+    let indexLimit = flatMetadata.count
+    func index(_ component: Substring) throws -> Int? {
+        guard let index = Int(component) else { return nil }
+        guard (0 ..< indexLimit).contains(index) else {
+            throw KVCacheError(message: "Corrupt prompt cache: metadata index \(component)")
+        }
+        return index
+    }
     var cacheInfo: [[String]] = []
     var userMetadata: [String: String] = [:]
     var cacheClasses: [String] = []
 
     for (key, value) in flatMetadata {
+        // A user key can hold any dots, so only the leading "1." is structure.
+        if key.hasPrefix("1.") {
+            userMetadata[String(key.dropFirst(2))] = value
+            continue
+        }
+
         let components = key.split(separator: ".")
 
         if components.count >= 3 && components[0] == "0" {
             // Cache info: "0.i.j" format
-            if let i = Int(components[1]), let j = Int(components[2]) {
+            if let i = try index(components[1]), let j = try index(components[2]) {
                 // Ensure cacheInfo is large enough
                 while cacheInfo.count <= i {
                     cacheInfo.append([])
@@ -3008,13 +3024,9 @@ private func unflattenMetadata(_ flatMetadata: [String: String]) -> [Any] {
                 }
                 cacheInfo[i][j] = value
             }
-        } else if components.count >= 2 && components[0] == "1" {
-            // User metadata: "1.key" format
-            let metaKey = components.dropFirst().joined(separator: ".")
-            userMetadata[metaKey] = value
         } else if components.count >= 2 && components[0] == "2" {
             // Cache classes: "2.i" format
-            if let i = Int(components[1]) {
+            if let i = try index(components[1]) {
                 // Ensure cacheClasses is large enough
                 while cacheClasses.count <= i {
                     cacheClasses.append("")
