@@ -2662,12 +2662,16 @@ public struct PromptCacheSnapshot {
 ///   - cache: The model cache state
 ///   - metadata: Optional metadata to save along with cache state
 ///   - state: Optional model state associated with the cache
+/// - Throws: if `metadata` uses a reserved key such as `__mlx_lm_position`
 public func savePromptCache(
     url: URL,
     cache: [KVCache],
     metadata: [String: String] = [:],
     state: LMOutput.State? = nil
 ) throws {
+    guard metadata[promptCachePositionKey] == nil else {
+        throw KVCacheError(message: "User metadata uses the reserved prompt cache position key")
+    }
     let stateArrays = try promptCacheStateArrays(state, userMetadata: metadata)
     guard stateArrays.isEmpty || !cache.isEmpty else {
         throw KVCacheError(message: "Model state requires at least one prompt cache")
@@ -2707,6 +2711,10 @@ public func savePromptCache(
     // Flatten cache_classes as "2.i" (third element of cache_metadata)
     for (i, className) in cacheClasses.enumerated() {
         flattenedMetadata["2.\(i)"] = className
+    }
+
+    if let position = attentionFreePosition(of: cache) {
+        flattenedMetadata["1.\(promptCachePositionKey)"] = String(position)
     }
 
     addPromptCacheState(
@@ -2782,8 +2790,40 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
         caches.append(cache)
     }
 
-    return PromptCacheSnapshot(cache: caches, metadata: userMetadata, state: state)
+    let callerMetadata = try restorePromptCachePosition(of: caches, from: userMetadata)
+    return PromptCacheSnapshot(cache: caches, metadata: callerMetadata, state: state)
 }
+
+/// The position of a cache without attention layers, whose arrays do not record it.
+private func attentionFreePosition(of cache: [KVCache]) -> Int? {
+    let leaves = KVCacheTree.leaves(in: cache)
+    guard !leaves.contains(where: \.isAttentionCache),
+        let position = leaves.map(\.cache.offset).min(), position > 0
+    else { return nil }
+    return position
+}
+
+/// Gives an attention-free cache back its saved position and returns the rest of `metadata`.
+private func restorePromptCachePosition(
+    of cache: [KVCache], from metadata: [String: String]
+) throws -> [String: String] {
+    var metadata = metadata
+    guard let value = metadata.removeValue(forKey: promptCachePositionKey) else {
+        return metadata
+    }
+    let leaves = KVCacheTree.leaves(in: cache)
+    guard let position = Int(value), position > 0,
+        !leaves.contains(where: \.isAttentionCache)
+    else {
+        throw KVCacheError(message: "Corrupt prompt cache: invalid position")
+    }
+    for leaf in leaves {
+        (leaf.cache as? ArraysCache)?.offset = position
+    }
+    return metadata
+}
+
+private let promptCachePositionKey = "__mlx_lm_position"
 
 private func promptCacheStateArrays(
     _ state: LMOutput.State?, userMetadata: [String: String]
