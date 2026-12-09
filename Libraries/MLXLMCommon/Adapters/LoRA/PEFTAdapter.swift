@@ -19,6 +19,9 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
     public let loraDropout: Float
     public let targetModules: [String]
     public let useDora: Bool
+    /// Whether the scale is `lora_alpha / sqrt(r)` (rank-stabilized LoRA) instead of
+    /// `lora_alpha / r`.
+    public let useRslora: Bool
 
     enum CodingKeys: String, CodingKey {
         case peftType = "peft_type"
@@ -27,6 +30,7 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         case loraDropout = "lora_dropout"
         case targetModules = "target_modules"
         case useDora = "use_dora"
+        case useRslora = "use_rslora"
     }
 
     public init(from decoder: Decoder) throws {
@@ -43,6 +47,12 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         self.loraDropout = loraDropout
         targetModules = try c.decode([String].self, forKey: .targetModules)
         useDora = try c.decodeIfPresent(Bool.self, forKey: .useDora) ?? false
+        useRslora = try c.decodeIfPresent(Bool.self, forKey: .useRslora) ?? false
+    }
+
+    /// The factor applied to the adapter's output.
+    var scale: Float {
+        useRslora ? loraAlpha / Float(r).squareRoot() : loraAlpha / Float(r)
     }
 }
 
@@ -75,7 +85,7 @@ extension LoRAContainer {
     /// - Strip the leading `base_model.model.` prefix.
     /// - Rename `.lora_A.weight` → `.lora_a`, `.lora_B.weight` → `.lora_b`.
     /// - Transpose both tensors to match MLX's `[in, r]` / `[r, out]` convention.
-    /// - Compute `scale = lora_alpha / r`.
+    /// - Compute `scale = lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`.
     ///
     /// - Parameters:
     ///   - directory: Directory containing `adapter_config.json` and
@@ -101,17 +111,15 @@ extension LoRAContainer {
             throw ModelAdapterError.unsupportedAdapterType(
                 "PEFT LORA with use_dora=true")
         }
-
         let weightsURL = directory.appending(component: "adapter_model.safetensors")
         let raw = try MLX.loadArrays(url: weightsURL)
         let (renamed, keys) = renamePEFTWeights(raw, targetModules: peft.targetModules)
 
-        let scale = peft.loraAlpha / Float(peft.r)
         let configuration = LoRAConfiguration(
             numLayers: numLayers,
             fineTuneType: .lora,
             loraParameters: LoRAConfiguration.LoRAParameters(
-                rank: peft.r, scale: scale, dropout: peft.loraDropout, keys: keys))
+                rank: peft.r, scale: peft.scale, dropout: peft.loraDropout, keys: keys))
 
         return LoRAContainer(
             configuration: configuration,
