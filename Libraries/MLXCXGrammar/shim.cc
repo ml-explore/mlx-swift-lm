@@ -23,11 +23,15 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <picojson.h>
+#include <support/json_parse.h>
+
 #include <pthread.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <typeinfo>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -104,9 +109,17 @@ void SetLastErrorMessage(const char *what_message) {
 // bottom-most catch-all clears the buffer and returns XG_ERR_INTERNAL;
 // it should only fire for non-std::exception throws, which xgrammar is
 // not expected to produce.
+
 // Thrown when the compile thread cannot be set up. Compiling on the calling
 // thread instead could overflow its stack on deeply nested input.
 struct CompileThreadError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Thrown for a schema `pattern` with a lookahead or lookbehind. xgrammar
+// compiles such a pattern with the assertion dropped, which widens it
+// (mlc-ai/xgrammar#1001).
+struct UnsupportedPatternError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
@@ -119,6 +132,7 @@ const ExceptionMapping kExceptionMappings[] = {
     {&typeid(xgrammar::InvalidJSONSchemaError), XG_ERR_INVALID_JSON_SCHEMA},
     {&typeid(xgrammar::InvalidStructuralTagError), XG_ERR_INVALID_STRUCTURAL_TAG},
     {&typeid(xgrammar::InvalidJSONError), XG_ERR_INVALID_JSON},
+    {&typeid(UnsupportedPatternError), XG_ERR_INVALID_JSON_SCHEMA},
     // Not an input error, whatever the calling function's error domain.
     {&typeid(CompileThreadError), XG_ERR_INTERNAL},
 };
@@ -214,6 +228,160 @@ auto OnCompileStack(F &&body) -> decltype(body()) {
 // fully-formed std::string so it can pass it into xgrammar by
 // const-ref. We delay the std::string construction until inside the
 // boundary because it can throw on allocation failure.
+// Whether a regular expression has a lookahead or lookbehind outside a
+// character class.
+bool HasLookaround(const std::string &pattern) {
+    bool in_class = false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(' && pattern.compare(i, 2, "(?") == 0) {
+            const std::string kind = pattern.substr(i + 2, 2);
+            if (kind[0] == '=' || kind[0] == '!' || kind == "<=" || kind == "<!") return true;
+        }
+    }
+    return false;
+}
+
+void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+    if (HasLookaround(pattern)) {
+        throw UnsupportedPatternError(
+            std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
+            + pattern
+        );
+    }
+}
+
+// `text` with each "%XX" escape replaced by its byte, as xgrammar decodes a
+// `$ref` fragment before it splits the pointer.
+std::string PercentDecode(const std::string &text) {
+    std::string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size()
+            && std::isxdigit(static_cast<unsigned char>(text[i + 1]))
+            && std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+            result += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            result += text[i];
+        }
+    }
+    return result;
+}
+
+// The schema a local `$ref` such as "#/$defs/name" points to in `root`, or
+// nullptr. Decodes and follows the JSON Pointer through objects and arrays,
+// as xgrammar's resolver does.
+const picojson::value *ResolveLocalRef(const picojson::value &root, const std::string &ref) {
+    if (ref == "#") return &root;
+    if (ref.compare(0, 2, "#/") != 0) return nullptr;
+    const std::string pointer = PercentDecode(ref.substr(2));
+    const picojson::value *current = &root;
+    size_t start = 0;
+    while (true) {
+        const size_t end = pointer.find('/', start);
+        std::string token =
+            pointer.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        for (size_t at = 0; (at = token.find('~', at)) != std::string::npos; ++at) {
+            if (at + 1 < token.size() && token[at + 1] == '1') token.replace(at, 2, "/");
+            else if (at + 1 < token.size() && token[at + 1] == '0') token.replace(at, 2, "~");
+        }
+        if (current->is<picojson::object>()) {
+            const auto &object = current->get<picojson::object>();
+            const auto found = object.find(token);
+            if (found == object.end()) return nullptr;
+            current = &found->second;
+        } else if (current->is<picojson::array>()) {
+            const auto &array = current->get<picojson::array>();
+            if (token.empty() || token.find_first_not_of("0123456789") != std::string::npos
+                || token.size() > 9 || (token.size() > 1 && token[0] == '0')) {
+                return nullptr;
+            }
+            const size_t index = std::stoul(token);
+            if (index >= array.size()) return nullptr;
+            current = &array[index];
+        } else {
+            return nullptr;
+        }
+        if (end == std::string::npos) return current;
+        start = end + 1;
+    }
+}
+
+// Throws UnsupportedPatternError for a lookaround in a `pattern` or a
+// `patternProperties` key that xgrammar compiles from `schema`. Follows the
+// keywords xgrammar compiles subschemas from and the local `$ref`s it
+// resolves, so a pattern reached only through a reference is checked, and one
+// in an unreferenced definition, an annotation or a keyword xgrammar ignores,
+// such as `not`, is not. Walks with a work list, so a long chain of
+// references costs neither stack nor quadratic time.
+void RejectLookaroundPatterns(const picojson::value &root) {
+    std::vector<const picojson::value *> pending{&root};
+    std::unordered_set<const picojson::value *> visited;
+    const auto walk = [&](const picojson::value &subschema) { pending.push_back(&subschema); };
+    while (!pending.empty()) {
+        const picojson::value &schema = *pending.back();
+        pending.pop_back();
+        if (!schema.is<picojson::object>() || !visited.insert(&schema).second) continue;
+        for (const auto &[key, member] : schema.get<picojson::object>()) {
+            if (key == "pattern" && member.is<std::string>()) {
+                ThrowIfLookaround(member.get<std::string>(), "pattern");
+            } else if (key == "$ref" && member.is<std::string>()) {
+                if (const auto *target = ResolveLocalRef(root, member.get<std::string>())) {
+                    walk(*target);
+                }
+            } else if (key == "properties" || key == "patternProperties") {
+                if (!member.is<picojson::object>()) continue;
+                for (const auto &[name, subschema] : member.get<picojson::object>()) {
+                    if (key == "patternProperties") ThrowIfLookaround(name, "patternProperties");
+                    walk(subschema);
+                }
+            } else if (key == "allOf" || key == "anyOf" || key == "oneOf"
+                       || key == "prefixItems" || key == "items") {
+                if (member.is<picojson::array>()) {
+                    for (const auto &subschema : member.get<picojson::array>()) walk(subschema);
+                } else {
+                    walk(member);
+                }
+            } else if (key == "additionalProperties" || key == "unevaluatedProperties"
+                       || key == "unevaluatedItems" || key == "propertyNames") {
+                walk(member);
+            }
+        }
+    }
+}
+
+// Applies RejectLookaroundPatterns to every `json_schema` of a structural
+// tag.
+void RejectLookaroundPatternsInTag(const picojson::value &tag) {
+    if (tag.is<picojson::array>()) {
+        for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
+        return;
+    }
+    if (!tag.is<picojson::object>()) return;
+    for (const auto &[key, member] : tag.get<picojson::object>()) {
+        if (key == "json_schema") {
+            RejectLookaroundPatterns(member);
+        } else {
+            RejectLookaroundPatternsInTag(member);
+        }
+    }
+}
+
+// Parses `json` with xgrammar's depth limit and passes it to `check`.
+// Leaves JSON that is malformed or nested too deeply to xgrammar, which
+// rejects it with its own message.
+template <typename Check>
+void CheckParsedJSON(const std::string &json, Check &&check) {
+    picojson::value value;
+    if (xgrammar::ParseJSON(value, json).empty()) check(value);
+}
+
 template <typename XGWrapper, typename Factory>
 XGStatus CompileSchemaInto(
     const char *schema_json,
@@ -226,7 +394,13 @@ XGStatus CompileSchemaInto(
 
     return WithExceptionBoundary(default_error, [&]() -> XGStatus {
         *out_wrapper = new XGWrapper{
-            OnCompileStack([&] { return factory(std::string(schema_json)); })
+            OnCompileStack([&] {
+                std::string schema(schema_json);
+                CheckParsedJSON(schema, [](const picojson::value &value) {
+                    RejectLookaroundPatterns(value);
+                });
+                return factory(schema);
+            })
         };
         return XG_OK;
     });
@@ -441,6 +615,9 @@ XGStatus xg_compile_structural_tag(
         // `token` elements of the tag to their ids.
         using Outcome = std::variant<xgrammar::CompiledGrammar, xgrammar::StructuralTagError>;
         Outcome outcome = OnCompileStack([&]() -> Outcome {
+            CheckParsedJSON(std::string(structural_tag_json), [](const picojson::value &value) {
+                RejectLookaroundPatternsInTag(value);
+            });
             auto parsed = xgrammar::Grammar::FromStructuralTag(
                 std::string(structural_tag_json), compiler->tokenizer_info);
             if (auto *error = std::get_if<xgrammar::StructuralTagError>(&parsed)) {
