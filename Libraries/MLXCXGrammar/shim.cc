@@ -271,6 +271,9 @@ struct XGGrammar {
 
 struct XGGrammarCompiler {
     xgrammar::GrammarCompiler inner;
+    // The compiler keeps no public accessor for its tokenizer; structural
+    // tags need it to resolve `token` elements.
+    xgrammar::TokenizerInfo tokenizer_info;
 };
 
 struct XGCompiledGrammar {
@@ -369,7 +372,7 @@ XGStatus xg_grammar_compiler_new(
 
     return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
         xgrammar::GrammarCompiler compiler(tokenizer_info->inner);
-        *out_compiler = new XGGrammarCompiler{std::move(compiler)};
+        *out_compiler = new XGGrammarCompiler{std::move(compiler), tokenizer_info->inner};
         return XG_OK;
     });
 }
@@ -434,18 +437,24 @@ XGStatus xg_compile_structural_tag(
     if (out_compiled == nullptr) return XG_ERR_INTERNAL;
 
     return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
-        auto result = OnCompileStack([&] {
-            return xgrammar::Grammar::FromStructuralTag(std::string(structural_tag_json));
+        // Parse and compile on one compile thread. The tokenizer resolves
+        // `token` elements of the tag to their ids.
+        using Outcome = std::variant<xgrammar::CompiledGrammar, xgrammar::StructuralTagError>;
+        Outcome outcome = OnCompileStack([&]() -> Outcome {
+            auto parsed = xgrammar::Grammar::FromStructuralTag(
+                std::string(structural_tag_json), compiler->tokenizer_info);
+            if (auto *error = std::get_if<xgrammar::StructuralTagError>(&parsed)) {
+                return *error;
+            }
+            return compiler->inner.CompileGrammar(std::get<xgrammar::Grammar>(parsed));
         });
-        // FromStructuralTag returns a discriminated union rather than
-        // throwing on parse failure. The error arm is itself a
-        // `std::variant` over three exception types (InvalidJSONError,
-        // InvalidJSONSchemaError, InvalidStructuralTagError); visit it
-        // so we pick the right discriminated status for each case,
-        // matching how `kExceptionMappings` routes the same types when
-        // they throw from the JSON-schema compile path.
-        if (std::holds_alternative<xgrammar::StructuralTagError>(result)) {
-            const auto &error_variant = std::get<xgrammar::StructuralTagError>(result);
+        // The error arm is itself a `std::variant` over three exception
+        // types (InvalidJSONError, InvalidJSONSchemaError,
+        // InvalidStructuralTagError); visit it so we pick the right
+        // discriminated status for each case, matching how
+        // `kExceptionMappings` routes the same types when they throw from
+        // the JSON-schema compile path.
+        if (auto *error_variant = std::get_if<xgrammar::StructuralTagError>(&outcome)) {
             return std::visit(
                 [](const auto &err) -> XGStatus {
                     SetLastErrorMessage(err.what());
@@ -458,12 +467,11 @@ XGStatus xg_compile_structural_tag(
                         return XG_ERR_INVALID_STRUCTURAL_TAG;
                     }
                 },
-                error_variant
+                *error_variant
             );
         }
-        xgrammar::Grammar grammar = std::move(std::get<xgrammar::Grammar>(result));
         *out_compiled = new XGCompiledGrammar{
-            OnCompileStack([&] { return compiler->inner.CompileGrammar(grammar); })
+            std::move(std::get<xgrammar::CompiledGrammar>(outcome))
         };
         return XG_OK;
     });
