@@ -31,7 +31,7 @@ public enum EmbedderTypeRegistry {
         "bert": createBertCompatibleModel,
         "roberta": createBertCompatibleModel,
         "xlm-roberta": createBertCompatibleModel,
-        "distilbert": create(BertConfiguration.self) { BertModel($0) },
+        "distilbert": create(BertConfiguration.self) { DistilBertModel($0, pooler: false) },
 
         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
