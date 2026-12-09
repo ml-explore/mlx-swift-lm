@@ -1408,11 +1408,11 @@ public class RingSlidingKVCache: BaseKVCache, CustomDebugStringConvertible {
     public override class func restore(
         state: [MLXArray], metaState: [String]
     ) throws -> any KVCache {
-        guard metaState.count >= 4, let windowSize = Int(metaState[0]) else {
-            throw KVCacheError(
-                message: "Invalid RingSlidingKVCache metaState - expected 4 values")
-        }
-        let cache = RingSlidingKVCache(windowSize: max(windowSize, 1))
+        try validatePromptCache(
+            className: "RingSlidingKVCache", state: state, stateCounts: [0, 2],
+            metadata: metaState, metadataCounts: [4])
+        let values = try promptCacheIntegers(metaState, className: "RingSlidingKVCache")
+        let cache = RingSlidingKVCache(windowSize: max(values[0], 1))
         if !state.isEmpty {
             cache.state = state
         }

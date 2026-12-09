@@ -166,6 +166,22 @@ final class RingSlidingKVCacheTests: XCTestCase {
         XCTAssertNil(restored.prefillLength)
     }
 
+    func testRestoreThrowsOnCorruptPromptCache() {
+        let (k, v) = prefill(length: 3)
+        let corrupt: [(state: [MLXArray], meta: [String])] = [
+            ([k, v], ["4", "3", "5"]),
+            ([k, v], ["4", "3", "5", "0", "1"]),
+            ([k, v], ["4", "three", "5", "0"]),
+            ([k], ["4", "3", "3", "0"]),
+            ([k.reshaped(2, 3, 4), v.reshaped(2, 3, 4)], ["4", "3", "3", "0"]),
+        ]
+        for (state, meta) in corrupt {
+            XCTAssertThrowsError(
+                try RingSlidingKVCache.restore(state: state, metaState: meta),
+                "metaState \(meta), \(state.count) arrays")
+        }
+    }
+
     private func tokenBatch(values seqValues: [Float], heads: Int = 2, dim: Int = 4) -> (
         MLXArray, MLXArray
     ) {
