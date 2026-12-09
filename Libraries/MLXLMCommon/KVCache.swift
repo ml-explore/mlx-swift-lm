@@ -2245,6 +2245,13 @@ public final class RewindableConvolutionCache: MambaCache {
     }
 }
 
+/// A cache that holds arrays besides its ``KVCache/innerState()``, such as copies kept to rewind
+/// a write. ``KVCacheStatus`` counts these arrays too.
+package protocol KVCacheRetainedArrays: KVCache {
+    /// Every array the cache keeps alive, its inner state included.
+    var retainedArrays: [MLXArray] { get }
+}
+
 /// The states of several short convolutions, rewindable inside their last write.
 ///
 /// Each slot holds the last `stateLength` inputs of one convolution. A write of at most
@@ -2253,7 +2260,7 @@ public final class RewindableConvolutionCache: MambaCache {
 ///
 /// The windows are transient: a copy keeps them, a saved prompt cache restores without them, so
 /// the first write after a load is the first that can rewind.
-public final class ConvolutionStatesCache: ArraysCache {
+public final class ConvolutionStatesCache: ArraysCache, KVCacheRetainedArrays {
     public override class var serializedClassName: String? { "ConvolutionStatesCache" }
 
     public override class func restore(
@@ -2344,6 +2351,10 @@ public final class ConvolutionStatesCache: ArraysCache {
     }
 
     public override var maxTrimCount: Int { rewindable }
+
+    /// The states and the windows kept to rewind the last write. A state the model sliced from
+    /// its window shares that window's buffer, so the count can include its rows twice.
+    package var retainedArrays: [MLXArray] { innerState() + (windows ?? []) }
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {
