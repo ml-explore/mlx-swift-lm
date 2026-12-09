@@ -108,6 +108,12 @@ public struct PrefillParameters: Sendable {
         self.cacheCompression = cacheCompression
     }
 
+    /// ``cacheCompression``, or ``CacheCompression/afterPrefill`` when the chunking cannot
+    /// stop at the compression start.
+    package var resolvedCacheCompression: CacheCompression {
+        chunking == .balanced ? cacheCompression : .afterPrefill
+    }
+
     /// The step size used when neither ``stepSize`` nor a model default applies.
     public static let defaultStepSize = 512
 

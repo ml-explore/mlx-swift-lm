@@ -102,16 +102,17 @@ package struct KVCachePlan: Sendable, Equatable {
         prefill: PrefillParameters
     ) -> Int? {
         guard case .affine(let affine) = configuration?.strategy.storage,
-            prefill.cacheCompression == .whilePrefilling, prefill.chunking == .balanced,
+            prefill.resolvedCacheCompression == .whilePrefilling,
             input.image == nil, input.video == nil, input.audio == nil,
             input.multimodalTokenTypes == nil, input.text.mask == nil,
             KVCacheTree.leaves(in: cache).contains(where: {
                 if case .simple = $0.kind { true } else { false }
             })
         else { return nil }
-        // A layer compresses once it holds more than its start.
-        let split = affine.compressionStart + 1 - processedTokens
-        return (1 ..< input.text.cacheSequenceLength).contains(split) ? split : nil
+        // A layer compresses once it holds more than its start, which can be `Int.max`.
+        let remaining = affine.compressionStart - processedTokens
+        guard remaining >= 0, remaining < input.text.cacheSequenceLength - 1 else { return nil }
+        return remaining + 1
     }
 
     package func report(for cache: [KVCache]) -> KVCacheRuntimeReport? {

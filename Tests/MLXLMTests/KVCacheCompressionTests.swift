@@ -105,6 +105,20 @@ import Testing
                 of: LMInput(tokens: prompt), after: 0, cache: cache, prefill: .init()) == nil)
     }
 
+    @Test func anUnreachableStartDoesNotStop() throws {
+        let model = try qwen3()
+        for start in [Int.max, Int.max - 1] {
+            let parameters = parameters(
+                .affine(try .init(bits: 4, compressionStart: start)), .whilePrefilling)
+            #expect(
+                try parameters.kvCachePlan().compressionSplit(
+                    of: LMInput(tokens: prompt), after: 0,
+                    cache: try model.newCache(parameters: parameters), prefill: .init()) == nil)
+            _ = try TokenIterator(
+                input: LMInput(tokens: prompt), model: model, parameters: parameters)
+        }
+    }
+
     @Test func onlyAffineCachesCompressWhilePrefilling() throws {
         let strategies: [KVCacheConfiguration.Strategy] = [
             .turboQuant(.qualityFirst), .varianceNormalized(.balanced), .fullPrecision,

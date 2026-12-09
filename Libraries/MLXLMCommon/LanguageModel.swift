@@ -621,7 +621,7 @@ extension LanguageModel {
         }
         let estimate = try GenerationEstimator.Cache(
             probed: cache, configuration: configuration,
-            prefillCompression: parameters?.prefill.cacheCompression ?? .whilePrefilling
+            prefillCompression: (parameters?.prefill ?? .init()).resolvedCacheCompression
         ) {
             try newCache(parameters: parameters)
         }

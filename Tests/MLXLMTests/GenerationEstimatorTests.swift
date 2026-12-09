@@ -354,15 +354,20 @@ import Testing
 
         func prefillCompression(
             _ strategy: KVCacheConfiguration.Strategy,
-            _ compression: PrefillParameters.CacheCompression = .whilePrefilling
+            _ compression: PrefillParameters.CacheCompression = .whilePrefilling,
+            chunking: PrefillParameters.Chunking = .balanced
         ) throws -> PrefillParameters.CacheCompression {
             var parameters = GenerateParameters(kvCache: KVCacheConfiguration(strategy: strategy))
             parameters.prefill.cacheCompression = compression
+            parameters.prefill.chunking = chunking
             return try qwen3().estimator(parameters: parameters).cache.prefillCompression
         }
         #expect(try prefillCompression(.affine(.fourBit)) == .whilePrefilling)
         #expect(try prefillCompression(.affine(.fourBit), .afterPrefill) == .afterPrefill)
         #expect(try prefillCompression(.turboQuant(.memoryFirst)) == .afterPrefill)
+        // Only balanced chunking stops at the start.
+        #expect(try prefillCompression(.affine(.fourBit), chunking: .remainder) == .afterPrefill)
+        #expect(try prefillCompression(.affine(.fourBit), chunking: .unchunked) == .afterPrefill)
     }
 
     /// The bytes a real prompt checkpoint copies after a prefill of `tokens` tokens, once the
