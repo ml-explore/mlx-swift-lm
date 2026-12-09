@@ -1333,6 +1333,22 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertTrue(vision is Qwen4MoEMTPDraftModel)
     }
 
+    /// Drafters validate their configuration, as the model factories do for a target.
+    func testDraftersRejectAnInvalidConfiguration() async throws {
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: configurationData) as? [String: Any])
+        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
+        text["indexer_compress_ratio"] = 0
+        root["text_config"] = text
+        let data = try JSONSerialization.data(withJSONObject: root)
+        for registry in [MTPDrafterTypeRegistry.shared, MTPDrafterTypeRegistry.visionLanguage] {
+            do {
+                _ = try await registry.createModel(configuration: data, modelType: "qwen4_moe")
+                XCTFail("the drafter accepted indexer_compress_ratio 0")
+            } catch ModelFactoryError.invalidConfiguration {}
+        }
+    }
+
     /// A head checkpoint keeps the head's tensors, its zero-centred norms as `1 + w` unless
     /// converted, and splits the transformers expert layout.
     func testMTPCheckpointKeepsTheHeadWithItsNorms() throws {

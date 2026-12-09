@@ -182,12 +182,25 @@ final class Qwen4ExpTests: XCTestCase {
     }
 
     func testConfigurationRejectsLayoutsThePortCannotRun() throws {
+        func rope(_ values: [String: Any]) -> [String: Any] {
+            ["rope_theta": 10_000_000, "partial_rotary_factor": 0.25].merging(values) { $1 }
+        }
         let invalid: [(String, (inout [String: Any]) -> Void)] = [
             ("PLE on an attention layer", { $0["ple_layer_ids"] = [4] }),
             ("two indexer key heads", { $0["indexer_kv_heads"] = 2 }),
             ("no attention layer", { $0["full_attention_interval"] = 8 }),
             ("indexer budget below one block", { $0["indexer_budget"] = 2 }),
             ("PLE width not divisible by heads", { $0["ple_embed_dim"] = 130 }),
+            ("no attention interval", { $0["full_attention_interval"] = 0 }),
+            ("negative layer count", { $0["num_hidden_layers"] = -1 }),
+            (
+                "negative rotary factor",
+                { $0["rope_parameters"] = rope(["partial_rotary_factor": -1]) }
+            ),
+            (
+                "huge MRoPE section",
+                { $0["rope_parameters"] = rope(["mrope_section": [11, 1 << 62, 10]]) }
+            ),
         ]
         for (label, edit) in invalid {
             XCTAssertThrowsError(try configuration(edit), label)

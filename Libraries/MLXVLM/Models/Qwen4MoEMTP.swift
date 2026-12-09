@@ -109,6 +109,10 @@ extension Qwen4MoEMTPDraftModel: MTPDrafterArchitecture {
     public static var registry: MTPDrafterTypeRegistry.Kind { .visionLanguage }
 
     public convenience init(modelType: String, configuration: Data) throws {
-        self.init(try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: configuration))
+        let configuration = try JSONDecoder.json5().decode(
+            Qwen4ExpConfiguration.self, from: configuration)
+        // Drafters load through their own registry, which does not validate.
+        try configuration.validateModelConfiguration()
+        self.init(configuration)
     }
 }

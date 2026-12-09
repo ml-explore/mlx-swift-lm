@@ -169,6 +169,16 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
 
         layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? []
         if layerTypes.isEmpty {
+            guard fullAttentionInterval > 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .fullAttentionInterval, in: c,
+                    debugDescription: "full_attention_interval must be positive")
+            }
+            guard hiddenLayers >= 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .hiddenLayers, in: c,
+                    debugDescription: "num_hidden_layers must not be negative")
+            }
             let interval = fullAttentionInterval
             layerTypes = (0 ..< hiddenLayers).map {
                 ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention"
@@ -245,6 +255,13 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         }
         guard args.mropeSection.count == 3 else {
             throw invalid("rope_parameters.mrope_section must have 3 entries")
+        }
+        // These size the rotary arrays.
+        guard args.headDim > 0, args.partialRotaryFactor > 0, args.partialRotaryFactor <= 1 else {
+            throw invalid("head_dim must be positive and partial_rotary_factor in (0, 1]")
+        }
+        guard args.mropeSection.allSatisfy({ (0 ... args.headDim).contains($0) }) else {
+            throw invalid("rope_parameters.mrope_section entries must be between 0 and head_dim")
         }
     }
 }
