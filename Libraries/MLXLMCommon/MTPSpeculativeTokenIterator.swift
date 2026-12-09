@@ -116,8 +116,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public let maxTokens: Int?
     /// Total tokens proposed per round (`blockSize - 1` drafted, plus the
     /// bonus token from the previous verify). Mirrors mlx-vlm's
-    /// `draft_block_size` parameter.
+    /// `draft_block_size` parameter. With adaptive sizing, the largest block.
     public let blockSize: Int
+
+    /// Chooses the block of each round up to `blockSize` when sizing is adaptive.
+    private var blockSizer: MTPBlockSizer?
 
     private var pendingTokens = [Int]()
     /// The verifier's log probabilities for `pendingTokens`, when requested.
@@ -193,6 +196,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainCache: [KVCache]? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
+        blockSizing: MTPBlockSizing = .fixed,
         components: GenerationComponents = .init()
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
@@ -206,6 +210,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
             parameters: parameters,
             blockSize: blockSize,
+            blockSizing: blockSizing,
             components: components)
     }
 
@@ -218,6 +223,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mtpContinuation: MTPDrafterContinuation? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
+        blockSizing: MTPBlockSizing = .fixed,
         components: GenerationComponents = .init()
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
@@ -284,6 +290,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let effectiveBlockSize = Swift.min(
             drafterBlockSize, Self.maximumBlockSize(for: mainCache))
         self.blockSize = effectiveBlockSize
+        if blockSizing == .adaptive {
+            self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
+        }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
         // rather than duplicating the leaf classification as a predicate that could drift from
@@ -564,6 +573,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // its pending output is drained so early finalization can rewind it.
         discardSpeculativePromptCacheCheckpoints(mainCache)
 
+        let roundStart = ContinuousClock.now
+        let drafts = (blockSizer?.blockSize ?? blockSize) - 1
+
         // A speculative round can emit up to `numDraft + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
@@ -571,20 +583,21 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if let maxTokens {
             let remaining = maxTokens - tokenCount
             guard remaining > 0 else { return }
-
-            let draftBudget = Swift.min(remaining - 1, blockSize - 1)
-            guard draftBudget > 0 else {
-                if let step = passthroughStep(maintainingDrafterState: true) {
-                    pendingTokens.append(step.token)
-                    if let logProbabilities = step.logProbabilities {
-                        pendingLogProbabilities.append(logProbabilities)
-                    }
-                }
-                return
-            }
-            numDraft = draftBudget
+            numDraft = Swift.min(remaining - 1, drafts)
         } else {
-            numDraft = blockSize - 1
+            numDraft = drafts
+        }
+        guard numDraft > 0 else {
+            if let step = passthroughStep(maintainingDrafterState: true) {
+                pendingTokens.append(step.token)
+                if let logProbabilities = step.logProbabilities {
+                    pendingLogProbabilities.append(logProbabilities)
+                }
+            }
+            // The step's hidden state has one position, which the next round drafts from.
+            lastRoundAccepted = nil
+            blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
+            return
         }
 
         guard let state = mainState,
@@ -791,6 +804,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             targetVerified: numDraft + 1,
             draftModelCalls: 1
         )
+        blockSizer?.record(
+            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
 
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
@@ -966,6 +981,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if maintainingDrafterState {
             stepState = stepState ?? LMOutput.State()
             stepState?[mtpEmitFlagKey] = true
+            stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+            stepState?[mtpCacheCheckpointIndexKey] = nil
         }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state

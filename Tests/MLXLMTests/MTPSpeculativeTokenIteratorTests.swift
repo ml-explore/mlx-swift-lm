@@ -791,6 +791,37 @@ func testMTPIteratorUsesSingleStepWhenOnlyOneTokenRemains() throws {
     #expect(cache.offset == 4)
 }
 
+@Suite("MTP adaptive block sizing")
+struct MTPAdaptiveBlockSizingTests {
+    @Test("a plain step comes first, and the next round drafts from that step's state")
+    func plainStepThenFullBlock() throws {
+        let mainLogitTokens: [Int32] = [
+            0, 0, 5,  // prefill follow-up picks bonus 5
+            11,  // plain step
+            7, 7, 7, 9,  // verify of [11, 7, 7, 7]
+        ]
+        let main = MockMainModel(nextLogitTokens: mainLogitTokens)
+        let drafter = MockDrafter(draftedTokenValue: 7)
+        let cache = CountingKVCache()
+
+        var iter = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
+            drafter: drafter, mainCache: [cache], parameters: GenerateParameters(maxTokens: 8),
+            blockSize: 4, blockSizing: .adaptive)
+        let tokens = (0 ..< 6).map { _ in iter.next() }
+
+        #expect(tokens == [5, 11, 7, 7, 7, 9])
+        #expect(drafter.draftBlockCallCount == 1)
+        #expect(drafter.receivedSharedKVSpans == [["full_attention": 4, "sliding_attention": 4]])
+        #expect(drafter.receivedQueryOffsets == [4])
+        let telemetry = try #require(iter.speculativeDecodingTelemetry)
+        #expect(telemetry.roundCount == 1)
+        #expect(telemetry.draftTokenCount == 3)
+        #expect(telemetry.emittedTokenCount == 6)
+        #expect(cache.offset == 8)
+    }
+}
+
 @Test(
     "MTP reports the verifier's log probabilities for each emitted token only",
     arguments: [
