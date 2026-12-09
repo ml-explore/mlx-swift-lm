@@ -267,6 +267,68 @@ public class EvalTests: XCTestCase {
         }
     }
 
+    /// Masks the first 50 tokens, either in place or into a new array.
+    private struct MaskLowTokens: LogitProcessor {
+        let inPlace: Bool
+
+        func prompt(_ prompt: MLXArray) {}
+        func didSample(token: MLXArray) {}
+        func process(logits: MLXArray) -> MLXArray {
+            guard inPlace else {
+                let ids = MLXArray(Int32(0) ..< Int32(logits.dim(-1)))
+                return which(ids .< 50, MLXArray(-Float.infinity), logits)
+            }
+            logits[0..., ..<50] = MLXArray(-Float.infinity)
+            return logits
+        }
+    }
+
+    func testModelLogProbabilitiesIgnoreAProcessorThatEditsItsInput() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = makeQualityGateLlamaModel()
+            let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+            let parameters = GenerateParameters(
+                maxTokens: 6, temperature: 0, logProbabilities: 5, logProbabilitySource: .model)
+
+            func run(inPlace: Bool, speculative: Bool) throws -> [GenerateTokenLogProbabilities] {
+                let components = GenerationComponents(logitProcessorFactory: {
+                    MaskLowTokens(inPlace: inPlace)
+                })
+                var iterator: any TokenIteratorProtocol =
+                    speculative
+                    ? try SpeculativeTokenIterator(
+                        input: prompt, mainModel: model, draftModel: model,
+                        parameters: parameters, numDraftTokens: 3, components: components)
+                    : try TokenIterator(
+                        input: prompt, model: model, parameters: parameters,
+                        components: components)
+                var values = [GenerateTokenLogProbabilities]()
+                while let token = iterator.next() {
+                    let reported = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+                    XCTAssertEqual(reported.chosen.token, token)
+                    XCTAssertGreaterThanOrEqual(token, 50)
+                    values.append(reported)
+                }
+                return values
+            }
+
+            for speculative in [false, true] {
+                let expected = try run(inPlace: false, speculative: speculative)
+                let actual = try run(inPlace: true, speculative: speculative)
+                XCTAssertEqual(actual.count, expected.count)
+                for (a, e) in zip(actual, expected) {
+                    XCTAssertEqual(a.chosen.token, e.chosen.token)
+                    XCTAssertEqual(a.chosen.logProbability, e.chosen.logProbability, accuracy: 1e-5)
+                    XCTAssertEqual(
+                        a.topLogProbabilities.map(\.token), e.topLogProbabilities.map(\.token))
+                }
+                // The model's distribution keeps the masked tokens.
+                XCTAssertTrue(
+                    expected.contains { $0.topLogProbabilities.contains { $0.token < 50 } })
+            }
+        }
+    }
+
     func testEntropyCoversTheWholeVocabularyAndSkipsMaskedTokens() throws {
         // Six candidates hold half the probability and 50 tokens share the rest. The other
         // 44 tokens are masked, as a grammar would mask them.

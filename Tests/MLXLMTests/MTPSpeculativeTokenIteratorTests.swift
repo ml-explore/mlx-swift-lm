@@ -893,6 +893,16 @@ private struct RivalBias: LogitProcessor {
     }
 }
 
+/// ``RivalBias`` that writes into the logits it receives.
+private struct InPlaceRivalBias: LogitProcessor {
+    func prompt(_ prompt: MLXArray) {}
+    func didSample(token: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray {
+        logits[0..., 19] = logits[0..., 19] + 95
+        return logits
+    }
+}
+
 @Test(
     "MTP reports the model's log probabilities before the processors when asked",
     arguments: [
@@ -906,7 +916,13 @@ private struct RivalBias: LogitProcessor {
 func testMTPIteratorReportsTheModelLogProbabilities(
     logitTokens: [Int32], omitDrafterState: Bool, temperature: Float, expected: [Int]
 ) throws {
-    for source in [LogProbabilitySource.processed, .model] {
+    let processors: [@Sendable () -> any LogitProcessor] = [
+        { RivalBias() }, { InPlaceRivalBias() },
+    ]
+    let runs = [LogProbabilitySource.processed, .model].flatMap { source in
+        processors.map { (source, $0) }
+    }
+    for (source, processor) in runs {
         let main = MockMainModel(nextLogitTokens: logitTokens)
         main.omitDrafterState = omitDrafterState
         var iter = try MTPSpeculativeTokenIterator(
@@ -915,7 +931,7 @@ func testMTPIteratorReportsTheModelLogProbabilities(
             parameters: GenerateParameters(
                 maxTokens: expected.count, temperature: temperature, logProbabilities: 2,
                 logProbabilitySource: source, seed: 7),
-            blockSize: 4, components: .init(logitProcessorFactory: { RivalBias() }))
+            blockSize: 4, components: .init(logitProcessorFactory: processor))
 
         var tokens = [Int]()
         for _ in expected.indices {
