@@ -243,13 +243,22 @@ public protocol KVCacheAttentionProtocol: KVCache {
 /// A cache entry that holds no attention state, such as a record of the tokens processed so far.
 ///
 /// Cache policy skips these entries: capacity and compression settings, offset alignment
-/// checks, and ``KVCacheStatus`` layers ignore them. Generation still trims, copies, and saves
-/// them with the other entries, so an auxiliary cache must be trimmable to keep pace, and it
-/// needs a ``KVCache/serializedClassName`` to be saved to a prompt cache file.
+/// checks, and ``KVCacheStatus`` layers ignore them. ``KVCacheStatus/memoryBytes`` counts
+/// them. Generation still trims, copies, and saves them with the other entries, so an
+/// auxiliary cache must be trimmable to keep pace, and it needs a
+/// ``KVCache/serializedClassName`` to be saved to a prompt cache file.
 ///
 /// Staged speculative rounds (MTP) write through an auxiliary entry and trim it back to the
 /// accepted positions, so it must stay trimmable after the round's width.
 public protocol AuxiliaryKVCache: KVCache {}
+
+/// An ``AuxiliaryKVCache`` that grows with the context, such as keys kept for a sparse
+/// attention indexer. ``GenerationEstimator`` adds its growth to the cache estimate.
+package protocol GrowingAuxiliaryKVCache: AuxiliaryKVCache {
+    /// Bytes the cache adds for each token of context, and the bytes its allocation steps can
+    /// hold beyond that, once a forward pass has written it. Together they bound what it holds.
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) { get }
+}
 
 /// Base cache implementation providing default behaviors
 open class BaseKVCache: KVCache {
