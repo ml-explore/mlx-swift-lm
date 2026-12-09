@@ -63,6 +63,114 @@ struct SpeculativePrefillAlignmentTests {
         #expect(iterator.passthroughReason != nil)
     }
 
+    @Test
+    func `Draft is not run when no draft tokens are asked for`() throws {
+        let draftCache = [KVCacheSimple()]
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([7, 3, 5])),
+            mainModel: TransitionModel(),
+            draftModel: TransitionModel(prefill: .logits),
+            mainCache: [KVCacheSimple()],
+            draftCache: draftCache,
+            parameters: GenerateParameters(maxTokens: 4, temperature: 0),
+            numDraftTokens: 0
+        )
+
+        var generated = [Int]()
+        while let token = iterator.next() {
+            generated.append(token)
+        }
+
+        #expect(generated == TransitionModel.tokens(after: 5, count: 4))
+        #expect(draftCache.first?.offset == 0)
+    }
+
+    @Test
+    func `A warm main cache decodes without draft tokens beside a cold draft cache`() throws {
+        let mainCache = [KVCacheSimple()]
+        var first = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([7, 3, 5])),
+            mainModel: TransitionModel(),
+            draftModel: TransitionModel(prefill: .logits),
+            mainCache: mainCache,
+            draftCache: [KVCacheSimple()],
+            parameters: GenerateParameters(maxTokens: 2, temperature: 0),
+            numDraftTokens: 0
+        )
+        while first.next() != nil {}
+        #expect(mainCache.first?.offset ?? 0 > 0)
+
+        var second = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([9])),
+            mainModel: TransitionModel(),
+            draftModel: TransitionModel(prefill: .logits),
+            mainCache: mainCache,
+            draftCache: [KVCacheSimple()],
+            parameters: GenerateParameters(maxTokens: 3, temperature: 0),
+            numDraftTokens: 0
+        )
+        var generated = [Int]()
+        while let token = second.next() {
+            generated.append(token)
+        }
+
+        #expect(generated == TransitionModel.tokens(after: 9, count: 3))
+    }
+
+    @Test
+    func `Plain decoding reads only the last position's logits`() throws {
+        let main = TransitionModel()
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([7, 3, 5])),
+            mainModel: main,
+            draftModel: TransitionModel(),
+            mainCache: [KVCacheSimple()],
+            draftCache: [KVCacheSimple()],
+            parameters: GenerateParameters(maxTokens: 3, temperature: 0),
+            numDraftTokens: 0
+        )
+        while iterator.next() != nil {}
+        #expect(main.nextTokenLogitsCalls == 3)
+    }
+
+    @Test
+    func `Plain decoding keeps a prompt's batch axis`() throws {
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(text: .init(tokens: MLXArray([7, 3, 5]).reshaped(1, 3))),
+            mainModel: TransitionModel(),
+            draftModel: TransitionModel(),
+            mainCache: [KVCacheSimple()],
+            draftCache: [KVCacheSimple()],
+            parameters: GenerateParameters(maxTokens: 3, temperature: 0),
+            numDraftTokens: 0
+        )
+        var generated = [Int]()
+        while let token = iterator.next() {
+            generated.append(token)
+        }
+        #expect(generated == TransitionModel.tokens(after: 5, count: 3))
+    }
+
+    @Test
+    func `Draft keeps the prompt's mask when it reads the sampled token`() throws {
+        let draft = TransitionModel()
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(
+                text: .init(
+                    tokens: MLXArray([1, 3, 5]).reshaped(1, 3),
+                    mask: MLXArray([0, 1, 1]).reshaped(1, 3))),
+            mainModel: TransitionModel(prefill: .logits),
+            draftModel: draft,
+            mainCache: [KVCacheSimple()],
+            draftCache: [KVCacheSimple()],
+            parameters: GenerateParameters(maxTokens: 2, temperature: 0),
+            numDraftTokens: 2
+        )
+        while iterator.next() != nil {}
+        let mask = try #require(draft.masks.first ?? nil)
+        #expect(mask.asArray(Int32.self) == [1, 1])
+    }
+
     /// Runs a generation where both models compute the same transitions, so every draft must be
     /// accepted and, when the draft keeps a cache, both caches must end at the same position.
     private func expectAligned(
@@ -139,6 +247,11 @@ private final class TransitionModel: Module, LanguageModel, KVCacheDimensionProv
     var kvHeads: [Int] { keepsCache ? [1] : [] }
     var kvCacheStart: KVCacheStart { .deferred }
 
+    /// How often the iterator asked for the last position's logits only.
+    private(set) var nextTokenLogitsCalls = 0
+    /// The mask of each call that read tokens, in order.
+    private(set) var masks: [MLXArray?] = []
+
     init(prefill: Prefill = .tokens, missesFirstToken: Bool = false, keepsCache: Bool = true) {
         self.prefill = prefill
         self.missesFirstToken = missesFirstToken
@@ -170,6 +283,20 @@ private final class TransitionModel: Module, LanguageModel, KVCacheDimensionProv
             }
             return .logits(LMOutput(logits: logits))
         }
+    }
+
+    func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        masks.append(input.mask)
+        return LMOutput(logits: self(input.tokens, cache: cache))
+    }
+
+    func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        nextTokenLogitsCalls += 1
+        return self(input, cache: cache, state: state)
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
