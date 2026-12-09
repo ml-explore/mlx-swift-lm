@@ -23,6 +23,12 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -98,6 +104,12 @@ void SetLastErrorMessage(const char *what_message) {
 // bottom-most catch-all clears the buffer and returns XG_ERR_INTERNAL;
 // it should only fire for non-std::exception throws, which xgrammar is
 // not expected to produce.
+// Thrown when the compile thread cannot be set up. Compiling on the calling
+// thread instead could overflow its stack on deeply nested input.
+struct CompileThreadError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ExceptionMapping {
     const std::type_info *type;
     XGStatus status;
@@ -107,6 +119,8 @@ const ExceptionMapping kExceptionMappings[] = {
     {&typeid(xgrammar::InvalidJSONSchemaError), XG_ERR_INVALID_JSON_SCHEMA},
     {&typeid(xgrammar::InvalidStructuralTagError), XG_ERR_INVALID_STRUCTURAL_TAG},
     {&typeid(xgrammar::InvalidJSONError), XG_ERR_INVALID_JSON},
+    // Not an input error, whatever the calling function's error domain.
+    {&typeid(CompileThreadError), XG_ERR_INTERNAL},
 };
 
 XGStatus MapException(const std::exception &e, XGStatus default_error) {
@@ -129,6 +143,61 @@ XGStatus WithExceptionBoundary(XGStatus default_error, F &&body) noexcept {
         ClearLastErrorMessage();
         return XG_ERR_INTERNAL;
     }
+}
+
+// xgrammar parses and normalizes grammars and schemas recursively, as deep as
+// the input nests. Its recursion limit throws before an 8 MB main-thread stack
+// runs out, but a 512 KB secondary thread, such as a Swift concurrency worker,
+// overflows first. Compiling on a thread with this stack lets the limit throw
+// in Debug builds too, whatever thread the caller is on.
+constexpr size_t kCompileStackSize = 16 * 1024 * 1024;
+
+// Runs `body` on a thread with kCompileStackSize of stack and returns its
+// result, or rethrows its exception on the calling thread.
+template <typename F>
+auto OnCompileStack(F &&body) -> decltype(body()) {
+    using Result = decltype(body());
+    struct Job {
+        F &run;
+        std::optional<Result> result;
+        std::exception_ptr error;
+    } job{body, std::nullopt, nullptr};
+
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes) != 0) {
+        throw CompileThreadError("Cannot initialize the grammar compile thread attributes");
+    }
+    if (pthread_attr_setstacksize(&attributes, kCompileStackSize) != 0) {
+        pthread_attr_destroy(&attributes);
+        throw CompileThreadError("Cannot set the grammar compile thread stack size");
+    }
+#if defined(__APPLE__)
+    // A new thread starts at the default QOS class whatever its creator's,
+    // and joining it does not raise it. Give it the caller's class so the
+    // caller does not wait on lower-priority work.
+    pthread_attr_set_qos_class_np(&attributes, qos_class_self(), 0);
+#endif
+    pthread_t thread;
+    int created = pthread_create(
+        &thread,
+        &attributes,
+        [](void *context) -> void * {
+            auto &pending = *static_cast<Job *>(context);
+            try {
+                pending.result.emplace(pending.run());
+            } catch (...) {
+                pending.error = std::current_exception();
+            }
+            return nullptr;
+        },
+        &job
+    );
+    pthread_attr_destroy(&attributes);
+    if (created != 0) throw CompileThreadError("Cannot start the grammar compile thread");
+
+    pthread_join(thread, nullptr);
+    if (job.error) std::rethrow_exception(job.error);
+    return std::move(*job.result);
 }
 
 // Shared scaffolding for every shim function whose contract is
@@ -156,7 +225,9 @@ XGStatus CompileSchemaInto(
     if (schema_json == nullptr) return XG_ERR_INTERNAL;
 
     return WithExceptionBoundary(default_error, [&]() -> XGStatus {
-        *out_wrapper = new XGWrapper{factory(std::string(schema_json))};
+        *out_wrapper = new XGWrapper{
+            OnCompileStack([&] { return factory(std::string(schema_json)); })
+        };
         return XG_OK;
     });
 }
@@ -346,8 +417,9 @@ XGStatus xg_compile_grammar_from_ebnf(
         std::string root = (root_rule_name != nullptr && *root_rule_name != '\0')
             ? std::string(root_rule_name)
             : std::string("root");
-        xgrammar::Grammar grammar = xgrammar::Grammar::FromEBNF(ebnf, root);
-        *out_compiled = new XGCompiledGrammar{compiler->inner.CompileGrammar(grammar)};
+        *out_compiled = new XGCompiledGrammar{OnCompileStack([&] {
+            return compiler->inner.CompileGrammar(xgrammar::Grammar::FromEBNF(ebnf, root));
+        })};
         return XG_OK;
     });
 }
@@ -362,9 +434,9 @@ XGStatus xg_compile_structural_tag(
     if (out_compiled == nullptr) return XG_ERR_INTERNAL;
 
     return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
-        auto result = xgrammar::Grammar::FromStructuralTag(
-            std::string(structural_tag_json)
-        );
+        auto result = OnCompileStack([&] {
+            return xgrammar::Grammar::FromStructuralTag(std::string(structural_tag_json));
+        });
         // FromStructuralTag returns a discriminated union rather than
         // throwing on parse failure. The error arm is itself a
         // `std::variant` over three exception types (InvalidJSONError,
@@ -390,7 +462,9 @@ XGStatus xg_compile_structural_tag(
             );
         }
         xgrammar::Grammar grammar = std::move(std::get<xgrammar::Grammar>(result));
-        *out_compiled = new XGCompiledGrammar{compiler->inner.CompileGrammar(grammar)};
+        *out_compiled = new XGCompiledGrammar{
+            OnCompileStack([&] { return compiler->inner.CompileGrammar(grammar); })
+        };
         return XG_OK;
     });
 }
@@ -497,6 +571,33 @@ XGStatus xg_matcher_fork(XGMatcher *matcher, XGMatcher **out_matcher) {
     if (out_matcher == nullptr) return XG_ERR_INTERNAL;
     SetLastErrorMessage("xg_matcher_fork: matcher cloning is unsupported by this shim");
     return XG_ERR_INTERNAL;
+}
+
+XGStatus xg_compile_thread_info(size_t *out_stack_size, int32_t *out_qos_class) {
+    if (out_stack_size == nullptr) return XG_ERR_INTERNAL;
+    if (out_qos_class == nullptr) return XG_ERR_INTERNAL;
+
+    return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
+        auto info = OnCompileStack([] {
+#if defined(__APPLE__)
+            return std::make_pair(
+                pthread_get_stacksize_np(pthread_self()),
+                static_cast<int32_t>(qos_class_self())
+            );
+#else
+            size_t stack_size = 0;
+            pthread_attr_t attributes;
+            if (pthread_getattr_np(pthread_self(), &attributes) == 0) {
+                pthread_attr_getstacksize(&attributes, &stack_size);
+                pthread_attr_destroy(&attributes);
+            }
+            return std::make_pair(stack_size, int32_t{0});
+#endif
+        });
+        *out_stack_size = info.first;
+        *out_qos_class = info.second;
+        return XG_OK;
+    });
 }
 
 }  // extern "C"

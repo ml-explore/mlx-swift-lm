@@ -425,6 +425,16 @@ XGStatus xg_matcher_fork(
     XGMatcher **out_matcher
 );
 
+/*
+ * Reports the stack size in bytes and the QOS class of the thread that
+ * grammars compile on when compiled from the calling thread. On platforms
+ * without QOS classes `*out_qos_class` is 0.
+ */
+XGStatus xg_compile_thread_info(
+    size_t *out_stack_size,
+    int32_t *out_qos_class
+);
+
 #ifdef __cplusplus
 }
 #endif
