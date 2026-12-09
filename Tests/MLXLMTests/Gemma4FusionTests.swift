@@ -121,6 +121,20 @@ final class Gemma4FusionTests: XCTestCase {
         }
     }
 
+    func testAddRMSNormUsesTheGivenEps() {
+        let residual = MLXRandom.normal([2, 3, 64], key: MLXRandom.key(0))
+        let x = MLXRandom.normal([2, 3, 64], key: MLXRandom.key(1)) * 0.01
+        let weight = MLXRandom.normal([64], key: MLXRandom.key(2))
+        for eps: Float in [1e-6, 1e-2] {
+            let expected = residual + MLXFast.rmsNorm(x, weight: weight, eps: eps)
+            let actual = gemma4AddRMSNorm(residual, x, weight, eps: eps)
+            XCTAssertTrue(allClose(actual, expected, rtol: 1e-5, atol: 1e-5).item(Bool.self))
+        }
+        let fused = gemma4AddRMSNorm(residual, x, weight, eps: 1e-6)
+        let unfused = gemma4AddRMSNorm(residual, x, weight, eps: 1e-2)
+        XCTAssertFalse(allClose(fused, unfused, rtol: 1e-3, atol: 1e-3).item(Bool.self))
+    }
+
     func testFusionLatency() throws {
         guard ProcessInfo.processInfo.environment["MLX_BENCHMARK_GEMMA4_FUSIONS"] == "1" else {
             throw XCTSkip("Set MLX_BENCHMARK_GEMMA4_FUSIONS=1 to benchmark")
