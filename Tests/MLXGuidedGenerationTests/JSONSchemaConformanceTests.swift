@@ -67,6 +67,63 @@ struct JSONSchemaConformanceTests {
         #expect(mask.mask[0] & 1 == 1)
     }
 
+    @Test(arguments: [
+        #"{"type":"string","pattern":"^(?!bad$)[a-z]+$"}"#,
+        #"{"type":"string","pattern":"(?<=a)b"}"#,
+        #"{"type":"object","patternProperties":{"^(?=x)":{"type":"integer"}}}"#,
+        #"{"type":"object","properties":{"default":{"type":"string","pattern":"a(?=b)"}}}"#,
+        ##"{"$defs":{"word":{"type":"string","pattern":"(?<!x)y"}},"$ref":"#/$defs/word"}"##,
+        ##"{"type":"object","properties":{"a":{"$ref":"#/x-p"}},"x-p":{"type":"string","pattern":"^(?=a)b$"}}"##,
+        ##"{"$defs":{"a b":{"type":"string","pattern":"^(?!bad$)[a-z]+$"}},"$ref":"#/$defs/a%20b"}"##,
+    ])
+    func lookaroundPatternIsRejected(schema: String) throws {
+        // xgrammar drops the assertion, so "bad" would match "^(?!bad$)[a-z]+$".
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+        }
+    }
+
+    /// The check follows a long chain of references to the pattern at its end without
+    /// running out of stack.
+    @Test func lookaroundAtTheEndOfALongReferenceChainIsRejected() throws {
+        let links = 150_000
+        let definitions = (0 ..< links).map { ##""d\##($0)":{"$ref":"#/$defs/d\##($0 + 1)"}"## }
+        let schema =
+            ##"{"$ref":"#/$defs/d0","$defs":{"##
+            + definitions.joined(separator: ",")
+            + ##","d\##(links)":{"type":"string","pattern":"(?=x)y"}}}"##
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+        }
+    }
+
+    @Test func lookaroundInStructuralTagSchemaIsRejected() throws {
+        let tag = """
+            {"type":"structural_tag","format":{"type":"json_schema",\
+            "json_schema":{"type":"string","pattern":"^(?!bad$)[a-z]+$"}}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: tag)
+        }
+    }
+
+    @Test(arguments: [#"\\(?=x"#, #"[(?=]x"#, #"(?<name>a)x"#, #"(?:a)x"#])
+    func groupsThatAreNotLookaroundStillCompile(pattern: String) throws {
+        let schema = #"{"type":"string","pattern":""# + pattern + #""}"#
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+    }
+
+    @Test(arguments: [
+        #"{"type":"object","const":{"pattern":"(?=x)"}}"#,
+        #"{"type":"string","x-ui":{"pattern":"(?=draft)"}}"#,
+        #"{"type":"string","examples":[{"pattern":"(?!x)"}],"description":"(?=x)"}"#,
+        #"{"type":"string","$defs":{"unused":{"type":"string","pattern":"(?=x)y"}}}"#,
+        #"{"type":"string","not":{"pattern":"(?=x)y"}}"#,
+    ])
+    func annotationsAndValuesAreNotReadAsSchemas(schema: String) throws {
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+    }
+
     // The cases below are open in xgrammar. Each records a known issue until a vendored update
     // fixes it, and then fails so the expectation can move to the passing tests above.
 
@@ -87,14 +144,6 @@ struct JSONSchemaConformanceTests {
             let schema = #"{"type":"array","prefixItems":[true],"items":false}"#
             let accepted = try accepts(schema, "[42]")
             #expect(accepted)
-        }
-    }
-
-    @Test func patternWithLookaheadIsNotWidened() throws {
-        let schema = #"{"type":"string","pattern":"^(?!bad$)[a-z]+$"}"#
-        withKnownIssue("xgrammar drops lookahead assertions from patterns") {
-            let accepted = try accepts(schema, #""bad""#)
-            #expect(!accepted)
         }
     }
 }
