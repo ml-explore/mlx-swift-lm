@@ -274,6 +274,17 @@ public struct DRYProcessor: LogitProcessor {
             self.tokens = tokens
             self.unread = unread
         }
+
+        /// Reads back the sampled tokens and keeps the last `window` tokens.
+        func read(window: Int) {
+            for token in unread {
+                tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
+            }
+            unread = []
+            if tokens.count > window {
+                tokens.removeFirst(tokens.count - window)
+            }
+        }
     }
 
     /// Whether a token ends a repeat, decided from its text the first time the token is seen.
@@ -351,8 +362,11 @@ public struct DRYProcessor: LogitProcessor {
     }
 
     public func copy() -> Self {
+        // Speculative decoding only processes copies, so read the tokens here; otherwise
+        // every copy would read every token sampled so far again.
+        history.read(window: window)
         var copy = self
-        copy.history = History(tokens: history.tokens, unread: history.unread)
+        copy.history = History(tokens: history.tokens)
         return copy
     }
 
@@ -368,13 +382,7 @@ public struct DRYProcessor: LogitProcessor {
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        for token in history.unread {
-            history.tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
-        }
-        history.unread = []
-        if history.tokens.count > window {
-            history.tokens.removeFirst(history.tokens.count - window)
-        }
+        history.read(window: window)
         // Image placeholders can have ids past the vocabulary.
         let vocabularySize = logits.dim(-1)
         let penalties = Self.penalties(

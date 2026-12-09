@@ -113,6 +113,21 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(copy.history.tokens, [1, 2, 3, 1, 2, 5])
     }
 
+    /// Speculative decoding processes only copies; each copy reads the original's tokens once,
+    /// so the tokens still to read stay bounded however long the generation runs.
+    func testCopiesReadTheOriginalsSampledTokens() throws {
+        var original = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        original.prompt(MLXArray([Int32(1)]))
+        for i in 0 ..< 50 {
+            original.didSample(token: MLXArray([Int32(i % 7)]))
+            var copy = original.copy()
+            _ = copy.process(logits: MLX.zeros([1, 8]))
+            XCTAssertTrue(original.history.unread.isEmpty)
+        }
+        XCTAssertEqual(original.history.tokens, [1] + (0 ..< 50).map { $0 % 7 })
+    }
+
     /// With the full prompt given up front, a partial prompt from a cached generation is ignored.
     func testDRYKeepsTheWholePromptWhenTheLoopHandsOnlyItsTail() throws {
         var processor = try XCTUnwrap(
@@ -450,6 +465,31 @@ final class LogitSamplersTests: XCTestCase {
                 prompt: [1, 2, 3]))
         XCTAssertEqual(dry.count, 60)
         XCTAssertEqual(repeatedTrigrams(dry), 0, "\(dry)")
+    }
+
+    /// Under speculative decoding, DRY sees the same tokens as in plain decoding, so a draft
+    /// model that proposes other tokens leaves the greedy output unchanged.
+    func testDRYUnderSpeculativeDecodingMatchesPlainDecoding() throws {
+        let model = tinyModel()
+        let draft = withRandomState(MLXRandom.RandomState(seed: 12)) {
+            let model = Gemma3TextModel(.tinyConfiguration(vocabularySize: 100))
+            eval(model)
+            return model
+        }
+        let components = GenerationComponents().appendingDRY(
+            .init(multiplier: 3), tokenizer: WordTokenizer(words: (0 ..< 100).map { "w\($0)" }),
+            prompt: [1, 2, 3])
+        let plain = try generate(model, count: 60, components: components)
+        XCTAssertNotEqual(plain, try generate(model, count: 60), "DRY should change the output")
+        for numDraftTokens in [1, 3, 4] {
+            var iterator = try SpeculativeTokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), mainModel: model,
+                draftModel: draft, parameters: GenerateParameters(maxTokens: 60, temperature: 0),
+                numDraftTokens: numDraftTokens, components: components)
+            var tokens: [Int] = []
+            while let token = iterator.next() { tokens.append(token) }
+            XCTAssertEqual(tokens, plain, "numDraftTokens \(numDraftTokens)")
+        }
     }
 
     /// Two vocabularies that differ only where a sample of their tokens wouldn't look each find
