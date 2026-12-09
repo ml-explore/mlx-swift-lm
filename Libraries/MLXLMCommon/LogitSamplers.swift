@@ -200,6 +200,263 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     }
 }
 
+/// Penalizes tokens that would continue a repeated sequence.
+///
+/// When the context ends with a run of at least ``Settings/allowedLength`` tokens that also
+/// appears earlier, the token that followed it there loses `multiplier * base^(length -
+/// allowedLength)` from its logit, where `length` is the run so far. Sequence breakers, such as
+/// a newline, end a run. With an allowed length above zero, single words are left alone.
+///
+/// ### Pipelining
+///
+/// The processor reads each sampled token back in the next call to ``process(logits:)``, when
+/// the GPU has finished it, so decoding doesn't wait on a sync at every step.
+public struct DRYProcessor: LogitProcessor {
+    /// The settings for a DRY processor.
+    public struct Settings: Sendable, Hashable, Codable {
+        /// The penalty for the first token past ``allowedLength``. Zero or less turns DRY off.
+        public var multiplier: Float
+        /// The growth of the penalty per extra token. Values below 1 turn DRY off.
+        public var base: Float
+        /// The longest repeat without a penalty. Negative values count as zero.
+        public var allowedLength: Int
+        /// The number of recent tokens to search; a negative value searches the whole context.
+        public var window: Int
+        /// The strings that end a repeat.
+        public var breakers: [String]
+
+        /// Creates settings with the given penalty and defaults for the rest.
+        public init(
+            multiplier: Float, base: Float = 1.75, allowedLength: Int = 2, window: Int = 64,
+            breakers: [String] = ["\n", ":", "\"", "*"]
+        ) {
+            self.multiplier = multiplier
+            self.base = base
+            self.allowedLength = allowedLength
+            self.window = window
+            self.breakers = breakers
+        }
+
+        /// Whether these settings penalize anything.
+        public var isOn: Bool { multiplier > 0 && base >= 1 && window != 0 }
+
+        private enum CodingKeys: String, CodingKey {
+            case multiplier, base, allowedLength, window, breakers
+        }
+
+        /// Decodes settings, using defaults for missing values other than `multiplier`.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let defaults = Settings(multiplier: 0)
+            self.init(
+                multiplier: try container.decode(Float.self, forKey: .multiplier),
+                base: try container.decodeIfPresent(Float.self, forKey: .base) ?? defaults.base,
+                allowedLength: try container.decodeIfPresent(Int.self, forKey: .allowedLength)
+                    ?? defaults.allowedLength,
+                window: try container.decodeIfPresent(Int.self, forKey: .window)
+                    ?? defaults.window,
+                breakers: try container.decodeIfPresent([String].self, forKey: .breakers)
+                    ?? defaults.breakers)
+        }
+    }
+
+    let settings: Settings
+    let window: Int
+    let breakers: BreakerLookup
+    private(set) var history = History()
+
+    /// The tokens seen so far and the sampled tokens not yet read back.
+    final class History {
+        var tokens: [Int]
+        var unread: [MLXArray]
+
+        init(tokens: [Int] = [], unread: [MLXArray] = []) {
+            self.tokens = tokens
+            self.unread = unread
+        }
+    }
+
+    /// Whether a token ends a repeat, decided from its text the first time the token is seen.
+    final class BreakerLookup {
+        let breakers: [String]
+        let tokenizer: (any Tokenizer)?
+        var known: [Int: Bool]
+
+        init(breakers: [String], tokenizer: any Tokenizer) {
+            self.breakers = breakers.filter { !$0.isEmpty }
+            self.tokenizer = tokenizer
+            known = [:]
+        }
+
+        init(tokens: Set<Int>) {
+            breakers = []
+            tokenizer = nil
+            known = Dictionary(uniqueKeysWithValues: tokens.map { ($0, true) })
+        }
+
+        func contains(_ token: Int) -> Bool {
+            if let isBreaker = known[token] { return isBreaker }
+            guard let tokenizer, !breakers.isEmpty else { return false }
+            let text = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
+            // Compared by scalar: "\r\n" is one Character, so a Character search misses "\n".
+            let scalars = Array(text.unicodeScalars)
+            let isBreaker = breakers.contains { breaker in
+                let pattern = Array(breaker.unicodeScalars)
+                guard !pattern.isEmpty, pattern.count <= scalars.count else { return false }
+                return (0 ... scalars.count - pattern.count).contains {
+                    scalars[$0 ..< $0 + pattern.count].elementsEqual(pattern)
+                }
+            }
+            known[token] = isBreaker
+            return isBreaker
+        }
+    }
+
+    let knowsPrompt: Bool
+
+    /// Creates a processor with the given settings.
+    ///
+    /// - Parameters:
+    ///   - settings: The DRY settings.
+    ///   - tokenizer: The model's tokenizer, used to find the tokens that hold a breaker.
+    ///   - contextSize: The model's context length.
+    ///   - prompt: The full prompt, when the generation continues a prompt cache and
+    ///     ``prompt(_:)`` receives only the uncached part.
+    ///
+    /// Returns `nil` if `settings` turn DRY off.
+    public init?(
+        _ settings: Settings, tokenizer: any Tokenizer, contextSize: Int = .max,
+        prompt: [Int]? = nil
+    ) {
+        guard settings.isOn else { return nil }
+        self.init(
+            checked: settings, contextSize: contextSize,
+            breakers: BreakerLookup(breakers: settings.breakers, tokenizer: tokenizer),
+            prompt: prompt)
+    }
+
+    init?(_ settings: Settings, contextSize: Int, breakerTokens: Set<Int>, prompt: [Int]? = nil) {
+        guard settings.isOn else { return nil }
+        self.init(
+            checked: settings, contextSize: contextSize,
+            breakers: BreakerLookup(tokens: breakerTokens), prompt: prompt)
+    }
+
+    init(checked settings: Settings, contextSize: Int, breakers: BreakerLookup, prompt: [Int]?) {
+        self.settings = settings
+        window = max(0, settings.window < 0 ? contextSize : min(settings.window, contextSize))
+        self.breakers = breakers
+        knowsPrompt = prompt != nil
+        if let prompt { history.tokens = Array(prompt.suffix(window)) }
+    }
+
+    public func copy() -> Self {
+        var copy = self
+        copy.history = History(tokens: history.tokens, unread: history.unread)
+        return copy
+    }
+
+    public mutating func prompt(_ prompt: MLXArray) {
+        history.unread = []
+        guard !knowsPrompt else { return }
+        history.tokens = Array(
+            prompt.asType(.int32).reshaped(-1).asArray(Int32.self).suffix(window).map(Int.init))
+    }
+
+    public mutating func didSample(token: MLXArray) {
+        history.unread.append(token)
+    }
+
+    public func process(logits: MLXArray) -> MLXArray {
+        for token in history.unread {
+            history.tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
+        }
+        history.unread = []
+        if history.tokens.count > window {
+            history.tokens.removeFirst(history.tokens.count - window)
+        }
+        // Image placeholders can have ids past the vocabulary.
+        let vocabularySize = logits.dim(-1)
+        let penalties = Self.penalties(
+            tokens: history.tokens, settings: settings, isBreaker: breakers.contains
+        )
+        .filter { (0 ..< vocabularySize).contains($0.key) }
+        .sorted { $0.key < $1.key }
+        guard !penalties.isEmpty else { return logits }
+        let tokenIndices = MLXArray(penalties.map { Int32($0.key) })
+        return logits.asType(.float32).at[.ellipsis, tokenIndices]
+            .subtract(MLXArray(penalties.map(\.value)))
+    }
+
+    /// The penalty for each token that would extend a repeat in `tokens`.
+    static func penalties(tokens: [Int], settings: Settings, breakers: Set<Int>) -> [Int: Float] {
+        penalties(tokens: tokens, settings: settings, isBreaker: breakers.contains)
+    }
+
+    static func penalties(tokens: [Int], settings: Settings, isBreaker: (Int) -> Bool)
+        -> [Int: Float]
+    {
+        let n = tokens.count
+        let allowedLength = max(0, settings.allowedLength)
+        guard n > allowedLength else { return [:] }
+        let fromEnd = { (i: Int) in tokens[n - 1 - i] }
+
+        // A repeat never reaches past the newest breaker.
+        let maxLength = (0 ..< n).first { isBreaker(fromEnd($0)) } ?? n
+        guard maxLength >= allowedLength else { return [:] }
+
+        // Z-algorithm from the end: repeats[i] is the match length ending at position i.
+        var repeats = [Int](repeating: 0, count: n)
+        var left = 0
+        var right = 0
+        let last = n - 1
+        for k in 1 ..< n {
+            if k > right {
+                var length = 0
+                while length + k < n, fromEnd(length) == fromEnd(length + k) { length += 1 }
+                repeats[last - k] = min(length, maxLength)
+                if length > 0 {
+                    left = k
+                    right = k + length - 1
+                }
+            } else {
+                let pair = k - left
+                let rest = right - k + 1
+                if repeats[last - pair] < rest {
+                    repeats[last - k] = min(repeats[last - pair], maxLength)
+                } else {
+                    var i = right + 1
+                    while i < n, fromEnd(i) == fromEnd(i - k) { i += 1 }
+                    repeats[last - k] = min(i - k, maxLength)
+                    left = k
+                    right = i - 1
+                }
+            }
+        }
+
+        // The token after each match would extend the repeat.
+        var longest: [Int: Int] = [:]
+        for i in 0 ..< (n - 1) where repeats[i] >= allowedLength {
+            let next = fromEnd(n - 2 - i)
+            longest[next] = max(longest[next] ?? 0, repeats[i])
+        }
+        // With nothing allowed, the empty match before the first token counts too.
+        if allowedLength == 0 {
+            longest[tokens[0]] = longest[tokens[0]] ?? 0
+        }
+
+        // Computed in Double and capped, so a long repeat gets the largest finite penalty.
+        var penalties: [Int: Float] = [:]
+        for (token, length) in longest where !isBreaker(token) {
+            let penalty =
+                Double(settings.multiplier)
+                * pow(Double(settings.base), Double(length - allowedLength))
+            penalties[token] = Float(min(penalty, Double(Float.greatestFiniteMagnitude)))
+        }
+        return penalties
+    }
+}
+
 // Compiled once so each step runs as a single fused kernel.
 private let topNSigmaFilter = compile { (inputs: [MLXArray]) -> [MLXArray] in
     let (logits, n) = (inputs[0].asType(.float32), inputs[1])
@@ -221,6 +478,7 @@ private let xtcMask = compile { (inputs: [MLXArray]) -> [MLXArray] in
     return [probabilities .> leastLikelyTop]
 }
 
+extension DRYProcessor: SequentialLogitProcessor {}
 extension XTCProcessor: SequentialLogitProcessor {}
 
 /// Samplers that run after the built-in penalties, in the order you add them.
@@ -263,6 +521,27 @@ extension GenerationComponents {
             }
         }
         return appendingLogitBias(ids)
+    }
+
+    /// Returns a copy with a ``DRYProcessor``, or `self` if `settings` turn DRY off.
+    ///
+    /// - Parameters:
+    ///   - settings: The DRY settings.
+    ///   - tokenizer: The model's tokenizer, used to find the tokens that hold a breaker.
+    ///   - prompt: The full prompt, when the generation continues a prompt cache.
+    ///   - contextSize: The model's context length.
+    public func appendingDRY(
+        _ settings: DRYProcessor.Settings, tokenizer: any Tokenizer, prompt: [Int]? = nil,
+        contextSize: Int = .max
+    ) -> Self {
+        guard settings.isOn else { return self }
+        return appendingLogitProcessor {
+            DRYProcessor(
+                checked: settings, contextSize: contextSize,
+                breakers: DRYProcessor.BreakerLookup(
+                    breakers: settings.breakers, tokenizer: tokenizer),
+                prompt: prompt)
+        }
     }
 
     /// Returns a copy with an ``XTCProcessor``, or `self` if `probability` is zero.
