@@ -1733,13 +1733,14 @@ struct D1OmniTests {
             var resolved = ResolvedModelConfiguration(directory: directory)
             resolved.embeddingStorage = policy
             var loaded: D1Omni?
-            let container = try await DecisionModelFactory.shared.loadDecisionModel(
-                resolved: resolved, modelID: "test/d1-omni", using: CharTokenizerLoader()
+            let context = try await DecisionModelContext.load(
+                configuration: resolved, tokenizerLoader: CharTokenizerLoader()
             ) {
                 let created = try D1Omni(configurationData: $0)
                 loaded = created
                 return created
             }
+            let container = DecisionModelFactory.shared._wrap(context)
             let table = try #require(loaded).encoder.embedTokens
             #expect((table is FileBackedQuantizedEmbedding) == (policy == .backed))
 

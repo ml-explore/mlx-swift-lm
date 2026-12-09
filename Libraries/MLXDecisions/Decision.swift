@@ -320,13 +320,19 @@ public struct DecisionResponse: Sendable {
 }
 
 /// Raw model output for a decision request.
-struct DecisionProbabilities: Sendable, Equatable {
+public struct DecisionProbabilities: Sendable, Equatable {
     /// Per question, in request order, the probability of each option in option order.
     /// Bool questions give `[P(false), P(true)]`.
-    var probabilities: [[Double]]
+    public var probabilities: [[Double]]
 
     /// Input positions, counted as the model's reference counts them.
-    var inputTokens: Int
+    public var inputTokens: Int
+
+    /// Create the output of a decision request.
+    public init(probabilities: [[Double]], inputTokens: Int) {
+        self.probabilities = probabilities
+        self.inputTokens = inputTokens
+    }
 }
 
 /// The questions and media a decision model accepts.
@@ -340,7 +346,8 @@ public struct DecisionCapabilities: Sendable, Hashable {
     /// The most levels a score question may have, if the model limits them.
     public let maximumScoreLevels: Int?
 
-    init(
+    /// Create the capabilities of a decision model.
+    public init(
         questionKinds: Set<DecisionQuestionKind>,
         media: Set<DecisionMediaKind>,
         maximumScoreLevels: Int? = nil

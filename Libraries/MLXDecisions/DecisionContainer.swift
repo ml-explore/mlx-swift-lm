@@ -221,7 +221,9 @@ func decisionAnswers(
 // MARK: - Model plumbing
 
 /// Models that answer decision questions.
-protocol DecisionModel: BaseLanguageModel {
+///
+/// Register a loader for a new model with ``DecisionTypeRegistry``.
+public protocol DecisionModel: BaseLanguageModel {
     /// The questions and media the model accepts.
     var decisionCapabilities: DecisionCapabilities { get }
 

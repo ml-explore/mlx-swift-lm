@@ -1050,8 +1050,8 @@ struct D1Tests {
         for generator in [nil, NoSystemMessageGenerator()] as [(any MessageGenerator)?] {
             var resolved = ResolvedModelConfiguration(directory: directory)
             resolved.messageGenerator = generator
-            let (model, _) = try await DecisionModelFactory.shared.loadD1(
-                resolved: resolved, modelID: "test/d1", tokenizerLoader: Loader())
+            let (model, _) = try await DecisionTypeRegistry.loadD1(
+                resolved: resolved, tokenizerLoader: Loader())
             #expect(model.imageSettings == expected)
             #expect(type(of: model.base) == LFM2VL.self)
         }
@@ -1110,9 +1110,8 @@ struct D1Tests {
     func visionTowerLoadsOffTheConcurrencyPool() async throws {
         let (directory, _) = try tinyCheckpoint()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
-            resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/d1",
-            tokenizerLoader: Loader())
+        let (model, tokenizer) = try await DecisionTypeRegistry.loadD1(
+            resolved: ResolvedModelConfiguration(directory: directory), tokenizerLoader: Loader())
         let holder = try #require(model.onDemandComponents.first)
         let base = model.base
         let gate = NSLock()
@@ -1148,8 +1147,8 @@ struct D1Tests {
         defer { try? FileManager.default.removeItem(at: directory) }
         var resolved = ResolvedModelConfiguration(directory: directory)
         resolved.excludedComponents = [.vision]
-        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
-            resolved: resolved, modelID: "test/d1", tokenizerLoader: Loader())
+        let (model, tokenizer) = try await DecisionTypeRegistry.loadD1(
+            resolved: resolved, tokenizerLoader: Loader())
         let decider = container(model, tokenizer: tokenizer)
 
         _ = try await decider.predict(state: "A B", questions: ["route": route])
