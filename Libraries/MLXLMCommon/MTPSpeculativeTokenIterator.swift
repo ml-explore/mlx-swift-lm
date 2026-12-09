@@ -273,7 +273,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             self.draftSampler = self.sampler
         }
 
-        self.maxTokens = parameters.maxTokens
         // A round presents `blockSize` positions at once, and a sliding layer can only show a
         // query the `maxSize` entries before it. Past that the extra drafts still decode
         // correctly -- masks are position-relative and the staged view is clamped -- but the
@@ -300,14 +299,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             }
         if !usesNativeHybridRewind {
             guard
-                let probe = self.mainCacheStorage.beginRound(
+                let probe = mainCacheStorage.beginRound(
                     maximumPositions: effectiveBlockSize)
             else {
                 throw MTPInitializationError.unsupportedSpeculativeCache
             }
-            self.mainCacheStorage.rollback(probe)
+            mainCacheStorage.rollback(probe)
         }
 
+        self.maxTokens = try parameters.prefill.begin(
+            cached: mainCacheStorage.processedTokenCount, input: input.text,
+            maxTokens: parameters.maxTokens)
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
         let preservesChunking =
@@ -357,7 +359,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// `LMOutput.state`.
     mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
         processor?.prompt(input.text.tokens)
-        prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
         let cachePositionBeforePrefill = mainCacheStorage.processedTokenCount
         let needsFullPromptHidden = drafter.requiresPromptPrefill || continuationToResume != nil
