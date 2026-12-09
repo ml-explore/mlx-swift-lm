@@ -813,6 +813,15 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
         }
     }
 
+    /// Copies the pending checkpoints when the ring is full, since every write from then on
+    /// evicts.
+    private func copyPendingCheckpointsBeforeEviction() {
+        let live = wrapped ? (keys?.dim(2) ?? 0) : idx
+        if live >= storageCapacity, !pendingCheckpointCopies.isEmpty {
+            copyPendingCheckpoints()
+        }
+    }
+
     /// A later write would replace rows that checkpoints past `offset` still describe.
     private func dropPendingCheckpointCopies(above offset: Int) {
         pendingCheckpointCopies.removeAll { ($0.checkpoint?.offset ?? .max) > offset }
@@ -1056,10 +1065,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             return logicalView(tail: maxCacheSize) ?? (keys, values)
         }
         let live = wrapped ? (self.keys?.dim(2) ?? 0) : idx
-        // Every write from here on evicts.
-        if live >= storageCapacity, !pendingCheckpointCopies.isEmpty {
-            copyPendingCheckpoints()
-        }
+        copyPendingCheckpointsBeforeEviction()
         let result =
             if count == 1 {
                 updateInPlace(keys: keys, values: values)
@@ -1092,6 +1098,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
                 mask: mask)
         }
         wrappedFlag = wrapped
+        copyPendingCheckpointsBeforeEviction()
         let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
         let windowMask = attentionWindowMask(rows: ringKeys.dim(2))
         return MLXFast.scaledDotProductAttention(
