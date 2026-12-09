@@ -36,9 +36,10 @@ public struct SignedBlockHadamard: Sendable, Equatable {
     ///   - x: Values whose last axis is a multiple of ``blockSize``.
     ///   - signs: One ±1 per element of the last axis.
     ///   - useKernel: Whether to run the fused Metal kernel, for blocks up to
-    ///     ``maximumKernelBlockSize``. It has no gradient, so pass `true` only outside training.
+    ///     ``maximumKernelBlockSize`` on the GPU. It has no gradient, so pass `true` only outside
+    ///     training.
     public func forward(_ x: MLXArray, signs: MLXArray, useKernel: Bool = false) -> MLXArray {
-        guard useKernel, blockSize <= Self.maximumKernelBlockSize else {
+        guard usesKernel(useKernel) else {
             return transform(x.asType(.float32) * signs).asType(x.dtype)
         }
         return SignedBlockHadamardKernel.rotate(
@@ -53,12 +54,19 @@ public struct SignedBlockHadamard: Sendable, Equatable {
     ///   - signs: One ±1 per element of the last axis.
     ///   - useKernel: As in ``forward(_:signs:useKernel:)``.
     public func inverse(_ x: MLXArray, signs: MLXArray, useKernel: Bool = false) -> MLXArray {
-        guard useKernel, blockSize <= Self.maximumKernelBlockSize else {
+        guard usesKernel(useKernel) else {
             return (transform(x.asType(.float32)) * signs).asType(x.dtype)
         }
         return SignedBlockHadamardKernel.rotate(
             blocks(x, signs: signs), signs: signs, inverse: true
         ).reshaped(x.shape)
+    }
+
+    /// Whether to run the kernel: it was asked for, holds the block, and the default device is the
+    /// GPU, the only device the kernel runs on.
+    private func usesKernel(_ useKernel: Bool) -> Bool {
+        useKernel && blockSize <= Self.maximumKernelBlockSize
+            && Device.defaultDevice().deviceType == .gpu
     }
 
     /// `x` with its last axis split into blocks, the shape the kernel reads.

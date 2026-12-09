@@ -208,6 +208,37 @@ final class HadamardQuantizedTests: XCTestCase {
         assertClose(layer.asLinear(x), expectedLogits)
     }
 
+    /// The kernel runs only on the GPU, so inference on the CPU rotates with ops.
+    func testInferenceRotatesOnTheCPU() {
+        let (count, dimensions, groupSize, bits) = (16, 64, 32, 4)
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(dimensions)
+        let (weight, scales, biases) = quantized(
+            Self.values([8, dimensions]), groupSize: groupSize, bits: bits)
+        let linear = HadamardQuantizedLinear(
+            weight: weight, scales: scales, biases: biases, signs: signs,
+            groupSize: groupSize, bits: bits, rotation: rotation)
+        let embedding = HadamardQuantizedEmbedding(
+            replacing: Embedding(weight: Self.values([count, dimensions])), groupSize: groupSize,
+            bits: bits, rotation: rotation)
+        embedding.update(parameters: ModuleParameters.unflattened(["signs": signs]))
+        linear.train(false)
+        embedding.train(false)
+        let ids = MLXArray([3, 5, 1])
+        let x = Self.values([3, dimensions], phase: 1)
+
+        func outputs() -> [MLXArray] {
+            let values = [linear(x), embedding(ids), embedding.asLinear(x)]
+            eval(values)
+            return values
+        }
+        let gpu = outputs()
+        let cpu = Device.withDefaultDevice(.cpu) { outputs() }
+        for (actual, expected) in zip(cpu, gpu) {
+            assertClose(actual, expected, rtol: 1e-3, atol: 1e-3)
+        }
+    }
+
     // MARK: - Substitution
 
     private final class TinyMLP: Module {
