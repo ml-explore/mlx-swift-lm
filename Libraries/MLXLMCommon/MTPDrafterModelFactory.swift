@@ -73,6 +73,9 @@ public class MTPDrafterRegistry: AbstractModelRegistry, @unchecked Sendable {
     public static let lfm2_8B_A1B_dspark = ModelConfiguration(
         id: "LiquidAI/LFM2.5-8B-A1B-DSpark"
     )
+    public static let nanbeige4_3_3B_dflash2 = ModelConfiguration(
+        id: "Nanbeige/Nanbeige4.3-3B-Dflash2"
+    )
 
     private static func all() -> [ModelConfiguration] {
         [
@@ -82,6 +85,7 @@ public class MTPDrafterRegistry: AbstractModelRegistry, @unchecked Sendable {
             lfm2_1_2B_instruct_dspark,
             lfm2_2_6B_dspark,
             lfm2_8B_A1B_dspark,
+            nanbeige4_3_3B_dflash2,
         ]
     }
 }

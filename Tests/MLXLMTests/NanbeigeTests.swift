@@ -221,6 +221,94 @@ final class NanbeigeTests: XCTestCase {
             "warm continuation diverged from cold full prefill")
     }
 
+    // MARK: - Drafter features
+
+    /// A drafter reads the output of logical layer `p * layers + i`. Normalized, the last layer
+    /// of each loop pass is the final hidden state of a model with that many passes, and
+    /// reading features leaves the logits unchanged.
+    func testDrafterFeaturesAreLogicalLayerOutputs() throws {
+        let looped = makeModel(try makeConfig(), seed: 5)
+        var singleConfig = try makeConfig()
+        singleConfig.numLoops = 1
+        let single = makeModel(singleConfig, seed: 5)
+        let tokens = textTokens(9)[.newAxis]
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [2, 5]
+
+        let output = looped(LMInput.Text(tokens: tokens), cache: nil, state: state)
+        let features = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
+        XCTAssertEqual(features.shape, [1, 9, 128])
+
+        let norm = looped.model.norm
+        XCTAssertLessThanOrEqual(
+            maxAbsDiff(norm(features[0..., 0..., ..<64]), single.hiddenStates(tokens, cache: nil)),
+            1e-5)
+        XCTAssertLessThanOrEqual(
+            maxAbsDiff(norm(features[0..., 0..., 64...]), looped.hiddenStates(tokens, cache: nil)),
+            1e-5)
+        XCTAssertLessThanOrEqual(maxAbsDiff(output.logits, looped(tokens, cache: nil)), 1e-5)
+    }
+
+    /// A chunked prefill for a drafter emits one feature row per prompt token, as one forward
+    /// of the whole prompt does, and the logits of the last row.
+    func testChunkedPrepareEmitsFeaturesOfEveryPromptRow() throws {
+        let model = makeModel(try makeConfig(), seed: 9)
+        let tokens = textTokens(40)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpTargetLayerIdsKey] = [0, 4]
+        let full = model(
+            LMInput.Text(tokens: tokens[.newAxis]), cache: try model.newCache(parameters: nil),
+            state: state)
+        let fullFeatures = try XCTUnwrap(full.state?[mtpLastHiddenStatesKey])
+
+        let cache = try model.newCache(parameters: nil)
+        let result = try model.prepare(
+            LMInput(text: .init(tokens: tokens)), cache: cache, state: state,
+            prefill: .init(stepSize: 16))
+        guard case .logits(let output) = result else {
+            return XCTFail("a drafter's prefill evaluates the last row")
+        }
+        let features = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
+
+        XCTAssertEqual(features.shape, [1, 40, 128])
+        XCTAssertEqual(output.logits.dim(1), 1)
+        XCTAssertLessThanOrEqual(
+            maxAbsDiff(features, fullFeatures), MatmulPrecision.splitTolerance)
+        XCTAssertLessThanOrEqual(
+            maxAbsDiff(output.logits[0..., -1, 0...], full.logits[0..., -1, 0...]),
+            MatmulPrecision.splitTolerance)
+        XCTAssertTrue(cache.allSatisfy { $0.offset == 40 })
+    }
+
+    func testPrepareWithoutDrafterLeavesTheLastTokenToTheIterator() throws {
+        let model = makeModel(try makeConfig())
+        for (length, remaining) in [(40, 1), (10, 10)] {
+            let result = try model.prepare(
+                LMInput(text: .init(tokens: textTokens(length))),
+                cache: try model.newCache(parameters: nil), state: nil,
+                prefill: .init(stepSize: 16))
+            guard case .tokens(let rest) = result else {
+                return XCTFail("without a drafter the iterator evaluates the last token")
+            }
+            XCTAssertEqual(rest.tokens.size, remaining)
+        }
+    }
+
+    /// Every forward goes through `attentionWithCacheUpdate`, so a quantized cache starts
+    /// quantized and the prefill never holds a full-precision copy.
+    func testQuantizedCacheStartsCompressed() throws {
+        // Quantization groups of 64 need a head as wide as a group.
+        var config = try makeConfig()
+        config.headDim = 64
+        let model = makeModel(config)
+        let quantized = try model.newCache(
+            parameters: GenerateParameters(kvBits: 8, kvGroupSize: 64, quantizedKVStart: 0))
+        XCTAssertTrue(quantized.allSatisfy { $0 is QuantizedKVCache })
+        XCTAssertTrue(try model.newCache(parameters: nil).allSatisfy { $0 is KVCacheSimple })
+    }
+
     // MARK: - Chat conventions
 
     /// Nanbeige declares its own tool-call format and reasoning config via
@@ -231,13 +319,16 @@ final class NanbeigeTests: XCTestCase {
         XCTAssertEqual(model.toolCallFormat, .xmlFunction)
     }
 
-    /// Qwen-compatible thinking tags and tool-call boundary, without claiming
-    /// support for the original Qwen3 family's hard-budget transition.
-    func testDeclaresTaggedReasoningProtocol() throws {
+    /// Qwen-compatible thinking tags and tool-call boundary. The budget transition
+    /// is the only difference from the tagged protocol.
+    func testDeclaresTaggedReasoningProtocolWithMeasuredBudgetTransition() throws {
         let model = makeModel(try makeConfig())
         let config = try XCTUnwrap(model.reasoningConfig)
-        XCTAssertEqual(config, QwenReasoningProtocol.tagged)
+        let transition = ReasoningBudgetTransition(
+            beforeEndDelimiter: "\n", afterEndDelimiter: "\n\n")
+        XCTAssertEqual(config.budgetTransition, transition)
         XCTAssertEqual(config.implicitEndDelimiters, ["<tool_call>"])
-        XCTAssertNil(config.budgetTransition)
+        XCTAssertEqual(
+            config, QwenReasoningProtocol.tagged.declaringBudgetTransition(transition))
     }
 }
