@@ -290,14 +290,18 @@ public class EvalTests: XCTestCase {
             let parameters = GenerateParameters(
                 maxTokens: 6, temperature: 0, logProbabilities: 5, logProbabilitySource: .model)
 
-            func run(inPlace: Bool, speculative: Bool) throws -> [GenerateTokenLogProbabilities] {
+            func run(
+                inPlace: Bool, speculative: Bool, prefillLogits: Bool = false
+            ) throws -> [GenerateTokenLogProbabilities] {
                 let components = GenerationComponents(logitProcessorFactory: {
                     MaskLowTokens(inPlace: inPlace)
                 })
                 var iterator: any TokenIteratorProtocol =
                     speculative
                     ? try SpeculativeTokenIterator(
-                        input: prompt, mainModel: model, draftModel: model,
+                        input: prompt,
+                        mainModel: prefillLogits ? LogitsPrefillModel(model) : model,
+                        draftModel: model,
                         parameters: parameters, numDraftTokens: 3, components: components)
                     : try TokenIterator(
                         input: prompt, model: model, parameters: parameters,
@@ -312,9 +316,11 @@ public class EvalTests: XCTestCase {
                 return values
             }
 
-            for speculative in [false, true] {
-                let expected = try run(inPlace: false, speculative: speculative)
-                let actual = try run(inPlace: true, speculative: speculative)
+            for (speculative, prefillLogits) in [(false, false), (true, false), (true, true)] {
+                let expected = try run(
+                    inPlace: false, speculative: speculative, prefillLogits: prefillLogits)
+                let actual = try run(
+                    inPlace: true, speculative: speculative, prefillLogits: prefillLogits)
                 XCTAssertEqual(actual.count, expected.count)
                 for (a, e) in zip(actual, expected) {
                     XCTAssertEqual(a.chosen.token, e.chosen.token)
@@ -326,6 +332,34 @@ public class EvalTests: XCTestCase {
                 XCTAssertTrue(
                     expected.contains { $0.topLogProbabilities.contains { $0.token < 50 } })
             }
+        }
+    }
+
+    /// Prefills the whole prompt and returns its logits, as a vision model does, so the first
+    /// token comes from `prepare`.
+    private final class LogitsPrefillModel: Module, LanguageModel {
+        let base: any LanguageModel
+
+        init(_ base: any LanguageModel) {
+            self.base = base
+            super.init()
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+            prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .logits(base(input.text[text: .newAxis], cache: cache, state: state))
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            base(input, cache: cache, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters)
         }
     }
 
