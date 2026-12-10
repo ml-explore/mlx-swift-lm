@@ -17,6 +17,7 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
     public let r: Int
     public let loraAlpha: Float
     public let loraDropout: Float
+    /// The adapted module names, or one regular expression when PEFT saved a string.
     public let targetModules: [String]
     public let useDora: Bool
     /// Whether the scale is `lora_alpha / sqrt(r)` (rank-stabilized LoRA) instead of
@@ -34,6 +35,10 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
     public let loraBias: Bool
     /// The token sequence that switches an activated LoRA (aLoRA) on.
     public let aloraInvocationTokens: [Int]
+    /// Parameters adapted directly, such as the stacked weights of mixture-of-experts layers.
+    public let targetParameters: [String]
+    /// Base layer ranges repeated to build a deeper model before the adapter applies.
+    public let layerReplication: [[Int]]
 
     enum CodingKeys: String, CodingKey {
         case peftType = "peft_type"
@@ -49,6 +54,8 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         case bias = "bias"
         case loraBias = "lora_bias"
         case aloraInvocationTokens = "alora_invocation_tokens"
+        case targetParameters = "target_parameters"
+        case layerReplication = "layer_replication"
     }
 
     public init(from decoder: Decoder) throws {
@@ -63,7 +70,11 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
                 debugDescription: "PEFT LoRA dropout must be in the range [0, 1)")
         }
         self.loraDropout = loraDropout
-        targetModules = try c.decode([String].self, forKey: .targetModules)
+        if let pattern = try? c.decode(String.self, forKey: .targetModules) {
+            targetModules = [pattern]
+        } else {
+            targetModules = try c.decode([String].self, forKey: .targetModules)
+        }
         useDora = try c.decodeIfPresent(Bool.self, forKey: .useDora) ?? false
         useRslora = try c.decodeIfPresent(Bool.self, forKey: .useRslora) ?? false
         rankPattern = try c.decodeIfPresent([String: Int].self, forKey: .rankPattern) ?? [:]
@@ -73,6 +84,9 @@ public struct PEFTAdapterConfiguration: Codable, Sendable {
         loraBias = try c.decodeIfPresent(Bool.self, forKey: .loraBias) ?? false
         aloraInvocationTokens =
             try c.decodeIfPresent([Int].self, forKey: .aloraInvocationTokens) ?? []
+        targetParameters =
+            try c.decodeIfPresent([String].self, forKey: .targetParameters) ?? []
+        layerReplication = try c.decodeIfPresent([[Int]].self, forKey: .layerReplication) ?? []
     }
 
     /// The factor applied to the adapter's output.
@@ -124,8 +138,9 @@ extension LoRAContainer {
     /// - Throws: ``ModelAdapterError/unsupportedAdapterType(_:)`` if the
     ///   adapter is not LORA, or if it sets `use_dora=true`, a `rank_pattern` or
     ///   `alpha_pattern` that differs from `r` or `lora_alpha`, `modules_to_save`, trained
-    ///   biases (`bias` other than `none` with bias weights in the file), `lora_bias`, or
-    ///   `alora_invocation_tokens`.
+    ///   biases (`bias` other than `none` with bias weights in the file), `lora_bias`,
+    ///   `alora_invocation_tokens`, `target_parameters`, `layer_replication`, or trained token
+    ///   deltas.
     public static func fromPEFT(directory: URL, numLayers: Int = 1024) throws -> LoRAContainer {
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
@@ -160,6 +175,13 @@ extension LoRAContainer {
         if !peft.aloraInvocationTokens.isEmpty {
             throw ModelAdapterError.unsupportedAdapterType(
                 "PEFT LORA with alora_invocation_tokens")
+        }
+        if !peft.targetParameters.isEmpty {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with target_parameters")
+        }
+        // The adapter's layers follow the replicated stack, not the model's own layers.
+        if !peft.layerReplication.isEmpty {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with layer_replication")
         }
 
         let weightsURL = directory.appending(component: "adapter_model.safetensors")
@@ -211,6 +233,9 @@ extension LoRAContainer {
             } else if k.contains("lora_") {
                 // An embedding's lora_embedding_A, or a key with an adapter name such as
                 // lora_A.default.weight, holds deltas this loader would drop.
+                throw ModelAdapterError.unsupportedAdapterType("PEFT LORA weight \(key)")
+            } else if k.contains("trainable_tokens_") {
+                // Token rows trained through trainable_token_indices.
                 throw ModelAdapterError.unsupportedAdapterType("PEFT LORA weight \(key)")
             } else {
                 // Other bookkeeping tensors hold no LoRA weights.

@@ -58,6 +58,8 @@ struct PEFTAdapterTests {
         ", \"alpha_pattern\": {\"q_proj\": 16}",
         ", \"lora_bias\": true",
         ", \"alora_invocation_tokens\": [42, 43]",
+        ", \"target_parameters\": [\"experts.gate_up_proj\"]",
+        ", \"layer_replication\": [[0, 1], [0, 1]]",
     ])
     func settingsTheContainerCannotHoldAreRejected(extra: String) throws {
         let directory = try adapterDirectory(config: config(extra))
@@ -79,6 +81,36 @@ struct PEFTAdapterTests {
         var arrays = try MLX.loadArrays(url: url)
         arrays["base_model.model.model.layers.0.q_proj.bias"] = MLXArray.zeros([Self.width])
         try save(arrays: arrays, url: url)
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    /// PEFT saves `target_modules` as a regular expression when it was given as a string.
+    @Test
+    func targetModulesAsARegularExpressionAreAccepted() throws {
+        let directory = try adapterDirectory(
+            config: """
+                {"peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": ".*q_proj"}
+                """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory)
+
+        #expect(adapter.configuration.loraParameters.scale == 2)
+    }
+
+    /// Token deltas from `trainable_token_indices` have no `lora_` in their keys.
+    @Test
+    func trainedTokenDeltasAreRejected() throws {
+        let directory = try adapterDirectory(config: config())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: url)
+        arrays["base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta"] =
+            MLXArray.zeros([2, Self.width])
+        try save(arrays: arrays, url: url)
+
         #expect(throws: ModelAdapterError.self) {
             try LoRAContainer.fromPEFT(directory: directory)
         }
@@ -163,6 +195,41 @@ struct PEFTAdapterTests {
         #expect(throws: (any Error).self) {
             try adapter.load(into: TwoLayerModel())
         }
+    }
+
+    /// `update` pairs layers with zip, so weights for a layer the model lacks were dropped.
+    @Test
+    func layersBeyondTheModelAreRejected() throws {
+        let directory = try adapterDirectory(config: config(), layers: [0, 1, 2])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = TwoLayerModel()
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory)
+        #expect(throws: (any Error).self) {
+            try adapter.load(into: model)
+        }
+        #expect(!(model.model.layers[0].qProj is LoRALinear))
+    }
+
+    /// A load that fails on a later layer takes back the adapters it added to earlier ones.
+    @Test
+    func aFailedLoadLeavesTheModelUnchanged() throws {
+        let directory = try adapterDirectory(config: config(), layers: [0, 1])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(component: "adapter_model.safetensors")
+        var arrays = try MLX.loadArrays(url: url)
+        arrays["base_model.model.model.layers.1.q_proj.lora_A.weight"] = MLXArray.zeros([
+            4, Self.width + 1,
+        ])
+        try save(arrays: arrays, url: url)
+        let model = TwoLayerModel()
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory)
+        #expect(throws: (any Error).self) {
+            try adapter.load(into: model)
+        }
+        #expect(!(model.model.layers[0].qProj is LoRALinear))
+        #expect(!(model.model.layers[1].qProj is LoRALinear))
     }
 
     @Test
