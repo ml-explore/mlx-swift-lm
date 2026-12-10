@@ -59,6 +59,13 @@ struct EmbedderReferenceTests {
     }
 
     @Test
+    func lastPoolingOfARowWithoutTokensIsZero() {
+        let pooled = Pooling(strategy: .last)(
+            output([2, 4, 6, 8], width: 2), mask: MLXArray([Int32(0), 0]).reshaped(1, 2))
+        #expect(values(pooled) == [0, 0])
+    }
+
+    @Test
     func meanPoolingOfARowWithoutTokensIsZero() {
         let pooled = Pooling(strategy: .mean)(
             output([2, 4, 6, 8], width: 2), mask: MLXArray([Int32(0), 0]).reshaped(1, 2))

@@ -219,7 +219,10 @@ open class Pooling: Module {
                 MLXArray(Int32(0)))
             let gathered = MLX.takeAlong(
                 hiddenStates, lastIndices.expandedDimensions(axes: [1, 2]), axis: 1)
-            return MLX.squeezed(gathered, axis: 1)
+            // A row without tokens pools to zero, as mean and max pooling do.
+            let hasTokens = (mask .!= 0).any(axis: -1, keepDims: true)
+            return which(
+                hasTokens, MLX.squeezed(gathered, axis: 1), MLXArray(0).asType(hiddenStates.dtype))
         case .cls:
             return inputs.pooledOutput ?? inputs.hiddenStates![0..., 0, 0...]
         case .none:
