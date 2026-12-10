@@ -155,6 +155,11 @@ public protocol MTPDrafterArchitecture: MTPDrafterModel {
     /// checkpoint of its model types.
     static var architecture: String? { get }
 
+    /// Whether the checkpoint with `configuration` is this drafter's. The default
+    /// reads ``architecture``. Override it when other drafters declare the same
+    /// architecture.
+    static func reads(_ configuration: Data) -> Bool
+
     /// Creates the drafter from the `config.json` of a `modelType` checkpoint.
     init(modelType: String, configuration: Data) throws
 }
@@ -164,8 +169,7 @@ extension MTPDrafterArchitecture {
 
     public static var architecture: String? { nil }
 
-    /// Whether the checkpoint with `configuration` is this drafter's.
-    static func reads(_ configuration: Data) -> Bool {
+    public static func reads(_ configuration: Data) -> Bool {
         guard let architecture else { return true }
         let checkpoint = try? JSONDecoder.json5().decode(
             CheckpointArchitectures.self, from: configuration)
