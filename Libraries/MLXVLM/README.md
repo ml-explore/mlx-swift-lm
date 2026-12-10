@@ -124,8 +124,8 @@ through the `.inkling` tool-call format. A thinking budget closes the thinking f
 with `<|end_message|>`, and the model answers in its next frame.
 
 Thinking Machines ship a DSpark draft in `mtp.safetensors`. With that file beside the
-weights, call `Inkling2DSparkRegistration.register()` and load the drafter from the
-model's directory with `MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
+weights, load the drafter from the model's directory with
+`MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
 per round, greedy or sampled. Every verify pass reads the experts of all its tokens, so
 measure on your machine: on an M6 Mac mini, 4-bit Mini decodes about 40 tokens per second
 without the draft and 35 with 2 drafts per round (`blockSize: 3`). The draft is faster only
@@ -138,6 +138,24 @@ variance-normalized caches are not supported. Rotating capacity can retain a tai
 but not a pinned prefix.
 
 See [llm-tool](../../Tools/llm-tool)
+
+# LFM2-VL
+
+`LFM2VLProcessor` prepares images as transformers' `Lfm2VlProcessor` does; its documentation
+describes the resize, decoding and errors. Callers who used it before will also notice:
+
+- The processor settings are read as mlx-vlm reads them: `processor_config.json` overrides
+  `preprocessor_config.json`, and a missing `resample` is bicubic. The files' tiling settings
+  (`do_image_splitting`, `min_tiles`, `max_tiles`, `use_thumbnail`) are ignored, as mlx-vlm
+  ignores them, so tiling stays on although LiquidAI's MLX repos turn it off. A value of the
+  wrong type keeps its default. A `resample` other than 2 (bilinear) or 3 (bicubic) fails the
+  load.
+- Extra `<image>` in system, assistant and tool messages and in tool specs are read as text,
+  so a reply that contains `<image>` does not break the next turns. transformers raises on
+  those.
+- A prompt can hold several images of different sizes.
+- A `resize` of 0 × 0, an `image_mean` or `image_std` that is not 1 or 3 values long, and a
+  tokenizer without the image tokens throw `VLMError`.
 
 # Adding a Model
 

@@ -507,7 +507,8 @@ public final class VLMModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -552,7 +553,8 @@ public final class VLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            embeddingStorage: configuration.embeddingStorage)
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
@@ -582,6 +584,12 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    // LFM2-VL image settings can span both files.
+    if processorType == "Lfm2VlProcessor",
+        let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
+    {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)
 }
@@ -663,6 +671,9 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     }
 
     public static func drafters() -> [any MTPDrafterArchitecture.Type] {
-        [Gemma4AssistantDraftModel.self, Qwen35VLMNextNDraftModel.self]
+        [
+            Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
+            Qwen35VLMNextNDraftModel.self,
+        ]
     }
 }

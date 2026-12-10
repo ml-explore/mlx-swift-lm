@@ -1257,6 +1257,17 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             let liveRows = wrapped ? maxCacheSize : idx
             let cappedOffset = min(maxCacheSize - 1, liveRows)
 
+            // A narrower window measures the pinned prefix by position. Once the cache has
+            // evicted, the rows after the prefix sit `offset - cappedOffset` positions later
+            // than their row.
+            if keep > 0, actualWindowSize < maxCacheSize {
+                guard offset + n > actualWindowSize || returnArray else { return .causal }
+                let rinds = MLXArray(Int32(0) ..< Int32(cappedOffset + n))[.newAxis]
+                let keys = which(rinds .< keep, rinds, rinds + (offset - cappedOffset))
+                let queries = MLXArray(Int32(offset) ..< Int32(offset + n))[0..., .newAxis]
+                return .array((queries .>= keys) & (queries .< keys + actualWindowSize))
+            }
+
             // Decide if we need an array mask
             if cappedOffset + n > actualWindowSize || returnArray {
                 // A different attention window must not force the pinned prefix visible.
@@ -1283,27 +1294,33 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             if rewindCapacity > 0 {
                 let live = wrapped ? storageCapacity : idx
                 let count = Swift.min(maxCacheSize - 1, live) + 1
-                guard count > windowSize else { return .none }
-                return .array(MLXArray(0 ..< count) .>= (count - windowSize))
+                let pinsNarrowerWindow = keep > 0 && windowSize < maxCacheSize
+                guard count > windowSize || (pinsNarrowerWindow && offset >= windowSize) else {
+                    return .none
+                }
+                // The write returns the window oldest first, so the new token is the last row.
+                return .array(windowMask(rows: count, newest: count - 1, windowSize: windowSize))
             }
 
             // May need a mask when window_size < max_size and cache has wrapped
             if offset >= windowSize, maxCacheSize > windowSize {
-                var currentIdx = idx
-                if currentIdx >= maxCacheSize {
-                    currentIdx = 0
-                }
-
                 let maskSize = (!wrapped && idx < maxCacheSize) ? idx + 1 : maxCacheSize
-                let mask = MLXArray(0 ..< Int32(maskSize)) .>= Int32(maskSize - windowSize)
-
-                // Roll the mask to account for rotation
-                let rolledMask = roll(mask, shift: currentIdx + 1)
-
-                return .array(rolledMask)
+                // A full ring writes the new token just after the pinned prefix.
+                let newest = idx >= maxCacheSize ? keep : idx
+                return .array(windowMask(rows: maskSize, newest: newest, windowSize: windowSize))
             }
             return .none
         }
+    }
+
+    /// The rows a single new token sees through a window narrower than the cache. A pinned row
+    /// is as old as its position; the others count back from the new token around the ring.
+    private func windowMask(rows: Int, newest: Int, windowSize: Int) -> MLXArray {
+        let row = MLXArray(Int32(0) ..< Int32(rows))
+        let ring = Int32(Swift.max(maxCacheSize - keep, 1))
+        let age = which(
+            row .< Int32(keep), Int32(offset) - row, (Int32(newest) + ring - row) % ring)
+        return age .< Int32(windowSize)
     }
 
     public var debugDescription: String {
@@ -3121,7 +3138,8 @@ public func quantizedScaledDotProductAttention(
     mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
     groupSize: Int = 64,
     bits: Int = 8,
-    mode: QuantizationMode = .affine
+    mode: QuantizationMode = .affine,
+    sinks: MLXArray? = nil
 ) -> MLXArray {
 
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
@@ -3178,7 +3196,21 @@ public func quantizedScaledDotProductAttention(
         break
     }
 
-    let attentionWeights = softmax(scores, axis: -1)
+    var attentionWeights: MLXArray
+    if let sinks {
+        precondition(
+            sinks.ndim == 1 && sinks.dim(0) == nQHeads,
+            "sinks must have one value per query head")
+        // Each head's sink is an extra logit that takes softmax mass but has no
+        // value row, as in `MLXFast.scaledDotProductAttention(sinks:)`.
+        let headShape = nRepeats > 1 ? [1, nKVHeads, nRepeats, 1, 1] : [1, nQHeads, 1, 1]
+        var sinkScores = sinks.asType(scores.dtype).reshaped(headShape)
+        sinkScores = broadcast(sinkScores, to: Array(scores.shape.dropLast()) + [1])
+        attentionWeights = softmax(concatenated([sinkScores, scores], axis: -1), axis: -1)
+        attentionWeights = attentionWeights[.ellipsis, 1...]
+    } else {
+        attentionWeights = softmax(scores, axis: -1)
+    }
 
     // Compute output using quantized matmul
     var output = quantizedMM(

@@ -427,9 +427,8 @@ public struct Inkling2Processor: UserInputProcessor {
         }
         tokens = expanded
 
-        let promptArray = MLXArray(tokens).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+            text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)),
             image: .init(
                 pixels: concatenated(processed.map(\.0)), frames: processed.map(\.1)))
     }

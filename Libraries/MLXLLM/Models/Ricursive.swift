@@ -380,8 +380,9 @@ private final class RicursiveBackbone: Module {
     }
 }
 
-public final class RicursiveModel: Module, LLMModel {
+public final class RicursiveModel: Module, LLMModel, InputOnlyEmbeddingsProviding {
     public let vocabularySize: Int
+    public var inputOnlyEmbeddings: [Embedding] { [model.embedTokens] }
     public let configuration: RicursiveConfiguration
 
     @ModuleInfo fileprivate var model: RicursiveBackbone

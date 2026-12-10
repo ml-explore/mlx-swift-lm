@@ -540,11 +540,8 @@ final class Gemma4TextRouter: Module {
 
         let scores = proj(normed)
 
-        let topKIndices = MLX.argPartition(scores, kth: -topKExperts, axis: -1)[
-            .ellipsis, (-topKExperts)...,
-        ]
-        var topKWeights = MLX.takeAlong(scores, topKIndices, axis: -1)
-        topKWeights = MLX.softmax(topKWeights, axis: -1)
+        let (topKIndices, topKScores) = moeRouterTopK(scores, k: topKExperts, normalize: false)
+        var topKWeights = MLX.softmax(topKScores, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)
         return (topKIndices, topKWeights)
     }
@@ -565,6 +562,7 @@ final class Gemma4TextExperts: Module {
             hiddenDims: moeIntermediateSize,
             numExperts: numExperts,
             activation: geluApproximate,
+            activationProduct: compiledGeluApproximateProduct,
             bias: false
         )
         super.init()
@@ -578,11 +576,17 @@ final class Gemma4TextExperts: Module {
         let hidden = x.dim(2)
         let topK = topKIndices.dim(-1)
 
-        let expertOutput = switchGLU(
-            x.reshaped(batch * length, hidden),
-            topKIndices.reshaped(batch * length, topK)
-        )
-        let weights = topKWeights.reshaped(batch * length, topK).asType(expertOutput.dtype)
+        let flatX = x.reshaped(batch * length, hidden)
+        let flatIndices = topKIndices.reshaped(batch * length, topK)
+        let flatWeights = topKWeights.reshaped(batch * length, topK)
+        let castWeights = flatWeights.asType(flatX.dtype)
+        if switchGLU.supportsDirectWeightedReduction(flatX, flatIndices, weights: castWeights) {
+            return switchGLU.callAndWeightedReduce(
+                flatX, flatIndices, weights: castWeights, fuseSortedReduction: true
+            ).reshaped(batch, length, hidden)
+        }
+        let expertOutput = switchGLU(flatX, flatIndices)
+        let weights = flatWeights.asType(expertOutput.dtype)
         return weightedExpertSum(expertOutput, weights).reshaped(batch, length, hidden)
     }
 }
@@ -1201,12 +1205,17 @@ final class Gemma4TextBackbone: Module {
 
 /// Module-internal — also consumed by `Gemma4Assistant.swift` (the MTP drafter
 /// reaches `embed_tokens` / `embed_scale` / `config.layer_types` through this).
-final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
+final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding
+{
     let config: Gemma4TextConfiguration
     let finalLogitSoftcapping: Float?
 
     @ModuleInfo(key: "model") var model: Gemma4TextBackbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    var inputOnlyEmbeddings: [Embedding] {
+        [model.embedTokensPerLayer].compactMap { $0 } + (lmHead == nil ? [] : [model.embedTokens])
+    }
 
     var kvHeads: [Int] {
         (0 ..< config.hiddenLayers).map { idx in
@@ -1378,7 +1387,9 @@ package typealias Gemma4MultimodalEmbedder = MLXLMCommon.Gemma4MultimodalEmbedde
 
 // MARK: - Model
 
-public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, SuppressedTokensProviding {
+public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, SuppressedTokensProviding,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "vision_tower") private var visionTower: Gemma4VisionModel
     /// Module-internal — also reached by `Gemma4Assistant.swift` (drafter `bind()`
     /// walks here to cache the target's input embeddings, embed scale, and
@@ -1392,6 +1403,7 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
 
     /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the
     /// tensor the LM head consumes, built as `prepare` builds it, without the head or a cache.
@@ -1857,7 +1869,7 @@ private final class Gemma4UnifiedVisionEmbedder: Module {
 }
 
 public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
-    SuppressedTokensProviding
+    SuppressedTokensProviding, InputOnlyEmbeddingsProviding
 {
     @ModuleInfo(key: "language_model") private var languageModel: Gemma4TextLanguageModel
     @ModuleInfo(key: "vision_embedder") private var visionEmbedder: Gemma4UnifiedVisionEmbedder?
@@ -1870,6 +1882,7 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
 
     /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the
     /// tensor the LM head consumes, built as `prepare` builds it, without the head or a cache.
@@ -2157,57 +2170,6 @@ extension Gemma4Unified: ModelComponentsProviding {
 
 // MARK: - Prepared input splitting
 
-/// The suffix text of an image-only Gemma 4 `input` and the images it keeps, or `nil`
-/// when the cut cannot match a cold prefill.
-///
-/// Each image owns one run of `imageTokenId` placeholders, in order. A cut inside a
-/// run is refused: the cached half of the image could not attend to the other half.
-/// A cut past the last run keeps no images.
-private func gemma4SplitImagePrompt(
-    _ input: LMInput,
-    droppingFirst prefixTokenCount: Int,
-    imageCount: Int,
-    imageTokenId: Int,
-    otherMediaTokenIds: [Int?]
-) -> (text: LMInput.Text, keptImages: Range<Int>)? {
-    guard input.video == nil, input.audio == nil, imageCount > 0 else { return nil }
-
-    let tokens = input.text.tokens
-    guard tokens.ndim == 2, tokens.dim(0) == 1 else { return nil }
-    let ids = tokens.asArray(Int.self)
-    guard prefixTokenCount > 0, prefixTokenCount < ids.count else { return nil }
-
-    // A mask that masks nothing can be sliced with the tokens; anything else is real padding.
-    guard input.text.masksNothing else { return nil }
-    // Placeholders for media this input carries no payload for.
-    for tokenId in otherMediaTokenIds.compactMap({ $0 }) where ids.contains(tokenId) {
-        return nil
-    }
-
-    var runs: [Range<Int>] = []
-    var index = 0
-    while index < ids.count {
-        guard ids[index] == imageTokenId else {
-            index += 1
-            continue
-        }
-        let start = index
-        while index < ids.count, ids[index] == imageTokenId { index += 1 }
-        runs.append(start ..< index)
-    }
-    guard runs.count == imageCount else { return nil }
-    let cutsAnImage = runs.contains {
-        $0.lowerBound < prefixTokenCount && prefixTokenCount < $0.upperBound
-    }
-    guard !cutsAnImage else { return nil }
-
-    let dropped = runs.prefix { $0.upperBound <= prefixTokenCount }.count
-    let suffixIds = Array(ids[prefixTokenCount...])
-    let suffixTokens = MLXArray(suffixIds).expandedDimensions(axis: 0)
-    let suffixMask = input.text.mask.map { ones([1, suffixIds.count]).asType($0.dtype) }
-    return (LMInput.Text(tokens: suffixTokens, mask: suffixMask), dropped ..< imageCount)
-}
-
 extension Gemma4: PreparedInputSplitting {
 
     /// Keep the images whose soft tokens fall in the suffix. Each image runs through
@@ -2218,26 +2180,10 @@ extension Gemma4: PreparedInputSplitting {
     public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
         -> LMInput?
     {
-        guard let image = input.image, image.positionIds == nil, image.pixels.ndim == 4
-        else { return nil }
-        let imageCount = image.pixels.dim(0)
-        if let frames = image.frames, frames.count != imageCount { return nil }
-
-        guard
-            let split = gemma4SplitImagePrompt(
-                input, droppingFirst: prefixTokenCount, imageCount: imageCount,
-                imageTokenId: config.imageTokenId,
-                otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
-        else { return nil }
-
-        let kept = split.keptImages
-        return LMInput(
-            text: split.text,
-            image: kept.isEmpty
-                ? nil
-                : LMInput.ProcessedImage(
-                    pixels: image.pixels[kept.lowerBound ..< kept.upperBound],
-                    frames: image.frames.map { Array($0[kept]) }))
+        guard input.image?.pixels.ndim == 4 else { return nil }
+        return ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenId,
+            otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
     }
 }
 
@@ -2260,8 +2206,8 @@ extension Gemma4Unified: PreparedInputSplitting {
         if let frames = image.frames, frames.count != imageCount { return nil }
 
         guard
-            let split = gemma4SplitImagePrompt(
-                input, droppingFirst: prefixTokenCount, imageCount: imageCount,
+            let split = ImagePromptSplit.text(
+                of: input, droppingFirst: prefixTokenCount, imageCount: imageCount,
                 imageTokenId: config.imageTokenId,
                 otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
         else { return nil }

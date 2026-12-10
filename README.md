@@ -31,6 +31,7 @@ Developers can use these examples in their own programs -- just import the swift
 - [MLXVLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxvlm): Vision language model example implementations
 - [MLXEmbedders](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxembedders): Popular encoders and embedding models example implementations
 - [MLXRerankers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxrerankers): Score and sort documents by relevance to a query with local reranker models (BGE, Qwen3, Zerank-2, ContextualAI, Jina)
+- [MLXDecisions](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxdecisions): Decision models that answer typed questions with probabilities (LiquidAI d1)
 - [MLXGuidedGeneration](Libraries/MLXGuidedGeneration/README.md): Grammar-constrained generation (JSON Schema or EBNF) for any MLX model.
 - [MLXFoundationModels](Libraries/MLXFoundationModels/README.md): Bridge MLX models into Apple's `FoundationModels.LanguageModel` for use with `LanguageModelSession`. (Requires the macOS/iOS/visionOS 27.0 SDK.)
 - [MLXScriptedLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxscriptedlm): Scripted tokenizers and language models -- good for tests or stubbing out behavior without weights
@@ -53,6 +54,18 @@ Add the core package to your `Package.swift`:
 ```swift
 .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")),
 ```
+
+JACCL, the MLX distributed backend for RDMA over Thunderbolt 5, is disabled by default. To enable it, select the `JACCL` trait and retain the default traits:
+
+```swift
+.package(
+    url: "https://github.com/ml-explore/mlx-swift-lm",
+    .upToNextMinor(from: "3.32.3"),
+    traits: [.defaults, "JACCL"]
+),
+```
+
+SwiftPM enables JACCL if any dependency in the package graph requests it.
 
 Then chose an [integration package for downloaders and tokenizers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#Integration-Packages).
 

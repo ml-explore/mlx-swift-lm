@@ -292,7 +292,7 @@ public struct QwenVL {
     ) throws -> [Int] {
         // Replace single padding token with correct number for each image or video frame
         let placeholderTokens = tokenizer.encode(
-            text: "<|vision_start|>\(paddingToken)<|vision_end|>")
+            text: "<|vision_start|>\(paddingToken)<|vision_end|>", addSpecialTokens: false)
         let placeholderRanges = promptTokens.ranges(of: placeholderTokens)
         guard placeholderRanges.count == frames.count else {
             throw VLMError.processing(
@@ -303,7 +303,8 @@ public struct QwenVL {
             let paddingCount = frame.product / mergeLength
             return tokenizer.encode(
                 text:
-                    "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>"
+                    "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>",
+                addSpecialTokens: false
             )
         }
         // Build the final array
@@ -371,24 +372,26 @@ public struct QwenVL {
 
     // MARK: - Prepared input splitting
 
-    /// Split a Qwen VL prepared input at `prefixTokenCount`, keeping only the media
-    /// whose placeholder tokens fall in the suffix.
+    /// Split a prepared input at `prefixTokenCount`, keeping only the media whose
+    /// placeholder tokens fall in the suffix.
     ///
-    /// Shared by ``Qwen25VL`` and ``Qwen2VL``, whose prepared-input layout is the
-    /// same: `pixels` is the images' patch rows concatenated along axis 0 in prompt
-    /// order, and `frames` carries one `THW` per image, so image *i* owns
-    /// `frames[i].product` rows and `frames[i].product / (mergeSize * mergeSize)`
-    /// placeholder tokens (see ``patchify(images:mergeSize:patchSize:temporalPatchSize:)``
-    /// and ``replacePaddingTokens(in:frames:paddingToken:mergeSize:tokenizer:)``).
+    /// Shared by the models whose prepared-input layout is Qwen VL's: `pixels` is the
+    /// images' patch rows concatenated along axis 0 in prompt order, and `frames`
+    /// carries one `THW` per image, so image *i* owns `frames[i].product` rows and
+    /// `frames[i].product / (mergeSize * mergeSize)` placeholder tokens (see
+    /// ``patchify(images:mergeSize:patchSize:temporalPatchSize:)`` and
+    /// ``replacePaddingTokens(in:frames:paddingToken:mergeSize:tokenizer:)``).
     ///
     /// A suffix past the last image carries no image, as a text turn after an image
     /// turn does. Returns `nil` -- meaning "fall back to a full prefill" -- unless
     /// every assumption above is checked against the input actually handed in.
+    ///
+    /// - Parameter videoTokenId: the video placeholder, or `nil` for a model without video
     static func splitPreparedInput(
         _ input: LMInput,
         droppingFirst prefixTokenCount: Int,
         imageTokenId: Int,
-        videoTokenId: Int,
+        videoTokenId: Int?,
         mergeSize: Int
     ) -> LMInput? {
         // Audio is not part of the Qwen VL prepared-input contract.
@@ -426,7 +429,7 @@ public struct QwenVL {
 
         // A video placeholder inside an image-only payload would mean the prompt
         // carries media this routine is not accounting for.
-        guard !ids.contains(videoTokenId) else { return nil }
+        if let videoTokenId, ids.contains(videoTokenId) { return nil }
 
         let suffixIds = Array(ids[prefixTokenCount...])
         let suffixTokens = MLXArray(suffixIds).expandedDimensions(axis: 0)

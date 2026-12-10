@@ -597,9 +597,9 @@ struct Inkling2ModelTests {
 
     /// A tiny model with random weights and NVFP4 experts. In bfloat16, the tensors that the
     /// checkpoint stores in float32 stay float32, and the model is prepared as after a load.
-    static func makeModel(bfloat16: Bool = false) throws -> Inkling2 {
+    static func makeModel(bfloat16: Bool = false, json: String = tinyJSON) throws -> Inkling2 {
         let config = try JSONDecoder().decode(
-            Inkling2Configuration.self, from: Data(tinyJSON.utf8))
+            Inkling2Configuration.self, from: Data(json.utf8))
         let model = Inkling2(config)
         MLXRandom.seed(5)
         var parameters = [String: MLXArray]()
@@ -956,6 +956,15 @@ struct Inkling2SpeculativeDecodingTests {
         #expect(maxDifference(next, model(tokens[0..., 5...], cache: cache)) < 1e-2)
     }
 
+    @Test("The vision-language drafter registry creates the DSpark draft without registration")
+    func registryCreatesDraft() async throws {
+        let drafter = try await MTPDrafterTypeRegistry.visionLanguage.createModel(
+            configuration: Data(Self.draftJSON.utf8), modelType: "inkling2_loop")
+        #expect(drafter is Inkling2DSparkDraftModel)
+        #expect(await MTPDrafterTypeRegistry.visionLanguage.contains("inkling2"))
+        #expect(await !MTPDrafterTypeRegistry.shared.contains("inkling2_loop"))
+    }
+
     @Test("The DSpark draft runs on the target's features and keeps greedy decoding")
     func draftKeepsGreedy() throws {
         let model = try Inkling2ModelTests.makeModel()
@@ -978,6 +987,50 @@ struct Inkling2SpeculativeDecodingTests {
             parameters: .init(maxTokens: 20, temperature: 0), blockSize: 4)
         let output = Array(AnyIterator { iterator.next() })
 
+        #expect(output == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount > 0)
+    }
+
+    @Test("DSpark prompt prefill keeps the caller's chunking schedule")
+    func draftPreservesChunkedPrefill() throws {
+        final class ProgressLog: @unchecked Sendable {
+            var processed = [Int]()
+        }
+
+        let model = try Inkling2ModelTests.makeModel()
+        #expect(model.supportsChunkedPromptPrefill)
+        let configuration = try JSONDecoder().decode(
+            Inkling2DSparkConfiguration.self, from: Data(Self.draftJSON.utf8))
+        try configuration.validateModelConfiguration()
+        let drafter = Inkling2DSparkDraftModel(configuration)
+        MLXRandom.seed(12)
+        var parameters = [String: MLXArray]()
+        for (key, value) in drafter.parameters().flattened() {
+            parameters[key] = MLXRandom.normal(value.shape) * 0.3
+        }
+        try drafter.update(
+            parameters: ModuleParameters.unflattened(parameters), verify: .noUnusedKeys)
+        try drafter.validateCompatibility(with: model)
+
+        let prompt = LMInput(tokens: MLXArray((0 ..< 10).map { Int32(($0 * 7 + 3) % 48) }))
+        let progressLog = ProgressLog()
+        var generateParameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        generateParameters.prefill = PrefillParameters(
+            stepSize: 4, chunking: .balanced,
+            progress: { processed, _ in progressLog.processed.append(processed) })
+
+        var plainIterator = try TokenIterator(
+            input: prompt, model: model, parameters: generateParameters)
+        let expected = Array(AnyIterator { plainIterator.next() })
+
+        progressLog.processed.removeAll()
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: model, drafter: drafter,
+            parameters: generateParameters, blockSize: 4)
+        let output = Array(AnyIterator { iterator.next() })
+
+        #expect(progressLog.processed == [3, 6, 9, 10])
         #expect(output == expected)
         #expect(iterator.passthroughReason == nil)
         #expect(iterator.proposedCount > 0)

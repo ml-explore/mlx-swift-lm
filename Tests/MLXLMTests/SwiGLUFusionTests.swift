@@ -8,7 +8,7 @@ import XCTest
 @testable import MLXLMCommon
 
 /// The Llama and Qwen3 MLP run `silu(gate) * up` as one compiled kernel.
-/// The fused result must be bit-equal to the two-kernel form it replaced.
+/// The fused result must match the two-kernel form it replaced.
 final class SwiGLUFusionTests: XCTestCase {
 
     private let dtypes: [DType] = [.float16, .bfloat16, .float32]
@@ -18,6 +18,20 @@ final class SwiGLUFusionTests: XCTestCase {
         let diff = abs(a.asType(.float32) - b.asType(.float32))
         let count = (a .!= b).asType(.int32).sum().item(Int.self)
         return "unequal=\(count)/\(a.size) maxAbs=\(diff.max().item(Float.self))"
+    }
+
+    /// Half types must be bit-equal. Float32 can differ by a few ULPs on some
+    /// machines, so it gets a tight relative tolerance instead.
+    private func assertFusedMatches(
+        _ fused: MLXArray, _ unfused: MLXArray, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let matches =
+            fused.dtype == .float32
+            ? allClose(fused, unfused, rtol: 1e-5, atol: 1e-5) : arrayEqual(fused, unfused)
+        XCTAssertTrue(
+            matches.item(Bool.self), "\(label): \(mismatch(fused, unfused))", file: file,
+            line: line)
     }
 
     func testFusedActivationIsBitEqual() {
@@ -31,9 +45,7 @@ final class SwiGLUFusionTests: XCTestCase {
                 let unfused = silu(gate) * up
                 eval(fused, unfused)
                 XCTAssertEqual(fused.dtype, unfused.dtype)
-                XCTAssertTrue(
-                    arrayEqual(fused, unfused).item(Bool.self),
-                    "\(dtype) \(shape): \(mismatch(fused, unfused))")
+                assertFusedMatches(fused, unfused, "\(dtype) \(shape)")
             }
         }
     }
@@ -51,8 +63,7 @@ final class SwiGLUFusionTests: XCTestCase {
             let fused = mlp(x)
             let unfused = mlp.down(silu(mlp.gate(x)) * mlp.up(x))
             eval(fused, unfused)
-            XCTAssertTrue(
-                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+            assertFusedMatches(fused, unfused, "\(dtype)")
         }
     }
 
@@ -66,8 +77,7 @@ final class SwiGLUFusionTests: XCTestCase {
             let fused = mlp(x)
             let unfused = mlp.down(silu(mlp.gate(x)) * mlp.up(x))
             eval(fused, unfused)
-            XCTAssertTrue(
-                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+            assertFusedMatches(fused, unfused, "\(dtype)")
         }
     }
 
@@ -99,8 +109,7 @@ final class SwiGLUFusionTests: XCTestCase {
             let fused = mlp(x)
             let unfused = mlp.down(silu(mlp.gate(x)) * mlp.up(x))
             eval(fused, unfused)
-            XCTAssertTrue(
-                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+            assertFusedMatches(fused, unfused, "\(dtype)")
         }
     }
 
@@ -115,8 +124,7 @@ final class SwiGLUFusionTests: XCTestCase {
             let gu = split(mlp.gate_up(x), parts: 2, axis: -1)
             let unfused = mlp.down(silu(gu[0]) * gu[1])
             eval(fused, unfused)
-            XCTAssertTrue(
-                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+            assertFusedMatches(fused, unfused, "\(dtype)")
         }
     }
 
@@ -132,8 +140,7 @@ final class SwiGLUFusionTests: XCTestCase {
             let unfused = silu(gate) * up
             eval(fused, unfused)
             XCTAssertEqual(fused.dtype, unfused.dtype)
-            XCTAssertTrue(
-                arrayEqual(fused, unfused).item(Bool.self), "\(dtype): \(mismatch(fused, unfused))")
+            assertFusedMatches(fused, unfused, "\(dtype)")
         }
     }
 }

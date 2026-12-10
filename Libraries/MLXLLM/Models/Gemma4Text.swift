@@ -460,11 +460,8 @@ private class Gemma4TextRouter: Module {
         let normed = MLXFast.rmsNorm(
             x, weight: (scale * rootSize).asType(x.dtype), eps: rmsNormEps)
         let scores = proj(normed)
-        let topKIndices = MLX.argPartition(scores, kth: -topKExperts, axis: -1)[
-            .ellipsis, (-topKExperts)...,
-        ]
-        var topKWeights = MLX.takeAlong(scores, topKIndices, axis: -1)
-        topKWeights = MLX.softmax(topKWeights, axis: -1)
+        let (topKIndices, topKScores) = moeRouterTopK(scores, k: topKExperts, normalize: false)
+        var topKWeights = MLX.softmax(topKScores, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)
         return (topKIndices, topKWeights)
     }
@@ -484,6 +481,7 @@ private class Gemma4TextExperts: Module {
             hiddenDims: moeIntermediateSize,
             numExperts: numExperts,
             activation: geluApproximate,
+            activationProduct: compiledGeluApproximateProduct,
             bias: false
         )
         super.init()
@@ -497,11 +495,17 @@ private class Gemma4TextExperts: Module {
         let hidden = x.dim(2)
         let topK = topKIndices.dim(-1)
 
-        let expertOutput = switchGLU(
-            x.reshaped(batch * length, hidden),
-            topKIndices.reshaped(batch * length, topK)
-        )
-        let weights = topKWeights.reshaped(batch * length, topK).asType(expertOutput.dtype)
+        let flatX = x.reshaped(batch * length, hidden)
+        let flatIndices = topKIndices.reshaped(batch * length, topK)
+        let flatWeights = topKWeights.reshaped(batch * length, topK)
+        let castWeights = flatWeights.asType(flatX.dtype)
+        if switchGLU.supportsDirectWeightedReduction(flatX, flatIndices, weights: castWeights) {
+            return switchGLU.callAndWeightedReduce(
+                flatX, flatIndices, weights: castWeights, fuseSortedReduction: true
+            ).reshaped(batch, length, hidden)
+        }
+        let expertOutput = switchGLU(flatX, flatIndices)
+        let weights = flatWeights.asType(expertOutput.dtype)
         return weightedExpertSum(expertOutput, weights).reshaped(batch, length, hidden)
     }
 }
@@ -840,7 +844,13 @@ private class Gemma4TextExperts: Module {
 
 // MARK: - Public Model
 
-public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] {
+        [model.embedTokensPerLayer].compactMap { $0 } + (lmHead == nil ? [] : [model.embedTokens])
+    }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .deferred }

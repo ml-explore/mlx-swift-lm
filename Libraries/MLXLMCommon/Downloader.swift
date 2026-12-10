@@ -97,6 +97,9 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/chatTemplate``
     public var chatTemplate: String?
 
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy
+
     public init(
         modelDirectory: URL,
         tokenizerDirectory: URL,
@@ -111,7 +114,8 @@ public struct ResolvedModelConfiguration: Sendable {
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
         excludedComponents: Set<ModelComponent> = [],
-        chatTemplate: String? = nil
+        chatTemplate: String? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -127,6 +131,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
         self.chatTemplate = chatTemplate
+        self.embeddingStorage = embeddingStorage
     }
 }
 
