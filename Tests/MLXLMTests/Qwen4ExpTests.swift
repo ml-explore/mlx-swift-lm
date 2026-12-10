@@ -193,6 +193,8 @@ final class Qwen4ExpTests: XCTestCase {
             ("PLE width not divisible by heads", { $0["ple_embed_dim"] = 130 }),
             ("no attention interval", { $0["full_attention_interval"] = 0 }),
             ("negative layer count", { $0["num_hidden_layers"] = -1 }),
+            ("zero layer count", { $0["num_hidden_layers"] = 0 }),
+            ("zero indexer compress ratio", { $0["indexer_compress_ratio"] = 0 }),
             (
                 "negative rotary factor",
                 { $0["rope_parameters"] = rope(["partial_rotary_factor": -1]) }
@@ -205,6 +207,12 @@ final class Qwen4ExpTests: XCTestCase {
         for (label, edit) in invalid {
             XCTAssertThrowsError(try configuration(edit), label)
         }
+    }
+
+    func testNegativeAttentionIntervalLoadsAsItsMagnitude() throws {
+        let positive = try configuration { $0["full_attention_interval"] = 4 }
+        let negative = try configuration { $0["full_attention_interval"] = -4 }
+        XCTAssertEqual(negative.text.layerTypes, positive.text.layerTypes)
     }
 
     // MARK: - Python reference

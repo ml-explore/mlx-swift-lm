@@ -22,6 +22,18 @@ final class Qwen4MoETests: XCTestCase {
         return configuration
     }
 
+    func testDrafterInitValidatesItsConfiguration() throws {
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(Qwen4ExpReferenceValues.configuration.utf8))
+                as? [String: Any])
+        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
+        text["indexer_compress_ratio"] = 0
+        root["text_config"] = text
+        let data = try JSONSerialization.data(withJSONObject: root)
+        XCTAssertThrowsError(try Qwen4ExpMTPDraftModel(modelType: "qwen4_exp", configuration: data))
+        XCTAssertThrowsError(try Qwen4MoEMTPDraftModel(modelType: "qwen4_moe", configuration: data))
+    }
+
     /// The Python model's checkpoint, weights in sorted name order as in
     /// tools/qwen4-moe-reference.py.
     private func referenceCheckpoint() -> [String: MLXArray] {
