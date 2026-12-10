@@ -449,6 +449,14 @@ final class StreamingDetokenizerTests: XCTestCase {
         XCTAssertEqual(stream(tokens, tokenizer), tokenizer.decode(tokenIds: tokens))
     }
 
+    /// A lone space piece decodes to nothing, so a segment doesn't start after it either: a
+    /// zero-width joiner next would join the space and keep it from being dropped.
+    func testSegmentDoesNotStartAfterASpacePiece() {
+        let tokenizer = WordPieceTokenizer(pieces: [1: "x", 2: "\u{2581}", 3: "\u{200D}"])
+        let tokens = Array(repeating: 1, count: 63) + [2, 3]
+        XCTAssertEqual(stream(tokens, tokenizer), tokenizer.decode(tokenIds: tokens))
+    }
+
     /// Segments that start mid-line keep the space before the next word.
     func testLongLineAcrossSegmentsMatchesFullDecode() {
         let tokenizer = WordPieceTokenizer(

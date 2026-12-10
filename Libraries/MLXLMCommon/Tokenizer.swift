@@ -192,9 +192,11 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
         }
 
         // Compare scalars: "\r\n" is one Character, which `hasSuffix("\n")` doesn't match.
-        // A full segment waits for a token with text, the context the next segment starts from.
+        // A full segment waits for a token with text of its own, the context the next segment
+        // starts from: a lone space piece decodes to nothing once its leading space is dropped.
         if new.unicodeScalars.last == "\n"
-            || (segmentTokens.count >= Self.maximumSegmentTokens && !new.isEmpty)
+            || (segmentTokens.count >= Self.maximumSegmentTokens
+                && !tokenizer.decode(tokenIds: [segmentTokens[segmentTokens.count - 1]]).isEmpty)
         {
             startNewSegment()
         } else {
