@@ -25,6 +25,27 @@ struct SpeculativePrefillAlignmentTests {
     }
 
     @Test
+    func `Draft reads the rest of its prompt when generation stops on the first token`() throws {
+        let main = TransitionModel(prefill: .logits)
+        let draft = TransitionModel()
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([7, 3, 5])),
+            mainModel: main,
+            draftModel: draft,
+            mainCache: try main.newCache(parameters: nil),
+            draftCache: try draft.newCache(parameters: nil),
+            parameters: GenerateParameters(maxTokens: 1, temperature: 0),
+            numDraftTokens: 3
+        )
+        while iterator.next() != nil {}
+        iterator.finalizeGeneration()
+
+        #expect(
+            iterator.draftCacheStorage.processedTokenCount
+                == iterator.mainCacheStorage.processedTokenCount)
+    }
+
+    @Test
     func `Draft that sampled during prefill steps back to the main model's position`() throws {
         try expectAligned(main: TransitionModel(), draft: TransitionModel(prefill: .logits))
     }

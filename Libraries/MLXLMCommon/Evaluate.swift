@@ -1598,6 +1598,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// back into either model yet, so it is deliberately excluded.
     private var mainCommittedPendingTokenCount = 0
     private var draftCommittedPendingTokenCount = 0
+    /// Prompt tokens at the front of `draftY` that the draft has not read yet. The first round
+    /// reads them with the token the main model sampled during prefill.
+    private var draftPromptTokensPending = 0
 
     /// Why speculation stopped and the rest of the stream decodes one token at a time, or `nil`
     /// while rounds are still speculative. Engaged when a cache can neither stage nor trim a
@@ -1802,6 +1805,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             // proposal must be for the token after `y`. A vision processor's prompt has a batch
             // axis, the sampled token does not. The sampled token is visible in the mask.
             if mainSampledFirstToken {
+                draftPromptTokensPending = remainingLength
                 draftY = .init(
                     tokens: concatenated([tokens.tokens.reshaped(-1), y.tokens]),
                     mask: tokens.mask.map { mask in
@@ -1872,6 +1876,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             let draftResult = draftModel(
                 draftY[text: .newAxis], cache: draftCache, state: draftState)
             draftCacheStorage.commitProcessedTokens(draftY.cacheSequenceLength)
+            draftPromptTokensPending = 0
             draftState = draftResult.state
             var draftLogits = draftResult.logits[0..., -1, 0...]
             draftLogits = draftProcessor?.process(logits: draftLogits) ?? draftLogits
@@ -2068,6 +2073,19 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
+        // Stopping on the token the main model sampled during prefill leaves the rest of the
+        // draft's prompt unread. Read it, so both caches hold the prompt.
+        if draftPromptTokensPending > 0, passthroughReason == nil, !Task.isCancelled {
+            let count = draftPromptTokensPending
+            let prompt = LMInput.Text(
+                tokens: draftY.tokens[0 ..< count], mask: draftY.mask?[0..., 0 ..< count])
+            draftState =
+                draftModel(prompt[text: .newAxis], cache: draftCache, state: draftState).state
+            eval(draftCache)
+            draftCacheStorage.commitProcessedTokens(count)
+            draftPromptTokensPending = 0
+        }
+
         // A round that accepted every draft left the last one for the next round to feed
         // (`draftY` carries it). Feed it now if it was returned, so both caches end together.
         if draftCommittedPendingTokenCount < mainCommittedPendingTokenCount,
