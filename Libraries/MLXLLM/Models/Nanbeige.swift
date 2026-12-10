@@ -236,6 +236,19 @@ public class NanbeigeModel: Module, LLMModel, InputOnlyEmbeddingsProviding,
             state: Self.drafterState(state, features: concatenated(output.captured, axis: -1)))
     }
 
+    /// A prompt that fits in one prefill step reaches the first forward whole. Its vocabulary
+    /// projection keeps only the final aligned tiles, which give the same last-row logits.
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard drafterLayers(state) == nil else { return self(input, cache: cache, state: state) }
+        let hidden = model(input.tokens, cache: cache)
+        let projection: Module = lmHead ?? model.embedTokens
+        return LMOutput(
+            logits: projectLogits(
+                quantizedVocabularyProjectionInput(hidden, projection: projection)))
+    }
+
     /// Prefills the prompt in chunks. A drafter reads the features of every prompt row, so
     /// with a drafter this also evaluates the last row and returns its logits.
     public func prepare(

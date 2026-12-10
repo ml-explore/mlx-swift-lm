@@ -7,6 +7,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import XCTest
 
 @testable import MLXLLM
@@ -293,6 +294,27 @@ final class NanbeigeTests: XCTestCase {
                 return XCTFail("without a drafter the iterator evaluates the last token")
             }
             XCTAssertEqual(rest.tokens.size, remaining)
+        }
+    }
+
+    /// The first forward of a prompt that fits in one prefill step projects only the final
+    /// aligned rows, and its last row equals the full projection's exactly.
+    func testNextTokenLogitsProjectFewRowsWithExactLastRow() throws {
+        let model = makeModel(try makeConfig(), seed: 3)
+        quantize(model: model, groupSize: 32, bits: 4)
+        model.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
+        eval(model)
+        for length in [8, 97, 300, 512] {
+            let text = LMInput.Text(tokens: textTokens(length)[.newAxis])
+            let expected = model(text, cache: try model.newCache(parameters: nil), state: nil)
+            let actual = model.nextTokenLogits(
+                text, cache: try model.newCache(parameters: nil), state: nil)
+            XCTAssertLessThanOrEqual(actual.logits.dim(1), length < 97 ? length : 96)
+            XCTAssertTrue(
+                allClose(
+                    actual.logits[0..., -1, 0...], expected.logits[0..., -1, 0...], rtol: 0,
+                    atol: 0
+                ).item(Bool.self))
         }
     }
 
