@@ -114,6 +114,18 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(copy.history.tokens, [1, 2, 3, 1, 2, 5])
     }
 
+    /// A plain copy of the value gets its own history too.
+    func testAnAssignedDRYKeepsItsOwnHistory() throws {
+        var original = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        original.prompt(MLXArray([1, 2, 3, 1, 2].map(Int32.init)))
+        var assigned = original
+        assigned.didSample(token: MLXArray([Int32(3)]))
+        _ = assigned.process(logits: MLX.zeros([1, 6]))
+        XCTAssertEqual(original.history.tokens, [1, 2, 3, 1, 2])
+        XCTAssertEqual(assigned.history.tokens, [1, 2, 3, 1, 2, 3])
+    }
+
     /// Speculative decoding processes only copies; each copy reads the original's tokens once,
     /// so the tokens still to read stay bounded however long the generation runs.
     func testCopiesReadTheOriginalsSampledTokens() throws {
@@ -174,6 +186,19 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(breakers(["zz", ""]), [])
     }
 
+    /// No token holds "ab" when it is two tokens, so its last token ends a repeat.
+    func testABreakerOfSeveralTokensEndsARepeat() throws {
+        let tokenizer = CharacterTokenizer(characters: Array("_abcdeX"))
+        var processor = try XCTUnwrap(
+            DRYProcessor(
+                .init(multiplier: 0.8, breakers: ["ab"]), tokenizer: tokenizer, contextSize: 100))
+        // e a b c d X e a b c d: X followed "e a b c d" before.
+        processor.prompt(MLXArray([5, 1, 2, 3, 4, 6, 5, 1, 2, 3, 4].map(Int32.init)))
+        let logits = processor.process(logits: MLX.zeros([1, 8])).asArray(Float.self)
+        // The repeat that X would continue starts after "b": "c d", two tokens.
+        XCTAssertEqual(logits[6], -0.8, accuracy: 1e-5)
+    }
+
     func testDRYWithANegativeContextSizeKeepsNoHistory() throws {
         let processor = try XCTUnwrap(
             DRYProcessor(
@@ -190,6 +215,14 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(
             Set(XTCProcessor.specialTokens(of: tokenizer, configuration: configuration)),
             [0, 1, 2, 3])
+    }
+
+    func testXTCKeepsTheShapeOfLogitsWithSeveralLeadingAxes() throws {
+        let row = log(MLXArray([0.5, 0.3, 0.15, 0.05] as [Float])).reshaped(1, 1, 4)
+        let filtered = try XTCProcessor(probability: 1, threshold: 0.1, seed: 7)
+            .process(logits: row * MLXArray.ones([2, 3, 4]))
+        XCTAssertEqual(filtered.shape, [2, 3, 4])
+        XCTAssertEqual(filtered[1, 2].asArray(Float.self)[0], -.infinity)
     }
 
     func testXTCIgnoresSpecialTokensPastTheLogits() throws {
@@ -574,6 +607,36 @@ private struct WordTokenizer: Tokenizer {
     func convertIdToToken(_ id: Int) -> String? { words.indices.contains(id) ? words[id] : nil }
 
     var bosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+/// A tokenizer with one token per character.
+private struct CharacterTokenizer: Tokenizer {
+    let characters: [Character]
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.compactMap { characters.firstIndex(of: $0) }
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        String(tokenIds.compactMap { characters.indices.contains($0) ? characters[$0] : nil })
+    }
+
+    func convertTokenToId(_ token: String) -> Int? {
+        token.first.flatMap { characters.firstIndex(of: $0) }
+    }
+
+    func convertIdToToken(_ id: Int) -> String? {
+        characters.indices.contains(id) ? String(characters[id]) : nil
+    }
+
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
     var unknownToken: String? { nil }
 
     func applyChatTemplate(

@@ -166,7 +166,7 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        let rows = logits.ndim > 1 ? logits.dim(0) : 1
+        let rows = logits.size / Swift.max(logits.dim(-1), 1)
         let applies = random.draws(rows).map { $0 < probability }
         guard applies.contains(true) else { return logits }
         let removed = xtcMask([logits, MLXArray(threshold)])[0]
@@ -297,6 +297,15 @@ public struct DRYProcessor: LogitProcessor {
             self.breakers = breakers.filter { !$0.isEmpty }
             self.tokenizer = tokenizer
             known = [:]
+            // No single token holds a breaker spread over several tokens, so its last token
+            // stands for it, as in text-generation-webui. The leading "a" encodes that token
+            // as it appears after other text.
+            for breaker in self.breakers
+            where tokenizer.encode(text: breaker, addSpecialTokens: false).count > 1 {
+                if let last = tokenizer.encode(text: "a" + breaker, addSpecialTokens: false).last {
+                    known[last] = true
+                }
+            }
         }
 
         init(tokens: Set<Int>) {
@@ -370,7 +379,15 @@ public struct DRYProcessor: LogitProcessor {
         return copy
     }
 
+    /// Gives this value its own history before it changes, so a plain copy doesn't share it.
+    private mutating func ownHistory() {
+        if !isKnownUniquelyReferenced(&history) {
+            history = History(tokens: history.tokens, unread: history.unread)
+        }
+    }
+
     public mutating func prompt(_ prompt: MLXArray) {
+        ownHistory()
         history.unread = []
         guard !knowsPrompt else { return }
         history.tokens = Array(
@@ -378,6 +395,7 @@ public struct DRYProcessor: LogitProcessor {
     }
 
     public mutating func didSample(token: MLXArray) {
+        ownHistory()
         history.unread.append(token)
     }
 
