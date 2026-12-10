@@ -1724,7 +1724,11 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 try promptCacheInteger(metaState[0], className: "ChunkedKVCache")
             }
-        _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let startPosition = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let tokenCount = state.first?.dim(2) ?? 0
+        guard startPosition >= 0, tokenCount <= Int.max - startPosition else {
+            throw KVCacheError(message: "Corrupt prompt cache: invalid ChunkedKVCache position.")
+        }
 
         let cache = ChunkedKVCache(chunkSize: chunkSize)
         if !state.isEmpty {
@@ -1743,14 +1747,14 @@ public class ChunkedKVCache: KVCacheSimple {
     }
 
     public func maybeTrimFront() {
-        guard let keys = self.keys,
-            let chunkSize = chunkSize,
-            keys.dim(2) >= chunkSize
+        let count = maxTrimCount
+        guard let keys, let values, let chunkSize, chunkSize >= 0, count > chunkSize
         else { return }
 
-        startPosition += keys.dim(2) - chunkSize
-        self.keys = keys[.ellipsis, (-chunkSize)..., 0...]
-        self.values = values?[.ellipsis, (-chunkSize)..., 0...]
+        let first = count - chunkSize
+        self.keys = keys[.ellipsis, first ..< count, 0...]
+        self.values = values[.ellipsis, first ..< count, 0...]
+        startPosition += first
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1798,9 +1802,22 @@ public class ChunkedKVCache: KVCacheSimple {
         )
     }
 
+    public override var state: [MLXArray] {
+        get {
+            guard let window = currentKeyValues() else { return [] }
+            return [window.keys, window.values]
+        }
+        set {
+            super.state = newValue
+            offset += startPosition
+        }
+    }
+
+    public override var maxTrimCount: Int { offset - startPosition }
+
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        let trimmed = min(offset - startPosition, n)
+        let trimmed = min(maxTrimCount, n)
         offset -= trimmed
         return trimmed
     }
@@ -1830,7 +1847,9 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 self.chunkSize = Int(newValue[0])
             }
+            let tokenCount = maxTrimCount
             self.startPosition = Int(newValue[1]) ?? 0
+            offset = startPosition + tokenCount
         }
     }
 }
