@@ -77,6 +77,18 @@ struct Raon1MiniTests {
         #expect(throws: Raon1MiniError.self) { try config.validateModelConfiguration() }
     }
 
+    @Test("A huge layer count is refused before the partition range is built")
+    func configurationRejectsHugeLayerCount() throws {
+        var config = try Self.configuration()
+        config.hiddenLayers = 1 << 60
+        #expect(throws: Raon1MiniError.self) { try config.validateModelConfiguration() }
+    }
+
+    @Test func rejectsNegativeExpertCount() throws {
+        let config = try Self.configuration(experts: -1)
+        #expect(throws: Raon1MiniError.self) { try config.validateModelConfiguration() }
+    }
+
     @Test("raon1_mini resolves to the model with XML tool calls and a template-shaped budget close")
     func registryAndConventions() async throws {
         let model = try await LLMTypeRegistry.shared.createModel(

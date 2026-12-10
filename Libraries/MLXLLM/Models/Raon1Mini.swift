@@ -225,10 +225,11 @@ extension Raon1MiniConfiguration: ModelConfigurationValidating {
         try require(rda.fullRankGate, "only full-rank RDA gates are supported")
         try require(mhcStreams >= 2, "raon_mhc_streams must be at least 2")
         try require(
-            (rda.rdaLayers + rda.mlaLayers).sorted() == Array(1 ... hiddenLayers),
+            rda.rdaLayers.count + rda.mlaLayers.count == hiddenLayers
+                && (rda.rdaLayers + rda.mlaLayers).sorted() == Array(1 ... hiddenLayers),
             "rda_layers and mla_layers must partition the layers")
         try require(
-            experts == 0 || (1 ... experts).contains(expertsPerToken),
+            experts >= 0 && (experts == 0 || (1 ... experts).contains(expertsPerToken)),
             "num_experts_per_token must be between 1 and num_experts")
         if let effortSteering {
             try require(
@@ -1142,10 +1143,9 @@ final class Raon1MLA: Raon1PreparedModule {
         let fill = MLXArray.maskFill(for: qShared.dtype)
 
         // The shared-channel scores are an additive mask [B, heads, rows, keys]. Query blocks
-        // bound it for long contexts.
+        // bound it for long contexts, even below the latent-space threshold.
         let rowsPerBlock = max(
-            Self.minimumBlockRows,
-            Self.maximumMaskBytes / (qNope.dim(0) * heads * keyCount * qShared.dtype.size))
+            1, Self.maximumMaskBytes / (qNope.dim(0) * heads * keyCount * qShared.dtype.size))
         var outputs = [MLXArray]()
         for start in stride(from: 0, to: length, by: rowsPerBlock) {
             let rows = start ..< min(start + rowsPerBlock, length)
