@@ -1042,6 +1042,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     input: input,
                                     modelID: modelID,
                                     requestedMaxTokens: requestedMaxTokens,
+                                    requestedTemperature: request.generationOptions.temperature,
+                                    samplingConfiguration: requestedSamplingConfiguration,
                                     prefillStepSize: prefillStepSize,
                                     entryID: entryID,
                                     context: context,
@@ -1172,6 +1174,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             ? maxTokens
                             : Swift.max(
                                 maxTokens - reasoningTokenIDs.count, completionReserve)
+                        let params = Self.makeParameters(
+                            maxTokens: phase2MaxTokens,
+                            requestedTemperature: request.generationOptions.temperature,
+                            samplingConfiguration: requestedSamplingConfiguration,
+                            prefillStepSize: prefillStepSize)
 
                         var outputBuffer = ""
                         var incomplete = false
@@ -1188,6 +1195,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 closingBias: closingBias,
                                 whitespaceBias: whitespaceBias,
                                 whitespaceTokenIDs: whitespaceTokenIDs,
+                                logitProcessor: params.processor(),
+                                logitSampler: params.sampler(),
                                 prefill: .init(
                                     stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
                             ) { text in
@@ -1235,6 +1244,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             input: input,
                             modelID: modelID,
                             requestedMaxTokens: requestedMaxTokens,
+                            requestedTemperature: request.generationOptions.temperature,
+                            samplingConfiguration: requestedSamplingConfiguration,
                             prefillStepSize: prefillStepSize,
                             entryID: entryID,
                             context: context,
@@ -1480,6 +1491,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             input: LMInput,
             modelID: String,
             requestedMaxTokens: Int?,
+            requestedTemperature: Double?,
+            samplingConfiguration: MLXSamplingConfiguration?,
             prefillStepSize: Int?,
             entryID: String,
             context: ModelContext,
@@ -1504,6 +1517,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 tokenizer: context.tokenizer)
             let completionReserve = Swift.max(structuralReserve * 3, maxTokens / 4)
             let hardReserve = structuralReserve * 8
+            let params = Self.makeParameters(
+                maxTokens: maxTokens,
+                requestedTemperature: requestedTemperature,
+                samplingConfiguration: samplingConfiguration,
+                prefillStepSize: prefillStepSize)
 
             let (textStream, textContinuation) = AsyncStream<String>.makeStream()
             async let forwarder: Void = {
@@ -1530,6 +1548,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     closingBias: bias.closing,
                     whitespaceBias: bias.whitespace,
                     whitespaceTokenIDs: bias.whitespaceTokenIDs,
+                    logitProcessor: params.processor(),
+                    logitSampler: params.sampler(),
                     prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
                 ) { text in
                     textContinuation.yield(text)
