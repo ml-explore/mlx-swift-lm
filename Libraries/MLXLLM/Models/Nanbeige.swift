@@ -162,7 +162,16 @@ public class NanbeigeModelInner: Module {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, capturing: []).hidden
+    }
+
+    /// Runs the loops and also returns the outputs of the `capturing` logical layers, in order.
+    /// Logical layer `p * layers.count + i` is layer `i` of loop pass `p`.
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, capturing: Set<Int>
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
         var h = embedTokens(inputs)
+        var captured = [MLXArray]()
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
 
@@ -172,6 +181,9 @@ public class NanbeigeModelInner: Module {
             let cacheBase = loopIndex * layers.count
             for (i, layer) in layers.enumerated() {
                 h = layer(h, mask: mask, cache: cache?[cacheBase + i])
+                if capturing.contains(cacheBase + i) {
+                    captured.append(h)
+                }
             }
             if !skipLoopFinalNorm {
                 h = norm(h)
@@ -181,11 +193,15 @@ public class NanbeigeModelInner: Module {
         if skipLoopFinalNorm {
             h = norm(h)
         }
-        return h
+        return (h, captured)
     }
 }
 
-public class NanbeigeModel: Module, LLMModel {
+public class NanbeigeModel: Module, LLMModel, InputOnlyEmbeddingsProviding,
+    MTPChunkedPromptPrefillModel
+{
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
 
     public let model: NanbeigeModelInner
@@ -204,19 +220,99 @@ public class NanbeigeModel: Module, LLMModel {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        var out = model(inputs, cache: cache)
-        if let lmHead {
-            out = lmHead(out)
-        } else {
-            out = model.embedTokens.asLinear(out)
+        projectLogits(model(inputs, cache: cache))
+    }
+
+    /// Also emits the drafter's features when a drafter asks for them.
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard let layers = drafterLayers(state) else {
+            return LMOutput(logits: self(input.tokens, cache: cache))
         }
-        return out
+        let output = model.forward(input.tokens, cache: cache, capturing: layers)
+        return LMOutput(
+            logits: projectLogits(output.hidden),
+            state: Self.drafterState(state, features: concatenated(output.captured, axis: -1)))
+    }
+
+    /// A prompt that fits in one prefill step reaches the first forward whole. Its vocabulary
+    /// projection keeps only the final aligned tiles, which give the same last-row logits.
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard drafterLayers(state) == nil else { return self(input, cache: cache, state: state) }
+        let hidden = model(input.tokens, cache: cache)
+        let projection: Module = lmHead ?? model.embedTokens
+        return LMOutput(
+            logits: projectLogits(
+                quantizedVocabularyProjectionInput(hidden, projection: projection)))
+    }
+
+    /// Prefills the prompt in chunks. A drafter reads the features of every prompt row, so
+    /// with a drafter this also evaluates the last row and returns its logits.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let y = input.text
+        let layers = drafterLayers(state)
+        guard layers != nil || y.tokens.size > prefill.resolvedStepSize() else {
+            return .tokens(y)
+        }
+        var features = [MLXArray]()
+        let processed = try withPreparedCache(cache, lengths: y.sequenceLengths) {
+            let processed = try prefill.forEachChunk(total: y.tokens.size) { range in
+                let output = model.forward(
+                    y[.newAxis, range].tokens, cache: cache, capturing: layers ?? [])
+                if layers != nil {
+                    features.append(concatenated(output.captured, axis: -1))
+                }
+                asyncEval(cache, features)
+            }
+            if processed > 0 {
+                eval(cache)
+            }
+            return processed
+        }
+        guard let layers else { return .tokens(y[processed...]) }
+
+        let output = model.forward(
+            y[.newAxis, processed...].tokens, cache: cache, capturing: layers)
+        features.append(concatenated(output.captured, axis: -1))
+        return .logits(
+            LMOutput(
+                logits: projectLogits(output.hidden[0..., (-1)..., 0...]),
+                state: Self.drafterState(state, features: concatenated(features, axis: 1))))
+    }
+
+    /// The logical layers a drafter reads, or `nil` when no drafter asks.
+    private func drafterLayers(_ state: LMOutput.State?) -> Set<Int>? {
+        guard state?[mtpEmitFlagKey] ?? false, let ids = state?[mtpTargetLayerIdsKey],
+            !ids.isEmpty
+        else { return nil }
+        precondition(
+            ids.allSatisfy { (0 ..< model.cacheSlotCount).contains($0) },
+            "Nanbeige drafter layers must be logical layers of the loops")
+        return Set(ids)
+    }
+
+    /// `state` with the drafter's features `[B, L, layers * D]`. The drafter reads no K/V.
+    private static func drafterState(_ state: LMOutput.State?, features: MLXArray)
+        -> LMOutput.State
+    {
+        var state = state ?? LMOutput.State()
+        state[mtpLastHiddenStatesKey] = features
+        state[mtpSharedKVStatesKey] = [:]
+        state[mtpSharedKVOffsetsKey] = [:]
+        state[mtpSharedKVSourceIndicesKey] = [:]
+        return state
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         let count = model.cacheSlotCount
+        let start = KVCacheStart.compressed(headDim: configuration.resolvedHeadDimensions)
         return try (0 ..< count).map { _ in
-            try makeAttentionKVCache(parameters: parameters, start: .deferred)
+            try makeAttentionKVCache(parameters: parameters, start: start)
         }
     }
 
@@ -338,6 +434,25 @@ extension NanbeigeConfiguration: ModelConfigurationValidating {
     }
 }
 
+extension NanbeigeModel: HiddenStateLanguageModel {
+    package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        model(inputs, cache: cache)
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        lmHead?(hiddenStates) ?? model.embedTokens.asLinear(hiddenStates)
+    }
+}
+
+extension NanbeigeModel: DFlash2Target {
+    var logicalLayerCount: Int { model.cacheSlotCount }
+    var hiddenSize: Int { configuration.hiddenSize }
+
+    func embed(_ tokens: MLXArray) -> MLXArray {
+        model.embedTokens(tokens)
+    }
+}
+
 // MARK: - LoRA
 
 extension NanbeigeModel: LoRAModel {
@@ -353,7 +468,12 @@ extension NanbeigeModel {
     // the chat template also supports JSON.
     public var toolCallFormat: ToolCallFormat? { .xmlFunction }
 
-    // Nanbeige shares Qwen's thinking tags and tool-call boundary, but not the
-    // original Qwen3 family's documented hard-budget transition.
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { Self.reasoningProtocol }
+
+    /// Qwen's thinking tags and tool-call boundary. A hard budget closes the span the way the
+    /// chat template writes it: `\n</think>\n\n`. Over 33 forced cuts on Nanbeige 4.3 3B 4-bit,
+    /// this transition and Qwen3's early-stop text both gave the unbounded answers and never
+    /// resumed reasoning. A bare `</think>` let the reasoning run on into 18 of the answers.
+    static let reasoningProtocol = QwenReasoningProtocol.tagged.declaringBudgetTransition(
+        ReasoningBudgetTransition(beforeEndDelimiter: "\n", afterEndDelimiter: "\n\n"))
 }

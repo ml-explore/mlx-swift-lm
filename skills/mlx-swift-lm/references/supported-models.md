@@ -112,6 +112,7 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `bailing_moe` | Bailing MoE |
 | `gpt_oss` | GPT OSS |
 | `minicpm` | MiniCPM |
+| `nanbeige` | Nanbeige 4.2 and 4.3 (looped transformer; Qwen-style reasoning and XML tool calls; greedy or sampled speculative decoding with the DFlash 2 draft `Nanbeige/Nanbeige4.3-3B-Dflash2`) |
 | `qwen4_exp` | Qwen3.8-Flash-Next (text only; no MTP or vision tower) |
 | `ricursive` | Ricursive (Ripple-65B Preview) |
 

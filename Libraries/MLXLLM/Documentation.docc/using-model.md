@@ -114,6 +114,19 @@ Verification is exact at any temperature: sampled drafts are kept with the
 probability-ratio rule, so the output follows the target's distribution. Pair each draft with the target named in its model card; loading
 or running incompatible architecture dimensions fails closed.
 
+### DFlash 2 speculative decoding
+
+DFlash 2 drafts are also block drafters. Load one with `MTPDrafterModelFactory`
+in the same way. A draft of 8 positions proposes 7 tokens, so pass `blockSize: 8`.
+The draft reads the target's token embeddings, its vocabulary head, and the
+features of the target layers in `dflash_config.target_layer_ids`. For a looped
+target such as Nanbeige 4.3, these ids count the layers of every loop pass. The
+loader quantizes the draft layers to 4 bits: only drafting reads them, so the
+output does not change.
+
+`MTPDrafterRegistry` lists `Nanbeige/Nanbeige4.3-3B-Dflash2`, the draft of
+Nanbeige 4.3 3B.
+
 ## Evaluation Flow
 
 - Load the Model
