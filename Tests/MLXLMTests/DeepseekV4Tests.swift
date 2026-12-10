@@ -308,9 +308,17 @@ final class DeepseekV4Tests: XCTestCase {
         let gpu = Device.withDefaultDevice(.gpu) { connection(row) }
         eval(cpu.0, cpu.1, cpu.2, gpu.0, gpu.1, gpu.2)
         XCTAssertEqual(gpu.0.shape, [1, 3, 6])
-        XCTAssertLessThanOrEqual(abs(cpu.0 - gpu.0).max().item(Float.self), 2.9e-5, "collapse")
-        XCTAssertLessThanOrEqual(abs(cpu.1 - gpu.1).max().item(Float.self), 1e-5, "post")
-        XCTAssertLessThanOrEqual(abs(cpu.2 - gpu.2).max().item(Float.self), 1e-5, "comb")
+        // The op path's float32 matmuls run as TF32 on neural accelerators (M5): measured
+        // 2.6e-4 (collapse), 3.5e-4 (post) and 4.0e-5 (comb) there. See MatmulPrecision.
+        XCTAssertLessThanOrEqual(
+            abs(cpu.0 - gpu.0).max().item(Float.self),
+            MatmulPrecision.tolerance(float32: 2.9e-5, reduced: 2e-3), "collapse")
+        XCTAssertLessThanOrEqual(
+            abs(cpu.1 - gpu.1).max().item(Float.self),
+            MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3), "post")
+        XCTAssertLessThanOrEqual(
+            abs(cpu.2 - gpu.2).max().item(Float.self),
+            MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3), "comb")
     }
 
     /// `nextTokenLogits` drops rows before a quantized head; its last row equals the full forward's.
