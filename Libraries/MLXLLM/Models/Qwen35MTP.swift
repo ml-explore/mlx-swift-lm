@@ -142,6 +142,14 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
         MTPDrafterState(cache: mtp.newCache())
     }
 
+    public func cacheEstimate(parameters: GenerateParameters?) -> GenerationEstimator.Cache? {
+        let state = makeState(parameters: parameters)
+        let probe = MLXArray.zeros([1, 2, configuration.hiddenSize], dtype: mtp.norm.weight.dtype)
+        _ = mtp(inputsEmbeds: probe, hiddenStates: probe, cache: state.cache, positionOffset: 0)
+        // One proposal stays in the cache until the round commits.
+        return GenerationEstimator.Cache(probed: state.cache, transientTokens: 1)
+    }
+
     public func prepareDrafterState(
         target: any LanguageModel,
         promptTokens: MLXArray,

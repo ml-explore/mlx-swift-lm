@@ -181,6 +181,23 @@ model's, so pass the bytes they contribute to a token.
 let perToken = estimator.decode.bytes(tokens: 32_768, weightBytes: weightBytes)
 ```
 
+### Drafter Cache Memory
+
+An MTP drafter can hold a private cache beside the target's. Ask its container
+and combine the layers to budget both:
+
+```swift
+if let draft = await drafterContainer.cacheEstimate(parameters: params) {
+    let both = GenerationEstimator.Cache(layers: estimator.cache.layers + draft.layers)
+    let maxTokens = both.maxTokens(fittingIn: budgetBytes)
+}
+```
+
+A stateless drafter returns an estimate with no layers; `nil` means a stateful
+drafter cannot describe its cache. The estimate reserves the transient draft
+block and stays full precision: drafter caches do not follow the target's KV
+cache policy.
+
 Hybrid attention / state-space models (Qwen3.5, Jamba, LFM2, Falcon-H1, …)
 apply `maxKVSize` only to attention layers. Architecture sliding-window layers
 use `min(slidingWindow, maxKVSize)`. State-space caches are never token-windowed.

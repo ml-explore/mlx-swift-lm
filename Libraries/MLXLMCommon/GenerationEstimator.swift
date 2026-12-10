@@ -293,6 +293,25 @@ extension GenerationEstimator {
 }
 
 extension GenerationEstimator.Cache {
+    /// Measure a drafter's private caches after synthetic writes have set their shapes.
+    ///
+    /// Drafter caches stay full precision: they do not follow the target's KV cache policy.
+    /// `transientTokens` reserves the entries a draft block appends and trims each round.
+    public init(probed cache: [KVCache], transientTokens: Int = 0) {
+        self.init(
+            layers: KVCacheTree.leaves(in: cache).map { leaf in
+                let layer = leaf.estimatedLayer(compressed: nil)
+                guard transientTokens > 0 else { return layer }
+                return Layer(
+                    path: layer.path, kind: layer.kind, strategy: layer.strategy,
+                    bytesPerToken: layer.bytesPerToken,
+                    fixedBytes: layer.fixedBytes + transientTokens * layer.bytesPerToken,
+                    capacity: layer.capacity,
+                    uncompressedBytesPerToken: layer.uncompressedBytesPerToken,
+                    compressionStart: layer.compressionStart)
+            })
+    }
+
     /// Measure `cache` after a probe forward pass has written its shapes.
     ///
     /// Compressed layers are measured on synthetic keys and values written into
