@@ -156,4 +156,26 @@ struct RobertaTruncationTests {
 
         #expect(abs(batched[1 ..< 2] - alone).max().item(Float.self) < 1e-5)
     }
+
+    /// Without a mask, a row reads its padding whether or not another row in the batch is cut.
+    @Test
+    func rowsWithoutAMaskDoNotDependOnACutNeighbor() throws {
+        let model = try makeModel()
+        let padded: [Int32] = [5, 6, 7, 1, 1, 1, 1, 1, 1, 1]
+        let cut = (0 ..< 10).map { Int32(5 + $0) }
+        let fitting: [Int32] = [5, 6, 7, 8, 9, 10, 11, 12, 1, 1]
+        let allPadding = [Int32](repeating: 1, count: 10)
+
+        func rows(_ batch: [[Int32]]) -> MLXArray {
+            model(
+                MLXArray(batch.flatMap { $0 }).reshaped(batch.count, -1), positionIds: nil,
+                tokenTypeIds: nil, attentionMask: nil
+            ).hiddenStates!
+        }
+
+        let besideACutRow = rows([padded, cut])[0]
+        let besideAFittingRow = rows([padded, fitting])[0]
+        #expect(abs(besideACutRow - besideAFittingRow).max().item(Float.self) < 1e-6)
+        #expect(!isNaN(rows([allPadding, cut])).any().item(Bool.self))
+    }
 }

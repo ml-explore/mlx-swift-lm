@@ -540,14 +540,17 @@ private func fittedPaddingAwareInputs(
     var attentionMask = attentionMask
     var readTokens: MLXArray?
     let width = max(limit, usedWidth)
-    if (isToken .&& .!kept).any().item(Bool.self) {
+    let dropped = isToken .&& .!kept
+    if dropped.any().item(Bool.self) {
         print("Warning: Input exceeds maxPositionEmbeddings (\(limit)) tokens, truncating.")
         inputs = which(kept, inputs, MLXArray(padTokenID).asType(inputs.dtype))
-        // The dropped tokens are padding now, so attention and pooling must skip them.
+        // The dropped tokens are padding now, so attention and pooling must skip them. Without
+        // a mask the other positions, padding included, are read as before.
+        let read = .!dropped
         attentionMask =
-            attentionMask.map { which(kept, $0, MLXArray.zeros(like: $0)) }
-            ?? kept.asType(.int32)
-        readTokens = kept[0..., ..<width]
+            attentionMask.map { which(read, $0, MLXArray.zeros(like: $0)) }
+            ?? read.asType(.int32)
+        readTokens = read[0..., ..<width]
     }
     return (
         inputs[0..., ..<width], attentionMask?[0..., ..<width], tokenTypeIds?[0..., ..<width],
