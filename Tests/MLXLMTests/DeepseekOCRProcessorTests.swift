@@ -130,6 +130,29 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         XCTAssertNil(lmInput.video, "base mode must not pack gundam local crops into video")
     }
 
+    /// Python's crop-off path runs `image.resize((640, 640))` before `ImageOps.pad`, so a
+    /// single page fills the square; multipage base (1024) is still letterboxed.
+    func testBaseModeStretchesASinglePageAndPadsMultipage() async throws {
+        let processor = try makeProcessor()
+        let page = makeSolidImage(width: 800, height: 400, color: .red)
+        let single = try await processor.internalPrepare(
+            input: UserInput(
+                prompt: "Free OCR.", images: [.ciImage(page)],
+                additionalContext: DeepseekOCRProcessor.modeContext(.base)))
+        let multi = try await processor.internalPrepare(
+            input: UserInput(
+                prompt: "Multi page parsing.", images: [.ciImage(page), .ciImage(page)],
+                additionalContext: DeepseekOCRProcessor.modeContext(.base)))
+
+        // Red is +1 after normalization; the pad colour is about 0.
+        let singleRed = single.pixelValues.asType(.float32)[0, 0]
+        XCTAssertGreaterThan(singleRed[0].mean().item(Float.self), 0.9)
+        XCTAssertGreaterThan(singleRed[639].mean().item(Float.self), 0.9)
+        let multiRed = multi.pixelValues.asType(.float32)[0, 0]
+        XCTAssertLessThan(abs(multiRed[0].mean().item(Float.self)), 0.1)
+        XCTAssertGreaterThan(multiRed[512].mean().item(Float.self), 0.9)
+    }
+
     func testPrepareGundamModePacksLocalCropsIntoVideo() async throws {
         let processor = try makeProcessor()
         let input = UserInput(

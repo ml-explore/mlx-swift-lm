@@ -641,8 +641,9 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         self.defaultMaxNumTiles = defaultMaxNumTiles
     }
 
-    private func preprocess(image: CIImage, side: Int) -> MLXArray {
+    private func preprocess(image: CIImage, side: Int, stretch: Bool = false) -> MLXArray {
         // Match PIL ImageOps.pad(image, (side, side)): contain-resize then pad.
+        // With `stretch`, match Python's `image.resize((side, side))` first; the pad is then a no-op.
         // Match PIL ImageOps.pad — no extra tone-curve convert (PIL keeps sRGB code values).
         let srgb = image
         let extent = srgb.extent.integral
@@ -651,7 +652,9 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         let targetSide = CGFloat(side)
         let contained: CGSize
         let imRatio = width / height
-        if imRatio > 1 {
+        if stretch {
+            contained = CGSize(width: targetSide, height: targetSide)
+        } else if imRatio > 1 {
             let newHeight = (height / width * targetSide).rounded()
             contained = CGSize(width: targetSide, height: newHeight)
         } else if imRatio < 1 {
@@ -867,8 +870,11 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
                 image: image, maxNum: maxNumTiles)
             return (pixelValues, crops, widthTiles, heightTiles)
         case .base:
+            // Python resizes straight to the square when `image_size <= 640`, and pads only above it.
             return (
-                preprocess(image: image, side: basePadSide),
+                preprocess(
+                    image: image, side: basePadSide,
+                    stretch: basePadSide <= config.localImageSize),
                 [],
                 1,
                 1
