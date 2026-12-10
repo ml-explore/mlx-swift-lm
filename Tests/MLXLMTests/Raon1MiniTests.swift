@@ -254,6 +254,13 @@ struct Raon1MiniTests {
 
         let qwen3 = Data(#"{"architectures": ["Qwen3ForCausalLM"]}"#.utf8)
         #expect(await !MTPDrafterTypeRegistry.shared.contains("qwen3", configuration: qwen3))
+
+        // Nanbeige 4.3's DFlash2 draft declares the same architecture with one stream per layer.
+        let singleStream = Data(
+            #"{"architectures": ["DFlash2DraftModel"], "dflash_config": {"target_layer_ids": [1, 10]}}"#
+                .utf8)
+        #expect(!Raon1DFlash2DraftModel.reads(singleStream))
+        #expect(Raon1DFlash2DraftModel.reads(configuration))
     }
 
     @Test(

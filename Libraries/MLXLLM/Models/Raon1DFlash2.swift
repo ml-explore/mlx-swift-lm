@@ -579,10 +579,38 @@ extension Raon1DFlash2DraftModel: MTPDrafterArchitecture {
     public static let modelTypes = ["qwen3"]
     public static let architecture: String? = "DFlash2DraftModel"
 
+    /// Other DFlash2 drafts declare the same architecture. Only KRAFTON's reads several target
+    /// streams per layer.
+    public static func reads(_ configuration: Data) -> Bool {
+        let checkpoint = try? JSONDecoder.json5().decode(
+            Raon1DFlash2Checkpoint.self, from: configuration)
+        return checkpoint?.architectures.contains("DFlash2DraftModel") == true
+            && checkpoint?.dflash.targetStreamsPerLayer != nil
+    }
+
     public convenience init(modelType: String, configuration: Data) throws {
         let configuration = try JSONDecoder.json5().decode(
             Raon1DFlash2Configuration.self, from: configuration)
         try configuration.validateModelConfiguration()
         self.init(configuration)
+    }
+}
+
+/// The fields of `config.json` that tell KRAFTON's DFlash2 from other DFlash2 drafts.
+private struct Raon1DFlash2Checkpoint: Decodable {
+    struct DFlash: Decodable {
+        let targetStreamsPerLayer: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case targetStreamsPerLayer = "target_streams_per_layer"
+        }
+    }
+
+    let architectures: [String]
+    let dflash: DFlash
+
+    enum CodingKeys: String, CodingKey {
+        case architectures
+        case dflash = "dflash_config"
     }
 }
