@@ -97,21 +97,21 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
         return seen.count
     }
 
-    /// Number of distinct outputs across `sampleCount` runs of `request`. The
-    /// output is the response text followed by any tool calls.
+    /// Distinct outputs across `sampleCount` runs of `request`. The output is
+    /// the response text followed by any tool calls.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func distinctOutputs(
         executor: MLXLanguageModel.Executor,
         model: MLXLanguageModel,
         request: () -> LanguageModelExecutorGenerationRequest
-    ) async throws -> Int {
+    ) async throws -> Set<String> {
         var seen = Set<String>()
         for _ in 0 ..< Self.sampleCount {
             seen.insert(
                 try await generatedOutput(
                     try await executeResponse(executor, request: request(), model: model)))
         }
-        return seen.count
+        return seen
     }
 
     /// Greedy produces fewer distinct completions than high-top-k sampling —
@@ -153,14 +153,14 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
                     samplingMode: mode, maximumResponseTokens: 48))
         }
 
-        let greedyDistinct = try await distinctOutputs(
+        let greedy = try await distinctOutputs(
             executor: executor, model: model, request: { makeRequest(.greedy) })
-        let topKDistinct = try await distinctOutputs(
+        let topK = try await distinctOutputs(
             executor: executor, model: model, request: { makeRequest(.random(top: 200)) })
 
         #expect(
-            greedyDistinct < topKDistinct,
-            "guided greedy distinct=\(greedyDistinct) should be < high-top-k distinct=\(topKDistinct)"
+            greedy.count < topK.count,
+            "guided greedy \(greedy.sorted()) should have fewer distinct outputs than high-top-k \(topK.sorted())"
         )
         await releaseAllGPUMemory()
     }
@@ -179,20 +179,20 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
                     temperature: temperature, maximumResponseTokens: 48))
         }
 
-        let coldDistinct = try await distinctOutputs(
+        let cold = try await distinctOutputs(
             executor: executor, model: model, request: { makeRequest(0) })
-        let hotDistinct = try await distinctOutputs(
+        let hot = try await distinctOutputs(
             executor: executor, model: model, request: { makeRequest(1.0) })
 
         #expect(
-            coldDistinct < hotDistinct,
-            "guided temperature 0 distinct=\(coldDistinct) should be < temperature 1 distinct=\(hotDistinct)"
+            cold.count < hot.count,
+            "guided temperature 0 \(cold.sorted()) should have fewer distinct outputs than temperature 1 \(hot.sorted())"
         )
         await releaseAllGPUMemory()
     }
 
     /// Required tool calls honor `samplingMode`: greedy produces fewer distinct
-    /// arguments than high-top-k sampling.
+    /// arguments than high-top-k sampling at temperature 1.
     @Test func requiredToolArgumentsGreedyIsMoreDeterministicThanHighTopK() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let model = makeTestModel(TestFixtures.defaultModelID)
@@ -202,25 +202,26 @@ extension ModelLoadingSuite.SamplingModeBehaviorTests {
             description: "Plan a visit to a city.",
             parameters: DestinationArgs.generationSchema)
 
-        func makeRequest(_ mode: GenerationOptions.SamplingMode)
+        func makeRequest(_ mode: GenerationOptions.SamplingMode, temperature: Double? = nil)
             -> LanguageModelExecutorGenerationRequest
         {
             makeExecutorRequest(
                 transcript: promptTranscript("Pick a city to visit. Be unpredictable."),
                 enabledTools: [tool],
                 generationOptions: GenerationOptions(
-                    samplingMode: mode, maximumResponseTokens: 64,
+                    samplingMode: mode, temperature: temperature, maximumResponseTokens: 64,
                     toolCallingMode: .required))
         }
 
-        let greedyDistinct = try await distinctOutputs(
+        let greedy = try await distinctOutputs(
             executor: executor, model: model, request: { makeRequest(.greedy) })
-        let topKDistinct = try await distinctOutputs(
-            executor: executor, model: model, request: { makeRequest(.random(top: 200)) })
+        let topK = try await distinctOutputs(
+            executor: executor, model: model,
+            request: { makeRequest(.random(top: 200), temperature: 1.0) })
 
         #expect(
-            greedyDistinct < topKDistinct,
-            "required-tool greedy distinct=\(greedyDistinct) should be < high-top-k distinct=\(topKDistinct)"
+            greedy.count < topK.count,
+            "required-tool greedy \(greedy.sorted()) should have fewer distinct outputs than high-top-k \(topK.sorted())"
         )
         await releaseAllGPUMemory()
     }
