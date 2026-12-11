@@ -427,6 +427,49 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertEqual(list[1].offset, 10)
     }
 
+    /// The indexer keys grow with the context, so the estimate includes them. The raw keys and
+    /// the pooled blocks grow in steps of their own, so the estimate bounds what they hold just
+    /// past a step as well as on one.
+    func testEstimatorCountsTheIndexerKeys() throws {
+        let model = try referenceModel()
+        let estimator = try model.estimator(parameters: nil)
+        let indexer = try XCTUnwrap(estimator.cache.layers.first { $0.path == [3, 1] })
+        XCTAssertGreaterThan(indexer.bytesPerToken, 0)
+        // A decode step reads only part of the indexer keys, so the read estimate leaves them out.
+        let attention = GenerationEstimator(
+            cache: .init(layers: estimator.cache.layers.filter { $0.path != [3, 1] }))
+        XCTAssertEqual(
+            estimator.decode.bytes(tokens: 4_096, weightBytes: 0),
+            attention.decode.bytes(tokens: 4_096, weightBytes: 0))
+
+        for tokens in [1_024, 1_025, 1_028, 2_048, 2_049, 2_052] {
+            let cache = try model.newCache(parameters: nil)
+            _ = model(MLXArray.zeros([1, tokens], dtype: .int32), cache: cache)
+            eval(cache)
+            let indexerCache = try XCTUnwrap((cache[3] as? CacheList)?[1])
+            let held = indexerCache.innerState().reduce(0) { $0 + $1.nbytes }
+            let row = indexerCache.innerState()[0].nbytes / indexerCache.innerState()[0].dim(1)
+            XCTAssertGreaterThanOrEqual(indexer.bytes(tokens: tokens), held, "\(tokens) tokens")
+            // Within the two allocation steps the bound allows for.
+            XCTAssertLessThanOrEqual(
+                indexer.bytes(tokens: tokens), held + 2 * 256 * row, "\(tokens) tokens")
+        }
+    }
+
+    /// The status of a live cache counts the indexer keys, which its layers leave out.
+    func testCacheStatusCountsTheIndexerKeys() throws {
+        let model = try referenceModel()
+        let cache = try model.newCache(parameters: nil)
+        _ = model(MLXArray.zeros([1, 300], dtype: .int32), cache: cache)
+        eval(cache)
+        let held = KVCacheTree.leaves(in: cache, includingAuxiliary: true).reduce(0) {
+            $0 + $1.cache.innerState().reduce(0) { $0 + $1.nbytes }
+        }
+        let status = KVCacheStatus(cache: cache)
+        XCTAssertFalse(status.layers.contains { $0.path == [3, 1] })
+        XCTAssertEqual(status.memoryBytes, held)
+    }
+
     func testBoundedCacheIsRefused() throws {
         let model = try referenceModel()
         XCTAssertThrowsError(try model.newCache(parameters: GenerateParameters(maxKVSize: 64)))

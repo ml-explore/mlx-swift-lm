@@ -243,13 +243,22 @@ public protocol KVCacheAttentionProtocol: KVCache {
 /// A cache entry that holds no attention state, such as a record of the tokens processed so far.
 ///
 /// Cache policy skips these entries: capacity and compression settings, offset alignment
-/// checks, and ``KVCacheStatus`` layers ignore them. Generation still trims, copies, and saves
-/// them with the other entries, so an auxiliary cache must be trimmable to keep pace, and it
-/// needs a ``KVCache/serializedClassName`` to be saved to a prompt cache file.
+/// checks, and ``KVCacheStatus`` layers ignore them. ``KVCacheStatus/memoryBytes`` counts
+/// them. Generation still trims, copies, and saves them with the other entries, so an
+/// auxiliary cache must be trimmable to keep pace, and it needs a
+/// ``KVCache/serializedClassName`` to be saved to a prompt cache file.
 ///
 /// Staged speculative rounds (MTP) write through an auxiliary entry and trim it back to the
 /// accepted positions, so it must stay trimmable after the round's width.
 public protocol AuxiliaryKVCache: KVCache {}
+
+/// An ``AuxiliaryKVCache`` that grows with the context, such as keys kept for a sparse
+/// attention indexer. ``GenerationEstimator`` adds its growth to the cache estimate.
+package protocol GrowingAuxiliaryKVCache: AuxiliaryKVCache {
+    /// Bytes the cache adds for each token of context, and the bytes its allocation steps can
+    /// hold beyond that, once a forward pass has written it. Together they bound what it holds.
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) { get }
+}
 
 /// Base cache implementation providing default behaviors
 open class BaseKVCache: KVCache {
@@ -813,6 +822,15 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
         }
     }
 
+    /// Copies the pending checkpoints when the ring is full, since every write from then on
+    /// evicts.
+    private func copyPendingCheckpointsBeforeEviction() {
+        let live = wrapped ? (keys?.dim(2) ?? 0) : idx
+        if live >= storageCapacity, !pendingCheckpointCopies.isEmpty {
+            copyPendingCheckpoints()
+        }
+    }
+
     /// A later write would replace rows that checkpoints past `offset` still describe.
     private func dropPendingCheckpointCopies(above offset: Int) {
         pendingCheckpointCopies.removeAll { ($0.checkpoint?.offset ?? .max) > offset }
@@ -1056,10 +1074,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
             return logicalView(tail: maxCacheSize) ?? (keys, values)
         }
         let live = wrapped ? (self.keys?.dim(2) ?? 0) : idx
-        // Every write from here on evicts.
-        if live >= storageCapacity, !pendingCheckpointCopies.isEmpty {
-            copyPendingCheckpoints()
-        }
+        copyPendingCheckpointsBeforeEviction()
         let result =
             if count == 1 {
                 updateInPlace(keys: keys, values: values)
@@ -1092,6 +1107,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
                 mask: mask)
         }
         wrappedFlag = wrapped
+        copyPendingCheckpointsBeforeEviction()
         let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
         let windowMask = attentionWindowMask(rows: ringKeys.dim(2))
         return MLXFast.scaledDotProductAttention(
@@ -2245,6 +2261,13 @@ public final class RewindableConvolutionCache: MambaCache {
     }
 }
 
+/// A cache that holds arrays besides its ``KVCache/innerState()``, such as copies kept to rewind
+/// a write. ``KVCacheStatus`` counts these arrays too.
+package protocol KVCacheRetainedArrays: KVCache {
+    /// Every array the cache keeps alive, its inner state included.
+    var retainedArrays: [MLXArray] { get }
+}
+
 /// The states of several short convolutions, rewindable inside their last write.
 ///
 /// Each slot holds the last `stateLength` inputs of one convolution. A write of at most
@@ -2253,7 +2276,7 @@ public final class RewindableConvolutionCache: MambaCache {
 ///
 /// The windows are transient: a copy keeps them, a saved prompt cache restores without them, so
 /// the first write after a load is the first that can rewind.
-public final class ConvolutionStatesCache: ArraysCache {
+public final class ConvolutionStatesCache: ArraysCache, KVCacheRetainedArrays {
     public override class var serializedClassName: String? { "ConvolutionStatesCache" }
 
     public override class func restore(
@@ -2344,6 +2367,11 @@ public final class ConvolutionStatesCache: ArraysCache {
     }
 
     public override var maxTrimCount: Int { rewindable }
+
+    /// The states and the windows kept to rewind the last write. A state sliced from its window
+    /// shares the window's buffer, as Inkling 2's are after a write of at most `stateLength`
+    /// positions, and is then counted twice.
+    package var retainedArrays: [MLXArray] { innerState() + (windows ?? []) }
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {

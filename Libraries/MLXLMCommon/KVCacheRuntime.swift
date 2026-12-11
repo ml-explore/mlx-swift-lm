@@ -241,7 +241,8 @@ extension KVCacheLeaf {
     ) -> KVCacheLayerStatus {
         let requested = configuration.strategy.identifier
         let layerKind = CacheLayerKind(cache: cache)
-        let memoryBytes = cache.innerState().reduce(0) { $0 + $1.nbytes }
+        let arrays = (cache as? any KVCacheRetainedArrays)?.retainedArrays ?? cache.innerState()
+        let memoryBytes = arrays.reduce(0) { $0 + $1.nbytes }
         let capacitySource: KVCacheLayerStatus.CapacitySource? =
             switch self.kind {
             case .recurrent:

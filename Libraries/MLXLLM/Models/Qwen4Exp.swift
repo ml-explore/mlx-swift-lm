@@ -276,7 +276,7 @@ private final class Qwen4ExpRMSNormGated: Module {
 /// Cache policy skips it: KV quantization and capacity would break the block indices,
 /// and the Python model never quantizes these layers' caches. The pooled blocks are not
 /// saved: they are rebuilt from the raw keys.
-private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
+private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache {
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
 
     private static let registration: Void = {
@@ -310,9 +310,23 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     private var pooledRatio = 1
     private let step = 256
 
-    override init() {
+    /// Raw keys per pooled block, for the memory estimate only. A restored cache does not know
+    /// it and counts a pooled row per token.
+    private let compressRatio: Int
+
+    init(compressRatio: Int = 1) {
         Self.register()
+        self.compressRatio = compressRatio
         super.init()
+    }
+
+    /// A raw key row for each token and a pooled row for each block. Both buffers grow in
+    /// steps of `step` rows on their own, so each can hold up to `step - 1` rows more.
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) {
+        guard let keys, keys.dim(1) > 0 else { return (0, 0) }
+        let row = keys.nbytes / keys.dim(1)
+        let ratio = Swift.max(compressRatio, 1)
+        return (row + (row + ratio - 1) / ratio, 2 * (step - 1) * row)
     }
 
     /// `buffer` with room for `new` after its first `used` rows.
@@ -393,7 +407,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     override func copy() -> any KVCache {
-        let new = Qwen4ExpIndexerKeyCache()
+        let new = Qwen4ExpIndexerKeyCache(compressRatio: compressRatio)
         let s = state
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
@@ -1162,7 +1176,9 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             if layer.isLinear {
                 return ArraysCache(size: layer.ple == nil ? 2 : 4)
             }
-            return CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
+            return CacheList(
+                KVCacheSimple(),
+                Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
         }
     }
 
