@@ -39,14 +39,9 @@ private func generatedOutput(_ stream: TestResponseStream) async throws -> Strin
 /// Loads real models, so it lives in the IntegrationTesting xcodeproj (runs on a
 /// 27 host). The shim *translation* is unit-tested in `SamplingModeShimTests`
 /// (package target). The distributional assertion here is *ordinal* (greedy is
-/// more deterministic than high-top-k), never an absolute variance band or
-/// token-for-token reproducibility, because GPU reduction-order nondeterminism
-/// can flip even an argmax decision.
-///
-/// DEVICE-TUNING NOTE: `sampleCount`, the prompt, and the top-k value below are
-/// starting points; confirm on the first run that high-top-k genuinely produces
-/// more distinct completions than greedy on the chosen model, and adjust if the
-/// prompt is too constrained for sampling to diverge.
+/// more deterministic than high-top-k), never an absolute variance band.
+/// `GuidedSeedReproducibilityTests`, below, checks that a seeded guided request
+/// reproduces its output.
 extension ModelLoadingSuite {
     @Suite(.serialized, .timeLimit(.minutes(15))) struct SamplingModeBehaviorTests {}
 }
