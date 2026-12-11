@@ -793,12 +793,12 @@ func testMTPIteratorUsesSingleStepWhenOnlyOneTokenRemains() throws {
 
 @Suite("MTP adaptive block sizing")
 struct MTPAdaptiveBlockSizingTests {
-    @Test("a plain step comes first, and the next round drafts from that step's state")
+    @Test("plain steps come first, and the next round drafts from the last step's state")
     func plainStepThenFullBlock() throws {
         let mainLogitTokens: [Int32] = [
             0, 0, 5,  // prefill follow-up picks bonus 5
-            11,  // plain step
-            7, 7, 7, 9,  // verify of [11, 7, 7, 7]
+            11, 12,  // two plain steps time the plain step
+            7, 7, 7, 9,  // verify of [12, 7, 7, 7]
         ]
         let main = MockMainModel(nextLogitTokens: mainLogitTokens)
         let drafter = MockDrafter(draftedTokenValue: 7)
@@ -808,17 +808,37 @@ struct MTPAdaptiveBlockSizingTests {
             input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
             drafter: drafter, mainCache: [cache], parameters: GenerateParameters(maxTokens: 8),
             blockSize: 4, blockSizing: .adaptive)
-        let tokens = (0 ..< 6).map { _ in iter.next() }
+        let tokens = (0 ..< 7).map { _ in iter.next() }
 
-        #expect(tokens == [5, 11, 7, 7, 7, 9])
+        #expect(tokens == [5, 11, 12, 7, 7, 7, 9])
         #expect(drafter.draftBlockCallCount == 1)
-        #expect(drafter.receivedSharedKVSpans == [["full_attention": 4, "sliding_attention": 4]])
-        #expect(drafter.receivedQueryOffsets == [4])
+        #expect(drafter.receivedSharedKVSpans == [["full_attention": 5, "sliding_attention": 5]])
+        #expect(drafter.receivedQueryOffsets == [5])
         let telemetry = try #require(iter.speculativeDecodingTelemetry)
         #expect(telemetry.roundCount == 1)
         #expect(telemetry.draftTokenCount == 3)
-        #expect(telemetry.emittedTokenCount == 6)
-        #expect(cache.offset == 8)
+        #expect(telemetry.emittedTokenCount == 7)
+        #expect(cache.offset == 9)
+    }
+
+    @Test("plain steps and rounds across a sliding window match greedy decoding")
+    func matchesGreedyAcrossSlidingWindow() throws {
+        let window = 8
+        let prompt = Array(1 ... Int32(window * 3))
+        let script = mixedAcceptanceScript(drafted: 7)
+        let drafter = MockDrafter(draftedTokenValue: 7)
+
+        let (tokens, iter) = try runMTP(
+            model: PositionScriptedMainModel(script: script, slidingWindow: window),
+            drafter: drafter, prompt: prompt, maxTokens: 64, blockSizing: .adaptive)
+
+        let greedy = try runGreedy(
+            model: PositionScriptedMainModel(script: script, slidingWindow: window),
+            prompt: prompt, maxTokens: 64)
+        #expect(tokens == greedy)
+        #expect(iter.passthroughReason == nil)
+        #expect(drafter.draftBlockCallCount > 0)
+        #expect(drafter.receivedSharedKVSpans.allSatisfy { $0["sliding_attention"]! <= window })
     }
 }
 
@@ -1015,11 +1035,14 @@ private final class SamplingDrafter: Module, MTPDrafterModel {
 /// With context-free target and draft distributions, every emitted token is an independent draw
 /// from the target, and each draft is kept with probability `a = sum(min(p, q))`: 0.9 here, where
 /// matching sampled tokens would keep only `sum(p * q)` = 0.27. A round of three drafts keeps
-/// `(a + a^2 + a^3) / 3` of them: 0.813, against 0.12.
+/// `(a + a^2 + a^3) / 3` of them: 0.813, against 0.12. Adaptive sizing picks each block before the
+/// round draws, so it keeps the target distribution too.
 @Test(
     "Sampled speculation emits the target distribution and keeps drafts by probability ratio",
-    arguments: [false, true])
-func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) throws {
+    arguments: [false, true], [MTPBlockSizing.fixed, .adaptive])
+func testMTPSampledSpeculationKeepsTargetDistribution(
+    statefulProcessor: Bool, blockSizing: MTPBlockSizing
+) throws {
     let p: [Float] = [0.4, 0.3, 0.2, 0.1]
     let q: [Float] = [0.3, 0.3, 0.2, 0.2]
     func logits(_ probabilities: [Float]) -> [Float] {
@@ -1032,7 +1055,7 @@ func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) t
         input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
         drafter: SamplingDrafter(logits: logits(q)), mainCache: nil,
         parameters: GenerateParameters(maxTokens: count, temperature: 1, seed: 11),
-        blockSize: 4)
+        blockSize: 4, blockSizing: blockSizing)
     if statefulProcessor {
         iterator._setProcessorForTesting(EmissionLog())
     }
@@ -1045,8 +1068,12 @@ func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) t
         let frequency = Float(tokens.count { $0 == token }) / Float(count)
         #expect(abs(frequency - probability) < 0.03, "token \(token): \(frequency)")
     }
-    let acceptance = Float(iterator.acceptedCount) / Float(iterator.proposedCount)
-    #expect(abs(acceptance - 0.813) < 0.03, "acceptance \(acceptance)")
+    if blockSizing == .fixed {
+        let acceptance = Float(iterator.acceptedCount) / Float(iterator.proposedCount)
+        #expect(abs(acceptance - 0.813) < 0.03, "acceptance \(acceptance)")
+    } else {
+        #expect(iterator.proposedCount > 0)
+    }
 }
 
 @Test
@@ -1515,7 +1542,7 @@ private func mixedAcceptanceScript(drafted: Int32, length: Int = 512) -> [Int32]
 
 private func runMTP(
     model: PositionScriptedMainModel, drafter: MockDrafter, prompt: [Int32], maxTokens: Int,
-    blockSize: Int = 4
+    blockSize: Int = 4, blockSizing: MTPBlockSizing = .fixed
 ) throws -> (tokens: [Int], iterator: MTPSpeculativeTokenIterator) {
     var iter = try MTPSpeculativeTokenIterator(
         input: LMInput(tokens: MLXArray(prompt)),
@@ -1523,7 +1550,8 @@ private func runMTP(
         drafter: drafter,
         mainCache: model.newCache(parameters: nil),
         parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
-        blockSize: blockSize
+        blockSize: blockSize,
+        blockSizing: blockSizing
     )
     var tokens = [Int]()
     while let token = iter.next() { tokens.append(token) }

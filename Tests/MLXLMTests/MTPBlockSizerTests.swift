@@ -25,13 +25,13 @@ struct MTPBlockSizerTests {
         }
     }
 
-    @Test("times a plain step first, then drafts the full block")
+    @Test("times plain steps first, then drafts the full block")
     func startsOptimistic() {
         var sizer = MTPBlockSizer(maximumBlockSize: 9)
 
-        let blockSizes = Self.run(2, on: &sizer) { $0 }
+        let blockSizes = Self.run(3, on: &sizer) { $0 }
 
-        #expect(blockSizes == [1, 9])
+        #expect(blockSizes == [1, 1, 9])
     }
 
     @Test("keeps the full block while every draft is kept")
@@ -40,7 +40,7 @@ struct MTPBlockSizerTests {
 
         let blockSizes = Self.run(40, on: &sizer) { $0 }
 
-        #expect(blockSizes.dropFirst().allSatisfy { $0 == 9 })
+        #expect(blockSizes.dropFirst(2).allSatisfy { $0 == 9 })
     }
 
     @Test("narrows the block when deep drafts are rejected")
@@ -82,5 +82,18 @@ struct MTPBlockSizerTests {
         sizer.record(drafted: 8, accepted: 8, duration: .seconds(1))
 
         #expect(sizer.blockSize == 9)
+    }
+
+    @Test("does not price a block by its first round alone")
+    func ignoresColdFirstRound() {
+        var sizer = MTPBlockSizer(maximumBlockSize: 9)
+        for _ in 0 ..< 2 {
+            sizer.record(drafted: 0, accepted: 0, duration: Self.roundTime(drafted: 0))
+        }
+
+        sizer.record(drafted: 8, accepted: 8, duration: .seconds(1))
+        let blockSizes = Self.run(10, on: &sizer) { $0 }
+
+        #expect(blockSizes.allSatisfy { $0 == 9 })
     }
 }

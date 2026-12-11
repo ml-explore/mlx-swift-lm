@@ -13,7 +13,9 @@ public enum MTPBlockSizing: Sendable, Hashable {
     ///
     /// The blocks follow measured round times, so two runs can verify different blocks. When the
     /// target's results depend on the number of verified rows, as with quantized weights, the
-    /// outputs of two runs can differ.
+    /// outputs of two runs can differ. At a nonzero temperature the random draws depend on the
+    /// blocks too, so a fixed `seed` does not reproduce the output. The tokens still follow the
+    /// target's sampling distribution: each block is chosen before its round draws.
     case adaptive
 }
 
@@ -23,7 +25,8 @@ public enum MTPBlockSizing: Sendable, Hashable {
 /// `k` tokens emits `1 + a + a² + … + aᵏ` tokens on average. The sizer estimates `a` from the
 /// drafts kept and rejected over about the last 64 emitted tokens, prices each block size by the
 /// median of its recent round times, and picks the block with the least expected time per emitted
-/// token.
+/// token. A block size needs two round times before it has a price, so a single slow round, such
+/// as the first run of cold kernels, cannot price it.
 ///
 /// The sizer is optimistic about what it has not seen. One kept draft of prior evidence makes it
 /// draft fully at first, and again after a stretch of plain decoding lets the evidence against
@@ -35,6 +38,9 @@ struct MTPBlockSizer {
 
     /// The number of recent round times that price a block size.
     private static let timedRounds = 3
+
+    /// The number of round times a block size needs before they price it.
+    private static let minimumTimedRounds = 2
 
     /// The block size the next round verifies.
     private(set) var blockSize = 1
@@ -103,7 +109,7 @@ struct MTPBlockSizer {
 
     /// The lower median, so one stalled round does not price a block size.
     private static func median(of durations: [Duration]) -> Duration? {
-        guard !durations.isEmpty else { return nil }
+        guard durations.count >= minimumTimedRounds else { return nil }
         return durations.sorted()[(durations.count - 1) / 2]
     }
 }

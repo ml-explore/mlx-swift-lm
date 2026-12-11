@@ -987,14 +987,21 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        // A drafting round may follow, so its snapshot must fit the cache as after any commit.
+        if !reconcileSharedKVState(
+            &mainState, discarding: 0,
+            lengths: mainCacheStorage.emittedLength(forLeaf:))
+        {
+            switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
+            mainState = nil
+        }
         let modelLogits = result.logits[0..., -1, 0...]
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
-        eval(token)
-        let tokenInt = token.item(Int.self)
+        var settled = [token]
 
-        if maintainingDrafterState,
+        if !passthrough, maintainingDrafterState,
             let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState,
             let targetHidden = result.state?[mtpLastHiddenStatesKey],
@@ -1012,7 +1019,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sampler: drafterSampler)
             drafterState = currentDrafterState
             targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
-        } else if maintainingDrafterState,
+            // Evaluate the commit with the token: plain steps in a row would otherwise grow one
+            // lazy graph, which pins its inputs and is paid for by the next drafting round.
+            settled += currentDrafterState.arrays
+        } else if !passthrough, maintainingDrafterState,
             drafter is any StatefulMTPDrafterModel
         {
             switchToPassthrough(
@@ -1020,6 +1030,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                     "MTP drafter could not follow the final target-only token; continuation discarded"
             )
         }
+        eval(settled)
+        let tokenInt = token.item(Int.self)
 
         y = .init(tokens: token)
         kvCachePlan.apply(to: mainCacheStorage)
@@ -1173,11 +1185,7 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
 
         // The continuation crosses back from the generation task only after
         // all of its lazy MLX values have been settled.
-        var arrays = [targetBoundaryHidden]
-        arrays.append(contentsOf: currentDrafterState.cache.flatMap(\.state))
-        if let seedToken = currentDrafterState.seedToken { arrays.append(seedToken) }
-        if let seedHidden = currentDrafterState.seedHidden { arrays.append(seedHidden) }
-        eval(arrays)
+        eval([targetBoundaryHidden] + currentDrafterState.arrays)
 
         drafterState = currentDrafterState
         finalizedContinuation = MTPDrafterContinuation(
@@ -1220,6 +1228,13 @@ extension MTPSpeculativeTokenIterator {
     /// accumulated didSample log).
     @_spi(Testing) public var _processorForTesting: LogitProcessor? {
         processor
+    }
+}
+
+extension MTPDrafterState {
+    /// The arrays that hold the drafter's state, for evaluation.
+    fileprivate var arrays: [MLXArray] {
+        cache.flatMap(\.state) + [seedToken, seedHidden].compactMap { $0 }
     }
 }
 
