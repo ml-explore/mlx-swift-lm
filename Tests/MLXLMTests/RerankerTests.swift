@@ -967,6 +967,61 @@ struct RerankerTests {
         }
     }
 
+    @Test func jinaPrefillObservesCancellationAfterTheBlockCheck() async throws {
+        var object = try #require(
+            JSONSerialization.jsonObject(with: jinaConfigurationData()) as? [String: Any])
+        object["vocab_size"] = 256
+        let configuration = try JSONDecoder().decode(
+            MLXLLM.Qwen3Configuration.self, from: JSONSerialization.data(withJSONObject: object))
+        let model = JinaRerankerModel(configuration)
+        let container = makeModelContainer(
+            model: model, tokenizer: CancellingRerankerTokenizer())
+
+        let task = Task {
+            try await container.listwiseRerankerScores(
+                query: "query", documents: ["first passage", "second"], instruction: nil,
+                maxInputTokens: 131_072, family: .v3, options: .init(prefillStepSize: 32))
+        }
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+    }
+
+    @Test func jinaPrefillChecksCancellationBeforeEachChunk() async throws {
+        var object = try #require(
+            JSONSerialization.jsonObject(with: jinaConfigurationData()) as? [String: Any])
+        object["vocab_size"] = 256
+        let configuration = try JSONDecoder().decode(
+            MLXLLM.Qwen3Configuration.self, from: JSONSerialization.data(withJSONObject: object))
+        nonisolated(unsafe) let model = JinaRerankerModel(configuration)
+        let input = try JinaRerankerInputProcessor().encode(
+            query: "query", documents: ["first passage", "second"],
+            tokenizer: ByteRerankerTokenizer(), maxInputTokens: nil, truncation: .error)
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try model.embeddings(input: input, documentCount: 2, stepSize: 16)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+    }
+
+    @Test func truncationStopsEncodingOnceCancelled() async throws {
+        let tokenizer = CountingRerankerTokenizer()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try JinaRerankerInputProcessor().encode(
+                query: "query", documents: [String(repeating: "d", count: 16_384)],
+                tokenizer: tokenizer, maxInputTokens: 2_048, truncation: .truncate)
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        // Only the encoding of the whole prompt, before truncation starts.
+        #expect(tokenizer.encodeCount == 1)
+    }
+
     @Test(arguments: [1, 3, 7, 1_000])
     func jinaChunkedPrefillMatchesOneForwardPass(stepSize: Int) throws {
         var object = try #require(
@@ -1454,6 +1509,61 @@ private struct ByteRerankerTokenizer: Tokenizer {
     func convertIdToToken(_ id: Int) -> String? { nil }
     var bosToken: String? { "<s>" }
     var eosToken: String? { "</s>" }
+    var unknownToken: String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+/// Cancels the current task when it encodes a whole prompt, just before the forward pass.
+private struct CancellingRerankerTokenizer: Tokenizer {
+    private let base = ByteRerankerTokenizer()
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        if text.contains("<|rerank_token|>") {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        return base.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        base.decode(tokenIds: tokenIds, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { base.convertTokenToId(token) }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { base.bosToken }
+    var eosToken: String? { base.eosToken }
+    var unknownToken: String? { nil }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+/// Counts encodings, to show which work runs after a cancellation.
+private final class CountingRerankerTokenizer: Tokenizer, @unchecked Sendable {
+    private let base = ByteRerankerTokenizer()
+    private(set) var encodeCount = 0
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        encodeCount += 1
+        return base.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        base.decode(tokenIds: tokenIds, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { base.convertTokenToId(token) }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { base.bosToken }
+    var eosToken: String? { base.eosToken }
     var unknownToken: String? { nil }
 
     func applyChatTemplate(

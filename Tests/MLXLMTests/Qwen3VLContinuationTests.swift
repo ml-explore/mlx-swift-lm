@@ -357,6 +357,16 @@ final class Qwen3VLContinuationTests: XCTestCase {
         let vector = try await embeddings.embed(.init(images: [.ciImage(image)]))
         XCTAssertTrue(holder.isLoaded)
         XCTAssertEqual(vector.reduce(0) { $0 + $1 * $1 }, 1, accuracy: 1e-5)
+
+        let embedder: any MultimodalEmbedding = embeddings
+        let evicted = await embedder.evict([.vision])
+        XCTAssertEqual(evicted, [.vision])
+        XCTAssertFalse(holder.isLoaded)
+        let again = await embedder.evict([.vision])
+        XCTAssertEqual(again, [])
+        let reloaded = try await embeddings.embed(.init(images: [.ciImage(image)]))
+        XCTAssertTrue(holder.isLoaded)
+        XCTAssertEqual(reloaded, vector)
     }
 
     private actor EmbeddingRequests {
