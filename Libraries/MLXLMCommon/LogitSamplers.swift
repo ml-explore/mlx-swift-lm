@@ -107,7 +107,7 @@ public struct XTCProcessor: LogitProcessor, Sendable {
     ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
     ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
     ///   - specialTokens: Tokens that are never removed, usually from
-    ///     ``specialTokens(of:)``.
+    ///     ``specialTokens(of:)-(ModelContext)``.
     ///   - seed: A seed for repeatable results.
     public init(
         probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
@@ -576,7 +576,7 @@ extension GenerationComponents {
     ///   - probability: The chance that a step removes the top choices, in `0 ... 1`.
     ///   - threshold: The probability a token must exceed to be a top choice, in `0 ... 0.5`.
     ///   - specialTokens: Tokens that are never removed, usually from
-    ///     ``XTCProcessor/specialTokens(of:)``.
+    ///     ``XTCProcessor/specialTokens(of:)-(ModelContext)``.
     ///   - seed: A seed for repeatable results. Without one, each generation draws a new seed.
     public func appendingXTC(
         probability: Float, threshold: Float = 0.1, specialTokens: [Int] = [], seed: UInt64? = nil
