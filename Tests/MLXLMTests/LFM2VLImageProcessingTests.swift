@@ -301,7 +301,7 @@ enum LFM2VLTestTokens {
         #expect(try resample(#"{"resample": 3}"#) == .bicubic)
         #expect(try resample(#"{"resample": 2.0}"#) == .bilinear)
         for unsupported in ["0", "1", "4", "9", #""2""#, #""nonsense""#] {
-            #expect(throws: DecodingError.self, "\(unsupported)") {
+            #expect(throws: ModelFactoryError.self, "\(unsupported)") {
                 try resample(#"{"resample": \#(unsupported)}"#)
             }
         }

@@ -976,17 +976,14 @@ public struct NemotronHConfiguration: Codable, Sendable {
             hybridOverridePattern = try String(
                 names.map { name in
                     guard let char = Self.blockTypeChars[name] else {
-                        throw DecodingError.dataCorruptedError(
-                            forKey: .layersBlockType, in: layerLists,
-                            debugDescription: "Unsupported Nemotron-H block type: \(name)")
+                        throw ModelFactoryError.invalidConfiguration(
+                            "Unsupported Nemotron-H block type: \(name)")
                     }
                     return char
                 })
         } else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .hybridOverridePattern, in: container,
-                debugDescription:
-                    "Config needs hybrid_override_pattern, layers_block_type or block_configs")
+            throw ModelFactoryError.invalidConfiguration(
+                "Config needs hybrid_override_pattern, layers_block_type or block_configs")
         }
         // Nemotron 3.5 configs may omit num_hidden_layers; the stack length is the source.
         numHiddenLayers =

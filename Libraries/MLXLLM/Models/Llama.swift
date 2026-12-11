@@ -327,9 +327,7 @@ public struct LlamaConfiguration: Codable, Sendable {
 
         if let ropeScaling {
             if ropeScaling["factor"] == nil {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription: "rope_scaling must contain 'factor'")
+                throw ModelFactoryError.invalidConfiguration("rope_scaling must contain 'factor'")
             }
             if let ropeType = ropeScaling["type"] ?? ropeScaling["rope_type"] {
                 if case .string = ropeType {
@@ -338,17 +336,14 @@ public struct LlamaConfiguration: Codable, Sendable {
                         StringOrNumber.string("llama3"),
                     ]
                     if !options.contains(ropeType) {
-                        throw DecodingError.dataCorruptedError(
-                            forKey: .ropeScaling, in: container,
-                            debugDescription:
-                                "rope_scaling 'type' currently only supports 'linear', 'dynamic', or 'llama3'"
+                        throw ModelFactoryError.invalidConfiguration(
+                            "rope_scaling 'type' currently only supports 'linear', 'dynamic', or 'llama3'"
                         )
                     }
                 }
             } else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription: "rope_scaling must contain either 'type' or 'rope_type'")
+                throw ModelFactoryError.invalidConfiguration(
+                    "rope_scaling must contain either 'type' or 'rope_type'")
             }
         }
     }

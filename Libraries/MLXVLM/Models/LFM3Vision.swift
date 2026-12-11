@@ -70,19 +70,13 @@ struct LFM3VisionConfiguration: Decodable, Sendable {
             rope.type == "axial", count > 0, count == layerTypes.count,
             layerTypes.allSatisfy({ $0 == "conv" || $0 == "full_attention" })
         else {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Invalid LFM3 vision configuration"))
+            throw ModelFactoryError.invalidConfiguration("Invalid LFM3 vision configuration")
         }
         var dimension = channels
         for factor in [temporalPatchSize, patchSize, patchSize] {
             let (product, overflow) = dimension.multipliedReportingOverflow(by: factor)
             guard !overflow else {
-                throw DecodingError.dataCorrupted(
-                    .init(
-                        codingPath: decoder.codingPath,
-                        debugDescription: "LFM3 patch dimension overflows"))
+                throw ModelFactoryError.invalidConfiguration("LFM3 patch dimension overflows")
             }
             dimension = product
         }
