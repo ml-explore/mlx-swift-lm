@@ -116,44 +116,32 @@ final class Qwen4ExpTests: XCTestCase {
             ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
     }
 
-    func testLayerTypesNeedANonzeroInterval() throws {
-        let zero = try configurationData {
-            $0.removeValue(forKey: "layer_types")
-            $0["full_attention_interval"] = 0
+    func testLayerTypesNeedAPositiveInterval() throws {
+        func decode(_ edit: (inout [String: Any]) -> Void) throws -> Qwen4ExpConfiguration {
+            try JSONDecoder.json5().decode(
+                Qwen4ExpConfiguration.self,
+                from: configurationData {
+                    $0.removeValue(forKey: "layer_types")
+                    edit(&$0)
+                })
         }
-        XCTAssertThrowsError(
-            try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: zero)
-        ) { error in
-            guard case DecodingError.dataCorrupted(let context) = error else {
-                return XCTFail("unexpected error \(error)")
-            }
-            XCTAssertEqual(context.codingPath.last?.stringValue, "full_attention_interval")
-        }
-        for layers in [0, -1] {
-            let data = try configurationData {
-                $0.removeValue(forKey: "layer_types")
-                $0["num_hidden_layers"] = layers
-            }
-            XCTAssertThrowsError(
-                try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data)
-            ) { error in
-                guard case DecodingError.dataCorrupted(let context) = error else {
-                    return XCTFail("unexpected error \(error)")
+        func assertInvalid(
+            _ edit: (inout [String: Any]) -> Void, mentioning key: String,
+            line: UInt = #line
+        ) {
+            XCTAssertThrowsError(try decode(edit), line: line) { error in
+                guard case ModelFactoryError.invalidConfiguration(let message) = error else {
+                    return XCTFail("unexpected error \(error)", line: line)
                 }
-                XCTAssertEqual(context.codingPath.last?.stringValue, "num_hidden_layers")
+                XCTAssertTrue(message.contains(key), message, line: line)
             }
         }
-        // A negative interval loaded before the check and still gives its magnitude's layers.
-        for interval in [4, -4] {
-            let data = try configurationData {
-                $0.removeValue(forKey: "layer_types")
-                $0["full_attention_interval"] = interval
-            }
-            let text = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data).text
-            XCTAssertEqual(
-                text.layerTypes,
-                ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
-        }
+        assertInvalid({ $0["full_attention_interval"] = 0 }, mentioning: "full_attention_interval")
+        assertInvalid({ $0["full_attention_interval"] = -4 }, mentioning: "full_attention_interval")
+        assertInvalid({ $0["num_hidden_layers"] = -1 }, mentioning: "num_hidden_layers")
+        XCTAssertEqual(
+            try decode { $0["full_attention_interval"] = 4 }.text.layerTypes,
+            ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
     }
 
     func testReleasedConfigurationDecodes() throws {

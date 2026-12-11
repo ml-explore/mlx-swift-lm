@@ -155,24 +155,12 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
         outputGateType = try c.decodeIfPresent(String.self, forKey: .outputGateType) ?? hiddenAct
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
 
-        layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? []
-        if layerTypes.isEmpty {
-            let interval = fullAttentionInterval
-            // A negative interval gives the same layers as its magnitude, as it always has.
-            guard interval != 0 else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .fullAttentionInterval, in: c,
-                    debugDescription: "full_attention_interval must not be zero")
-            }
-            guard hiddenLayers > 0 else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .hiddenLayers, in: c,
-                    debugDescription: "num_hidden_layers must be positive")
-            }
-            layerTypes = (0 ..< hiddenLayers).map {
-                ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention"
-            }
-        }
+        let explicitLayerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)
+        layerTypes = try HybridAttentionSchedule(
+            hiddenLayerCount: hiddenLayers,
+            fullAttentionInterval: fullAttentionInterval,
+            explicitLayerTypes: explicitLayerTypes?.isEmpty == false ? explicitLayerTypes : nil
+        ).layerTypes
 
         guard let theta = ropeParameters["rope_theta"]?.asFloat() else {
             throw DecodingError.dataCorruptedError(
