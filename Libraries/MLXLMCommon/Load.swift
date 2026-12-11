@@ -446,6 +446,30 @@ public func loadWeights(
     componentLoading: ComponentLoading = .onFirstUse,
     embeddingStorage: EmbeddingStoragePolicy = .automatic
 ) throws {
+    try loadWeights(
+        modelDirectory: modelDirectory, model: model, quantization: quantization,
+        perLayerQuantization: perLayerQuantization, weightFileSelection: weightFileSelection,
+        excludedComponents: excludedComponents, componentLoading: componentLoading,
+        embeddingStorage: embeddingStorage, transformingCheckpoint: { $0 }, materializing: true)
+}
+
+/// Loads model weights, and passes the prepared checkpoint through `transform` before the
+/// model takes it.
+///
+/// When `materializing` is false, the weights stay lazy and the model gets no inference
+/// preparation. A conversion uses this: it reads each tensor only when it saves that tensor,
+/// so the full-precision model is never in memory at one time.
+func loadWeights(
+    modelDirectory: URL, model: BaseLanguageModel,
+    quantization: BaseConfiguration.Quantization? = nil,
+    perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
+    weightFileSelection: WeightFileSelection = .automatic,
+    excludedComponents: Set<ModelComponent> = [],
+    componentLoading: ComponentLoading = .onFirstUse,
+    embeddingStorage: EmbeddingStoragePolicy = .automatic,
+    transformingCheckpoint transform: (ModelCheckpoint) throws -> ModelCheckpoint,
+    materializing: Bool
+) throws {
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory,
@@ -472,10 +496,12 @@ public func loadWeights(
     do {
         var checkpoint = try loadModelCheckpoint(
             urls: weightURLs, excludedNamespaces: excludedNamespaces,
-            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
+            leavesUnread: materializing
+                ? checkpointStorage?.isCandidate ?? { @Sendable _ in false }
+                : { @Sendable _ in true })
         checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
-        checkpoint = try model.prepareCheckpoint(checkpoint)
+        checkpoint = try transform(model.prepareCheckpoint(checkpoint))
         try ModelLoadCancellation.current?.check()
         if let checkpointStorage {
             checkpoint = checkpointStorage.backTables(in: checkpoint, of: model)
@@ -486,6 +512,7 @@ public func loadWeights(
     let preparedEmbeddings = prepareEmbeddingStorage(
         in: model, policy: embeddingStorage, checkpoint: checkpointStorage)
     checkpointStorage = nil
+    guard materializing else { return }
 
     // Build derived inference-only state and realize the model while the loader
     // still has exclusive access. Forward passes must remain read-only.
