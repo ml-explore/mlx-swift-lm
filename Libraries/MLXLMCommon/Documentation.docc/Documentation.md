@@ -11,6 +11,7 @@ Common language model code.
 - <doc:generation-observability>
 - <doc:steering>
 - <doc:tool-dispatch>
+- <doc:prompt-lookup>
 
 ## Reranking
 
