@@ -285,6 +285,32 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
         case temporalPatchSize = "temporal_patch_size"
         case imageProcessorType = "image_processor_type"
     }
+
+    // Kept out of `CodingKeys` so the synthesized `Encodable` stays flat.
+    private enum ProcessorCodingKeys: String, CodingKey {
+        case imageProcessor = "image_processor"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let processorContainer = try decoder.container(keyedBy: ProcessorCodingKeys.self)
+        let container =
+            if processorContainer.contains(.imageProcessor) {
+                try processorContainer.nestedContainer(
+                    keyedBy: CodingKeys.self, forKey: .imageProcessor)
+            } else {
+                try decoder.container(keyedBy: CodingKeys.self)
+            }
+
+        imageMean = try container.decode([CGFloat].self, forKey: .imageMean)
+        imageStd = try container.decode([CGFloat].self, forKey: .imageStd)
+        _minPixels = try container.decodeIfPresent(Int.self, forKey: ._minPixels)
+        _maxPixels = try container.decodeIfPresent(Int.self, forKey: ._maxPixels)
+        _size = try container.decodeIfPresent(SizeBudget.self, forKey: ._size)
+        mergeSize = try container.decode(Int.self, forKey: .mergeSize)
+        patchSize = try container.decode(Int.self, forKey: .patchSize)
+        temporalPatchSize = try container.decode(Int.self, forKey: .temporalPatchSize)
+        imageProcessorType = try container.decode(String.self, forKey: .imageProcessorType)
+    }
 }
 
 extension Qwen3VLProcessorConfiguration {
