@@ -654,7 +654,9 @@ final class LFM3Tests: XCTestCase {
             let data = try JSONSerialization.data(withJSONObject: json)
             XCTAssertThrowsError(try JSONDecoder().decode(LFM3Configuration.self, from: data), key)
             {
-                XCTAssertTrue($0 is DecodingError, "\(key): \($0)")
+                guard case ModelFactoryError.invalidConfiguration = $0 else {
+                    return XCTFail("\(key): \($0)")
+                }
             }
         }
     }

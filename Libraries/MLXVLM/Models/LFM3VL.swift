@@ -44,10 +44,8 @@ struct LFM3VLConfiguration: Decodable, Sendable {
             imageToken >= 0, imageToken < text.vocabularySize,
             videoToken >= 0, videoToken < text.vocabularySize, imageToken != videoToken
         else {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Invalid LFM3-VL projector or media token configuration"))
+            throw ModelFactoryError.invalidConfiguration(
+                "Invalid LFM3-VL projector or media token configuration")
         }
     }
 }

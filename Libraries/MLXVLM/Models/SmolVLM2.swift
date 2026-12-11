@@ -88,11 +88,7 @@ public struct SmolVLMProcessorConfiguration: Codable, Sendable {
             ?? container.decodeIfPresent(Int.self, forKey: .imageSequenceLengthAlias)
             ?? container.decodeIfPresent(Int.self, forKey: .sequenceLengthAlias)
         if let _imageSequenceLength, _imageSequenceLength <= 0 {
-            throw DecodingError.dataCorruptedError(
-                forKey: ._imageSequenceLength,
-                in: container,
-                debugDescription: "image sequence length must be positive"
-            )
+            throw ModelFactoryError.invalidConfiguration("image sequence length must be positive")
         }
     }
 

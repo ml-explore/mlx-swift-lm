@@ -146,9 +146,7 @@ public struct EmbeddingGemma2Configuration: Codable, Sendable {
         if let type = try root.decodeIfPresent(String.self, forKey: .modelType),
             !["embedding_gemma2", "embedding_gemma2_text"].contains(type)
         {
-            throw DecodingError.dataCorruptedError(
-                forKey: .modelType, in: root,
-                debugDescription: "Expected an EmbeddingGemma 2 checkpoint.")
+            throw ModelFactoryError.invalidConfiguration("Expected an EmbeddingGemma 2 checkpoint.")
         }
         modelType =
             try root.decodeIfPresent(String.self, forKey: .modelType)
@@ -176,9 +174,8 @@ public struct EmbeddingGemma2Configuration: Codable, Sendable {
         var overridesByLayer: [Int: LayerOverride] = [:]
         for (key, value) in overrides {
             guard let index = Int(key), overridesByLayer[index] == nil else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: RootKeys.textConfig, in: root,
-                    debugDescription: "Per-layer keys must be layer indices.")
+                throw ModelFactoryError.invalidConfiguration(
+                    "Per-layer keys must be layer indices.")
             }
             overridesByLayer[index] = value
         }
@@ -194,9 +191,8 @@ public struct EmbeddingGemma2Configuration: Codable, Sendable {
             vocabularySize > 0, rmsNormEps.isFinite, rmsNormEps > 0,
             overridesByLayer.keys.allSatisfy({ (0 ..< text.hiddenLayers).contains($0) })
         else {
-            throw DecodingError.dataCorruptedError(
-                forKey: RootKeys.textConfig, in: root,
-                debugDescription: "Unsupported EmbeddingGemma 2 layer layout.")
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported EmbeddingGemma 2 layer layout.")
         }
         var attention: [Attention] = []
         attention.reserveCapacity(hiddenLayers)
@@ -208,9 +204,7 @@ public struct EmbeddingGemma2Configuration: Codable, Sendable {
                 (overridesByLayer[index]?.keyValueHeads ?? kvHeads) > 0,
                 attentionHeads % (overridesByLayer[index]?.keyValueHeads ?? kvHeads) == 0
             else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: RootKeys.textConfig, in: root,
-                    debugDescription: "Missing RoPE parameters for \(type).")
+                throw ModelFactoryError.invalidConfiguration("Missing RoPE parameters for \(type).")
             }
             let override = overridesByLayer[index]
             attention.append(
@@ -231,9 +225,8 @@ public struct EmbeddingGemma2Configuration: Codable, Sendable {
             let end = try root.decodeIfPresent(Int.self, forKey: .eoiTokenId)
         {
             guard !encoder.useClippedLinears, !encoder.standardize else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .visionConfig, in: root,
-                    debugDescription: "Unsupported EmbeddingGemma 2 vision encoder.")
+                throw ModelFactoryError.invalidConfiguration(
+                    "Unsupported EmbeddingGemma 2 vision encoder.")
             }
             vision = Vision(
                 encoder: encoder, imageTokenID: image,
