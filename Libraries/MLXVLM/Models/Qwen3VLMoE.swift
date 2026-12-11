@@ -471,7 +471,8 @@ enum Qwen3VLMoELanguage {
             deepstackEmbeds: [MLXArray]?,
             pixelValues: MLXArray?,
             imageGridTHW: [THW]?,
-            videoGridTHW: [THW]?
+            videoGridTHW: [THW]?,
+            nextTokenOnly: Bool = false
         ) -> LMOutput {
             var state = state ?? .init()
 
@@ -527,6 +528,10 @@ enum Qwen3VLMoELanguage {
                 visualMask: visualMask,
                 deepstackEmbeds: deepstackEmbeds)
 
+            if nextTokenOnly {
+                output = quantizedVocabularyProjectionInput(
+                    output, projection: lmHead ?? model.embedTokens)
+            }
             if let lmHead {
                 output = lmHead(output)
             } else {
@@ -710,7 +715,8 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
             deepstackEmbeds: deepstackEmbeds,
             pixelValues: pixelValues,
             imageGridTHW: imageFrames,
-            videoGridTHW: videoFrames)
+            videoGridTHW: videoFrames,
+            nextTokenOnly: true)
 
         let total = inputIds.dim(-1)
         prefill.progress?(total, total)
