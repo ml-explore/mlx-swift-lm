@@ -2090,3 +2090,217 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
     #expect(timeline >= prompt.count + emitted - 1)
     #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
 }
+
+// MARK: - Drafter logit processor propagation
+
+/// Sequential processor probe that shares a counter across copies so any invocation during
+/// speculative drafting is caught immediately.
+private struct SequentialProbeProcessor: SequentialLogitProcessor {
+    final class Counter: @unchecked Sendable {
+        var processCalls = 0
+        var didSampleCalls = 0
+    }
+    let counter = Counter()
+
+    mutating func prompt(_ prompt: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray {
+        counter.processCalls += 1
+        return logits
+    }
+    mutating func didSample(token: MLXArray) {
+        counter.didSampleCalls += 1
+    }
+}
+
+/// Stateful drafter that mirrors Qwen3.5 MTP's seed-token handoff: `prepareDrafterState` and
+/// `commitDrafterState` draw the next round's single draft via `sampler`, and `draftBlock`
+/// returns that pre-sampled seed.
+private final class SeededStatefulDrafter: Module, StatefulMTPDrafterModel {
+    let logits: MLXArray
+
+    init(logits: [Float]) {
+        self.logits = MLXArray(logits).reshaped(1, -1)
+    }
+
+    var requiresPromptPrefill: Bool { true }
+    var requiresSharedTargetKV: Bool { false }
+
+    func validateCompatibility(with _: any LanguageModel) throws {}
+
+    func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: [KVCacheSimple()])
+    }
+
+    func draftBlock(
+        target _: any LanguageModel, lastToken _: MLXArray, lastHidden _: MLXArray,
+        sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
+        queryOffset _: Int, blockSize _: Int, sampler: any LogitSampler
+    ) -> MLXArray {
+        sampler.sample(logits: logits).reshaped(1, 1)
+    }
+
+    func prepareDrafterState(
+        target _: any LanguageModel, promptTokens _: MLXArray, targetHidden _: MLXArray,
+        firstBonus _: MLXArray, positionDeltas _: MLXArray?, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) {
+        state.seedToken = sampler.sample(logits: logits).reshaped(1, 1)
+    }
+
+    func draftBlock(
+        target _: any LanguageModel, lastToken _: MLXArray, lastHidden _: MLXArray,
+        sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
+        queryOffset _: Int, blockSize _: Int, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> MLXArray {
+        if let seed = state.seedToken {
+            state.seedToken = nil
+            return seed
+        }
+        return sampler.sample(logits: logits).reshaped(1, 1)
+    }
+
+    func commitDrafterState(
+        target _: any LanguageModel, targetHidden _: MLXArray, draftTokens _: MLXArray,
+        acceptedCount _: Int, finalToken _: MLXArray, positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        state.seedToken = sampler.sample(logits: logits).reshaped(1, 1)
+    }
+}
+
+/// With greedy sampling and a presence penalty, copying the target's processor into the drafter
+/// keeps multi-step draft proposals aligned with the verifier's penalized choices and matches
+/// plain `TokenIterator` output token-for-token.
+@Test
+func testMTPDrafterAppliesPenaltiesForGreedyAcceptance() throws {
+    var raw = [Float](repeating: -10, count: 20)
+    raw[0] = 10
+    raw[1] = 9
+    raw[2] = 8
+    raw[3] = 7
+    raw[4] = 6
+    raw[5] = 5
+
+    let prompt: [Int32] = [10, 11, 12]
+    let parameters = GenerateParameters(
+        maxTokens: 6, temperature: 0, presencePenalty: 6.0, presenceContextSize: 32)
+
+    let main = MockMainModel(nextLogitTokens: [])
+    main.fixedLogits = raw
+    var mtp = try MTPSpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray(prompt)), mainModel: main,
+        drafter: SamplingDrafter(logits: raw), mainCache: nil,
+        parameters: parameters, blockSize: 4)
+    let mtpTokens = Array(AnyIterator { mtp.next() })
+
+    let plainMain = MockMainModel(nextLogitTokens: [])
+    plainMain.fixedLogits = raw
+    let plain = try TokenIterator(
+        input: LMInput(tokens: MLXArray(prompt)), model: plainMain,
+        cache: nil, parameters: parameters)
+    let plainTokens = Array(plain)
+
+    #expect(mtpTokens == [0, 1, 2, 3, 4, 5])
+    #expect(mtpTokens == plainTokens)
+    #expect(mtp.proposedCount > 0)
+    #expect(
+        mtp.acceptedCount == mtp.proposedCount,
+        "accepted \(mtp.acceptedCount)/\(mtp.proposedCount) — expected drafter to apply presence penalty across draft steps"
+    )
+}
+
+/// At nonzero temperature with a strong penalty on a prompt token, applying the processor copy to
+/// the drafter aligns `q` with `p` (high acceptance) while preserving exact target sampling.
+@Test
+func testMTPDrafterAppliesPenaltiesAtNonzeroTemperature() throws {
+    // Raw logits overwhelmingly prefer token 0, but token 0 is in the prompt and heavily penalized
+    // so the penalized distribution splits mass evenly across tokens 1 and 2.
+    var raw = [Float](repeating: -100, count: 20)
+    raw[0] = 10.0
+    raw[1] = 2.0
+    raw[2] = 2.0
+
+    let prompt: [Int32] = [0]
+    let parameters = GenerateParameters(
+        maxTokens: 400, temperature: 1.0, repetitionPenalty: 100.0,
+        repetitionContextSize: 1, seed: 17)
+
+    let main = MockMainModel(nextLogitTokens: [])
+    main.fixedLogits = raw
+    var iter = try MTPSpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray(prompt)), mainModel: main,
+        drafter: SamplingDrafter(logits: raw), mainCache: nil,
+        parameters: parameters, blockSize: 4)
+    let tokens = Array(AnyIterator { iter.next() })
+
+    #expect(tokens.count == 400)
+    #expect(iter.passthroughReason == nil)
+    #expect(iter.proposedCount > 0)
+    // With `repetitionContextSize: 1`, each step penalizes the immediately preceding token, and
+    // the drafter applies the exact same penalty through its copied processor.
+    let acceptance = Float(iter.acceptedCount) / Float(iter.proposedCount)
+    #expect(acceptance > 0.95, "acceptance=\(acceptance) — expected drafter to match penalized p")
+}
+
+/// Sequential processors (such as `ThinkingBudgetProcessor`) are excluded from the drafter copy
+/// so speculative drafts never trigger sequential callbacks, while sibling non-sequential
+/// processors (penalties, suppression) still reach the drafter.
+@Test
+func testMTPDrafterSkipsSequentialProcessorWhileKeepingPenalties() throws {
+    var raw = [Float](repeating: -10, count: 20)
+    raw[0] = 10
+    raw[1] = 9
+    raw[2] = 8
+    raw[3] = 7
+    raw[4] = 6
+
+    let probe = SequentialProbeProcessor()
+    let components = GenerationComponents(logitProcessorFactory: { probe })
+    let parameters = GenerateParameters(
+        maxTokens: 5, temperature: 0, presencePenalty: 6.0, presenceContextSize: 32)
+
+    let main = MockMainModel(nextLogitTokens: [])
+    main.fixedLogits = raw
+    var iter = try MTPSpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray([Int32(10), 11, 12])), mainModel: main,
+        drafter: SamplingDrafter(logits: raw), mainCache: nil,
+        parameters: parameters, blockSize: 4, components: components)
+    let tokens = Array(AnyIterator { iter.next() })
+
+    #expect(tokens == [0, 1, 2, 3, 4])
+    #expect(iter.acceptedCount == iter.proposedCount)
+    // Sequential probe runs once per emitted token on the target only — never on draft steps.
+    #expect(probe.counter.processCalls == tokens.count)
+    #expect(probe.counter.didSampleCalls == tokens.count)
+}
+
+/// Stateful drafters that pre-sample the next round's seed during `prepareDrafterState` and
+/// `commitDrafterState` receive a freshly updated processor copy after each verify pass.
+@Test
+func testMTPStatefulDrafterSeedRefreshesProcessorCopy() throws {
+    var raw = [Float](repeating: -10, count: 20)
+    raw[0] = 10
+    raw[1] = 9
+    raw[2] = 8
+    raw[3] = 7
+    raw[4] = 6
+    raw[5] = 5
+
+    let parameters = GenerateParameters(
+        maxTokens: 6, temperature: 0, presencePenalty: 6.0, presenceContextSize: 32)
+    let main = MockMainModel(nextLogitTokens: [])
+    main.fixedLogits = raw
+    var iter = try MTPSpeculativeTokenIterator(
+        input: LMInput(tokens: MLXArray([Int32(10), 11, 12])), mainModel: main,
+        drafter: SeededStatefulDrafter(logits: raw), mainCache: nil,
+        parameters: parameters, blockSize: 2)
+    let tokens = Array(AnyIterator { iter.next() })
+
+    #expect(tokens == [0, 1, 2, 3, 4, 5])
+    #expect(iter.proposedCount > 0)
+    #expect(
+        iter.acceptedCount == iter.proposedCount,
+        "accepted \(iter.acceptedCount)/\(iter.proposedCount) — commitDrafterState seed used stale processor"
+    )
+}
