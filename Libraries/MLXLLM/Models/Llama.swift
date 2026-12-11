@@ -183,6 +183,14 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
         }
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: nextTokenVocabularyProjection(
+                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         // Remove unused precomputed rotary frequencies
         filterLMHeadWeights(
