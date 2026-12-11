@@ -836,7 +836,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     // but the resolved configuration carries a reasoning
                     // config, the model must not be allowed to think:
                     //
-                    // - Toggleable strategies (`.templateFlag`) re-render the
+                    // - Toggleable strategies (`.templateFlag`, `.templateValue`) re-render the
                     //   prompt with thinking off (handled below per path).
                     // - Non-suppressible strategies (`.alwaysOn`) raise
                     //   `unsupportedCapability` BEFORE generation, regardless
@@ -944,7 +944,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         let thinkThenCallConfig: ReasoningConfig? = {
                             guard declaresReasoning,
                                 let cfg = resolved.reasoningConfig,
-                                case .templateFlag(_, let defaultOn) = cfg.promptStrategy,
+                                let defaultOn = cfg.promptStrategy.toggleDefault,
                                 Self.thinkingEnabled(
                                     for: request.contextOptions.reasoningLevel,
                                     defaultOn: defaultOn)
@@ -961,7 +961,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         // Thread `enable_thinking` through the tool-aware template
                         // so the prompt's thinking state matches how we drive
                         // generation. For a toggleable model (`.templateFlag`, e.g.
-                        // Qwen3 whose `enable_thinking` defaults ON) the effective
+                        // Qwen3 whose `enable_thinking` defaults ON, or
+                        // `.templateValue`, e.g. DeepSeek-V4's `thinking_mode`) the effective
                         // value is:
                         //   - reasoning declared: honor the requested level, falling
                         //     back to the template's own `defaultOn` when the caller
@@ -982,8 +983,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         // rejected by the capability gate above; `.none`/no-config
                         // models take no context.
                         let toolAwareContext: [String: any Sendable]?
-                        if case .templateFlag(let key, let defaultOn)? =
-                            resolved.reasoningConfig?.promptStrategy
+                        if let strategy = resolved.reasoningConfig?.promptStrategy,
+                            let defaultOn = strategy.toggleDefault
                         {
                             let enabled =
                                 declaresReasoning
@@ -991,7 +992,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     for: request.contextOptions.reasoningLevel,
                                     defaultOn: defaultOn)
                                 : false
-                            toolAwareContext = [key: enabled]
+                            toolAwareContext = try strategy.additionalContext(
+                                forThinkingEnabled: enabled)
                         } else {
                             toolAwareContext = nil
                         }
@@ -1904,7 +1906,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             }
         }
 
-        /// The effective thinking state for a `.templateFlag` model: an
+        /// The effective thinking state for a toggleable model: an
         /// unspecified level defers to the template's own `defaultOn`.
         ///
         /// Resolve through this rather than collapsing the optional at the call site.

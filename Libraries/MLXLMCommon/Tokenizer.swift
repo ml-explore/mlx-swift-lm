@@ -24,6 +24,17 @@ public protocol Tokenizer: Sendable {
     ) throws -> [Int]
 }
 
+/// A tokenizer that can render a caller-supplied Jinja chat template in place of its own.
+public protocol ChatTemplateRendering: Tokenizer {
+    /// Renders `chatTemplate`, a Jinja chat template, in place of the tokenizer's own.
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        chatTemplate: String,
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int]
+}
+
 extension Tokenizer {
     public func makeStreamingDetokenizer() -> any StreamingDetokenizer {
         NaiveStreamingDetokenizer(tokenizer: self)
@@ -58,6 +69,28 @@ extension Tokenizer {
         tools: [[String: any Sendable]]?
     ) throws -> [Int] {
         try applyChatTemplate(messages: messages, tools: tools, additionalContext: nil)
+    }
+
+    /// Renders `chatTemplate` when it is set, otherwise the tokenizer's own template.
+    ///
+    /// Throws ``TokenizerError/missingChatTemplate`` when `chatTemplate` is set on a tokenizer
+    /// that does not conform to ``ChatTemplateRendering``.
+    package func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        overridingTemplate chatTemplate: String?,
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        if let chatTemplate {
+            guard let renderer = self as? any ChatTemplateRendering else {
+                throw TokenizerError.missingChatTemplate
+            }
+            return try renderer.applyChatTemplate(
+                messages: messages, chatTemplate: chatTemplate, tools: tools,
+                additionalContext: additionalContext)
+        }
+        return try applyChatTemplate(
+            messages: messages, tools: tools, additionalContext: additionalContext)
     }
 }
 

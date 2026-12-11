@@ -91,6 +91,12 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// A Jinja chat template replacing the checkpoint's.
+    ///
+    /// ## See Also
+    /// - ``ModelConfiguration/chatTemplate``
+    public var chatTemplate: String?
+
     /// Storage for supported frozen, lookup-only embedding tables.
     public var embeddingStorage: EmbeddingStoragePolicy
 
@@ -108,6 +114,7 @@ public struct ResolvedModelConfiguration: Sendable {
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
         excludedComponents: Set<ModelComponent> = [],
+        chatTemplate: String? = nil,
         embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
@@ -123,6 +130,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
+        self.chatTemplate = chatTemplate
         self.embeddingStorage = embeddingStorage
     }
 }
