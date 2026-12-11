@@ -83,6 +83,8 @@ Currently supported model types are:
 - idefics3
 - gemma3
 - smolvlm
+- deepseekocr
+- unlimited-ocr / unlimited_ocr
 - muse_glimmer
 - inkling2, inkling2_loop
 - diffusion_gemma
@@ -107,6 +109,108 @@ Checkpoint preparation maps text and vision tensors together with their file
 metadata and per-layer quantization settings. Conflicting aliases fail loading,
 and unknown tensors remain visible to strict parameter validation. Untied output
 projections require their own checkpoint weights.
+
+Tried DeepSeek-OCR Hub packs:
+
+- `mlx-community/DeepSeek-OCR-5bit` (`VLMRegistry.deepseekOCR5bit`)
+
+```swift
+let container = try await VLMModelFactory.shared.loadContainer(
+    from: #hubDownloader(),
+    using: #huggingFaceTokenizerLoader(),
+    configuration: VLMRegistry.deepseekOCR5bit)
+let text = try await ChatSession(
+    container,
+    generateParameters: GenerateParameters(maxTokens: 2048, temperature: 0),
+    processing: .init(),
+    additionalContext: DeepseekOCRProcessor.modeContext(.gundam)
+).respond(to: "Free OCR.", image: .url(pageURL))
+```
+
+Opt-in IntegrationTesting: `DeepseekOCRIntegrationTests`
+(cached DeepSeek-OCR-5bit, or `TEST_RUNNER_MLX_RUN_DEEPSEEK_OCR_INTEGRATION=1` to download it;
+see `Libraries/IntegrationTestHelpers/README.md`).
+
+Tried Unlimited-OCR Hub packs:
+
+- `mlx-community/Unlimited-OCR-6bit` (`VLMRegistry.unlimitedOCR6bit`)
+- `majentik/Unlimited-OCR-MLX-6bit` (same output; see the note below)
+
+Unlimited-OCR (`model_type`: `unlimited-ocr` / `unlimited_ocr`) reuses the whole
+DeepSeek-OCR stack and swaps the decode cache for `RingSlidingKVCache` (R-SWA), so
+the KV cache stays constant-size no matter how long the output runs. Load it the
+same way, with `VLMRegistry.unlimitedOCR6bit` and its default prompt
+`"document parsing."`. The prompt shape follows mlx-vlm's `model_type` keying:
+DeepSeek-OCR prefixes `<image>\n` once per image, Unlimited-OCR a single bare
+`<image>` whatever the page count. The processor the registry builds for each pack
+carries the right shape: `DeepseekOCRProcessor.init` is the DeepSeek-OCR processor,
+and `DeepseekOCRProcessor.unlimited(_:tokenizer:)`, which the `UnlimitedOCRProcessor`
+key calls, is the Unlimited-OCR one.
+`UnlimitedOCRTokenizerIntegrationTests` (IntegrationTesting, cache-gated on
+`mlx-community/Unlimited-OCR-6bit`) builds the processor through that key and
+checks the pack's own chat template renders that single `<image>`.
+
+> Note: the majentik pack ships `model_type: deepseekocr` with
+> `_orig_model_type: unlimited-ocr` as a back-compat shim for loaders predating the
+> Unlimited registration. `VLMModelFactory` honors the original type by default, so
+> such a pack loads as `UnlimitedOCR`. Create a separate `VLMModelFactory` with
+> `honorOrigModelType: false` to force the plain DeepSeek-OCR path instead.
+
+### DeepSeek-OCR processor modes
+
+`DeepseekOCRProcessor` (both packs) supports two modes,
+selected via `ChatSession` / `UserInput` additional context:
+
+| Mode | Context | Behavior (matches Python) |
+|------|---------|---------------------------|
+| `gundam` (default) | omit or `DeepseekOCRProcessor.modeContext(.gundam)` | 1024² global + 640² local tiles when page > 640×640 (`cropping=True`; `max_num`: pack default (9 DeepSeek / 32 Unlimited); override with `maxNumTilesContextKey`) |
+| `base` | `DeepseekOCRProcessor.modeContext(.base)` | Single-page: 640² padded view. Multipage (`images.count > 1`): 1024² per page (Unlimited PDF/`infer_multi`). No local tiles (`cropping=False`). |
+
+```swift
+// Fused multipage (Python Unlimited: prompt + N pages @ 1024 base, one generation)
+let parameters = GenerateParameters(maxTokens: 8192, temperature: 0)
+let components = GenerationComponents(
+    logitProcessorFactory: { SlidingWindowNoRepeatNGramProcessor.unlimitedOCRMultiPage() }
+)
+let text = try await ChatSession(
+    container,
+    generateParameters: parameters,
+    components: components,
+    processing: .init(),  // keep native resolution for tiling
+    additionalContext: DeepseekOCRProcessor.modeContext(.base)
+).respond(
+    to: "Multi page parsing.",
+    images: pageURLs.map { .url($0) },
+    videos: [],
+    audios: [])
+```
+
+### DeepSeek-OCR grounding tokens
+
+Hub tokenizers ship `<|grounding|>`, `<|ref|>`/`<|/ref|>`, `<|det|>`/`<|/det|>`
+(IDs 128816–128820). `DeepseekOCRSpecialTokens` resolves IDs through the
+tokenizer and builds prompts (`groundingPrompt()`, `groundingMarkdownPrompt()`,
+`locatePrompt(_:)`). Decode with `skipSpecialTokens: false` so layout tags
+survive. Box coordinates are normalized 0–1000. `parseDetections(from:)` reads
+every box in DeepSeek-OCR's `<|ref|>label<|/ref|><|det|>[[x1,y1,x2,y2], …]<|/det|>`
+and Unlimited-OCR's `<|det|>label [x1,y1,x2,y2], …<|/det|>`, each with its span's
+label. Full structured layout-tree parsing is deferred — see the
+`DeepseekOCRSpecialTokens` doc comment.
+
+### Optional sliding-window no-repeat n-gram
+
+`SlidingWindowNoRepeatNGramProcessor` ports the DeepSeek / Unlimited-OCR
+repetition guard. It is **opt-in** (mlx-vlm / Unlimited defaults leave it off):
+
+```swift
+let parameters = GenerateParameters(temperature: 0, maxTokens: 8192)
+let components = GenerationComponents(
+    logitProcessorFactory: { SlidingWindowNoRepeatNGramProcessor.unlimitedOCRSingleImage() }
+)
+// Multi-page/PDF examples often use .unlimitedOCRMultiPage() (window 1024).
+```
+
+See `UnlimitedOCR` model docs and `GenerationComponents.logitProcessorFactory`.
 
 ## Inkling 2
 

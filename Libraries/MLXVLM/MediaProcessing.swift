@@ -111,18 +111,30 @@ public enum MediaProcessing {
     /// - Parameters:
     ///   - image: The image to resample
     ///   - size: The target size
+    ///   - clampToExtent: Repeat the edge pixels before scaling, so border taps do not sample
+    ///     transparent black, and crop at the scaled image origin. Off by default.
     /// - Returns: The resampled image
-    public static func resampleBicubic(_ image: CIImage, to size: CGSize) -> CIImage {
+    public static func resampleBicubic(
+        _ image: CIImage, to size: CGSize, clampToExtent: Bool = false
+    ) -> CIImage {
         // Create a bicubic scale filter
 
         let yScale = size.height / image.extent.height
         let xScale = size.width / image.extent.width
 
         let filter = CIFilter.bicubicScaleTransform()
-        filter.inputImage = image
+        filter.inputImage = clampToExtent ? image.clampedToExtent() : image
         filter.scale = Float(yScale)
         filter.aspectRatio = Float(xScale / yScale)
         let scaledImage = filter.outputImage!
+
+        if clampToExtent {
+            let target = CGRect(
+                x: image.extent.origin.x * xScale, y: image.extent.origin.y * yScale,
+                width: size.width, height: size.height)
+            return scaledImage.cropped(to: target)
+                .transformed(by: CGAffineTransform(translationX: -target.minX, y: -target.minY))
+        }
 
         // Create a rect with the exact dimensions we want
         let exactRect = CGRect(
@@ -650,6 +662,39 @@ public enum MediaProcessing {
     }
 }
 
+// MARK: - Antialiased Bicubic
+
+extension MediaProcessing {
+
+    /// `[output, input]` weights of the antialiased bicubic filter (a = -0.5) of Pillow and
+    /// PyTorch's `interpolate(mode: "bicubic", antialias: true)`.
+    static func antialiasedBicubicWeights(input: Int, output: Int) -> MLXArray {
+        let scale = Double(input) / Double(output)
+        let filterScale = max(scale, 1)
+        let support = 2 * filterScale
+        var weights = [Float](repeating: 0, count: output * input)
+        for row in 0 ..< output {
+            let center = (Double(row) + 0.5) * scale
+            let first = max(Int(center - support + 0.5), 0)
+            let last = min(Int(center + support + 0.5), input)
+            let taps = (first ..< last).map { cubic((Double($0) - center + 0.5) / filterScale) }
+            let total = taps.reduce(0, +)
+            for (offset, tap) in taps.enumerated() where total != 0 {
+                weights[row * input + first + offset] = Float(tap / total)
+            }
+        }
+        return MLXArray(weights, [output, input])
+    }
+
+    private static func cubic(_ x: Double) -> Double {
+        let a = -0.5
+        let x = abs(x)
+        if x < 1 { return ((a + 2) * x - (a + 3)) * x * x + 1 }
+        if x < 2 { return (((x - 5) * x + 8) * x - 4) * a }
+        return 0
+    }
+}
+
 // MARK: - Convenience
 
 extension CIImage {
@@ -658,10 +703,13 @@ extension CIImage {
         case lanczos
     }
 
-    public func resampled(to size: CGSize, method: ResamplingMethod = .bicubic) -> CIImage {
+    /// `clampToExtent` applies to `.bicubic`; see ``MediaProcessing/resampleBicubic(_:to:clampToExtent:)``.
+    public func resampled(
+        to size: CGSize, method: ResamplingMethod = .bicubic, clampToExtent: Bool = false
+    ) -> CIImage {
         switch method {
         case .bicubic:
-            return MediaProcessing.resampleBicubic(self, to: size)
+            return MediaProcessing.resampleBicubic(self, to: size, clampToExtent: clampToExtent)
         case .lanczos:
             return MediaProcessing.resampleLanczos(self, to: size)
         }

@@ -454,7 +454,7 @@ extension GenerationEstimator.Cache {
 extension KVCacheLeaf {
     fileprivate var strategy: KVCacheStrategyIdentifier? {
         switch kind {
-        case .simple, .rotating: .fullPrecision
+        case .simple, .rotating, .ringSliding: .fullPrecision
         case .affine: .affine
         case .turboQuant: .turboQuant
         case .varianceNormalized: .varianceNormalized
@@ -473,11 +473,12 @@ extension KVCacheLeaf {
                 fixedBytes: state.reduce(0) { $0 + $1.nbytes }, capacity: nil)
         }
 
-        let capacity =
-            if case .rotating(let rotating) = self.kind {
-                rotating.maxSize.map { $0 + rotating.rewindCapacity }
-            } else {
-                cache.maxSize
+        let capacity: Int? =
+            switch self.kind {
+            case .rotating(let rotating): rotating.maxSize.map { $0 + rotating.rewindCapacity }
+            // A ring keeps the whole prompt, which the probe cannot know.
+            case .ringSliding: nil
+            default: cache.maxSize
             }
         // Attention caches store tokens on axis 2 of `[batch, heads, tokens, dim]`.
         let bytesPerToken = state.reduce(0) { total, array in

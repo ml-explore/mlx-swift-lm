@@ -171,6 +171,29 @@ VLMRegistry.gemma3_27B_qat_4bit   // mlx-community/gemma-3-27b-it-qat-4bit
 VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 ```
 
+### DeepSeek-OCR
+
+```swift
+// model_type: "deepseekocr"
+VLMRegistry.deepseekOCR5bit  // mlx-community/DeepSeek-OCR-5bit
+
+// Load + OCR (gundam crop mode; keep processing resize nil for native tiling)
+let container = try await VLMModelFactory.shared.loadContainer(
+    from: #hubDownloader(),
+    using: #huggingFaceTokenizerLoader(),
+    configuration: VLMRegistry.deepseekOCR5bit)
+let session = ChatSession(
+    container,
+    generateParameters: GenerateParameters(maxTokens: 2048, temperature: 0),
+    processing: .init(),
+    additionalContext: DeepseekOCRProcessor.modeContext(.gundam))
+let text = try await session.respond(to: "Free OCR.", image: .url(pageURL))
+```
+
+IntegrationTesting: `DeepseekOCRIntegrationTests` (cache-gated, or
+`TEST_RUNNER_MLX_RUN_DEEPSEEK_OCR_INTEGRATION=1` with `xcodebuild`). See `Libraries/MLXVLM/README.md`
+for processor modes and grounding tokens.
+
 ### Other VLM Types
 
 | model_type | Description |
@@ -181,6 +204,8 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `pixtral` | Pixtral |
 | `mistral3` | Mistral 3 VLM |
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
+| `deepseekocr` | DeepSeek-OCR (see section above) |
+| `unlimited-ocr` / `unlimited_ocr` | Unlimited-OCR (R-SWA; stacks on DeepSeek) |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image; greedy or sampled speculative decoding with the DSpark draft in `mtp.safetensors`) |
 
