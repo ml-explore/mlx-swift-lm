@@ -183,6 +183,7 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image; greedy or sampled speculative decoding with the DSpark draft in `mtp.safetensors`) |
+| `granite_docling` | IBM Granite Docling V2 (page images to DocLang) |
 
 ## Decision Models
 
