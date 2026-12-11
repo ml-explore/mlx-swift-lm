@@ -112,6 +112,15 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
     }
 }
 
+/// A module that cannot run inside a compiled trace, for example one that reads
+/// arrays back to the CPU to page weights in from disk.
+///
+/// Only Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) checks for it today: as its routed
+/// experts (`switch_mlp`), such a module becomes a boundary of the compiled decode
+/// step and runs eagerly between traces, and short verification steps take the
+/// eager path. Other models trace their modules regardless.
+public protocol UntraceableModule: AnyObject {}
+
 /// Something `Module.invalidateCompiledTraces()` can reset: a ``CompiledTrace``
 /// or a container of them.
 public protocol CompiledTraceInvalidating: AnyObject {
