@@ -313,12 +313,8 @@ XGStatus xg_compile_json_schema(
     const char *schema_json,
     XGCompiledGrammar **out_compiled
 ) {
-    if (compiler == nullptr) return XG_ERR_INTERNAL;
-    return CompileSchemaInto(
-        schema_json,
-        out_compiled,
-        XG_ERR_INVALID_JSON_SCHEMA,
-        [&](const std::string &s) { return compiler->inner.CompileJSONSchema(s); }
+    return xg_compile_json_schema_with_whitespace(
+        compiler, schema_json, 1, out_compiled
     );
 }
 
