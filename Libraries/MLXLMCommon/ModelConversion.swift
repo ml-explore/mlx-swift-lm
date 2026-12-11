@@ -226,6 +226,9 @@ public enum ModelConversionError: LocalizedError, Equatable {
 /// quantization comes from `perLayerQuantization`, or else from the source `config.json`.
 /// Each conversion of quantized weights adds rounding error, so convert from full precision
 /// when you can.
+///
+/// The conversion frees the weights of `model` while it saves them. Do not use `model` after
+/// the conversion.
 public func convert(
     modelDirectory: URL,
     tokenizerDirectory: URL? = nil,
@@ -277,11 +280,17 @@ public func convert(
     // The weights are still lazy. Saving evaluates one tensor at a time, so each source
     // tensor is read, quantized and released in turn.
     progressHandler(.init(stage: .savingWeights))
+    let metadata = modelConversionSafetensorsMetadata(for: model)
+    // As in `mlx_lm.convert`, the model gives its weights to the save, so each shard is freed
+    // after it is written. `update` replaces the contents of the model's arrays in place, so the
+    // save takes new arrays: `stopGradient` gives the same values and shares the buffer.
+    let weights = model.parameters().flattened().map { ($0, stopGradient($1)) }
+    model.update(parameters: model.mapParameters { _ in MLXArray([Float]()) })
     let weightsURLs = try saveModelConversionWeights(
-        model.parameters().flattened(),
+        consume weights,
         to: outputDirectory,
         maxShardSize: options.maxShardSize,
-        metadata: modelConversionSafetensorsMetadata(for: model))
+        metadata: metadata)
 
     progressHandler(.init(stage: .updatingConfiguration))
     try updateModelConfigWithQuantization(
@@ -1032,18 +1041,21 @@ package func makeModelConversionShards(
 }
 
 package func saveModelConversionWeights(
-    _ weights: [(String, MLXArray)],
+    _ weights: consuming [(String, MLXArray)],
     to outputDirectory: URL,
     maxShardSize: Int64,
     metadata: [String: String] = [:]
 ) throws -> [URL] {
-    let shards = try makeModelConversionShards(weights, maxShardSize: maxShardSize)
+    let totalSize = weights.reduce(Int64(0)) { $0 + Int64($1.1.nbytes) }
+    var shards = try makeModelConversionShards(consume weights, maxShardSize: maxShardSize)
     let totalShards = shards.count
     var weightMap = [String: String]()
-    let totalSize = weights.reduce(Int64(0)) { $0 + Int64($1.1.nbytes) }
     var weightsURLs = [URL]()
 
-    for (index, shard) in shards.enumerated() {
+    for index in shards.indices {
+        // Only this loop keeps the shard, so its tensors are freed after it is written.
+        let shard = shards[index]
+        shards[index] = []
         let filename =
             totalShards == 1
             ? "model.safetensors"

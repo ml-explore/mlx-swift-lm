@@ -445,6 +445,42 @@ final class ModelConversionTests: XCTestCase {
         XCTAssertLessThan(MLX.abs(restored - float.linear.weight).max().item(Float.self), 0.02)
     }
 
+    func testConversionGivesTheModelWeightsToTheSaveAndWritesTheSameShards() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try write(#"{"model_type": "stub"}"#, to: source.appendingPathComponent("config.json"))
+        try save(
+            arrays: Dictionary(
+                uniqueKeysWithValues: StubConversionModel(inputWidth: 64).parameters().flattened()),
+            url: source.appendingPathComponent("model.safetensors"))
+
+        func weights(sharding maxShardSize: Int64, into name: String) throws -> (
+            [String: MLXArray], files: Int, model: StubConversionModel
+        ) {
+            let model = StubConversionModel(inputWidth: 64)
+            let result = try convert(
+                modelDirectory: source, model: model, to: root.appendingPathComponent(name),
+                options: .init(bits: 4, groupSize: 64, maxShardSize: maxShardSize))
+            let arrays = try result.weightsURLs.reduce(into: [String: MLXArray]()) {
+                $0.merge(try loadArrays(url: $1)) { _, new in new }
+            }
+            return (arrays, result.weightsURLs.count, model)
+        }
+        let whole = try weights(sharding: 1 << 30, into: "whole")
+        let sharded = try weights(sharding: 1, into: "sharded")
+
+        XCTAssertEqual(whole.files, 1)
+        XCTAssertTrue(whole.0.values.allSatisfy { $0.size > 0 })
+        XCTAssertEqual(sharded.files, whole.0.count)
+        XCTAssertEqual(Set(sharded.0.keys), Set(whole.0.keys))
+        for (key, array) in whole.0 {
+            XCTAssertTrue(MLX.arrayEqual(try XCTUnwrap(sharded.0[key]), array).item(Bool.self), key)
+        }
+        XCTAssertTrue(sharded.model.parameters().flattened().allSatisfy { $0.1.size == 0 })
+    }
+
     func testSaveModelConversionIndexWritesMetadataAndWeightMap() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
