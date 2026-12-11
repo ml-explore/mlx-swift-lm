@@ -241,6 +241,13 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     /// Create per-stream state owned and trimmed by the iterator.
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState
 
+    /// The memory the drafter's private caches hold as the context grows, or `nil` when unknown.
+    ///
+    /// The estimate describes one sequence at the precision the loaded drafter computes in,
+    /// including the entries a draft block appends and trims each round. These caches do not
+    /// follow the target's KV cache policy. Probe them with synthetic writes, without evaluating.
+    func cacheEstimate(parameters: GenerateParameters?) -> GenerationEstimator.Cache?
+
     /// Prefill drafter-owned state from the target's prompt hidden states.
     func prepareDrafterState(
         target: any LanguageModel,
@@ -371,6 +378,8 @@ package struct MTPDrafterContinuation {
 }
 
 extension StatefulMTPDrafterModel {
+    public func cacheEstimate(parameters: GenerateParameters?) -> GenerationEstimator.Cache? { nil }
+
     public func prepareDrafterState(
         target _: any LanguageModel,
         promptTokens _: MLXArray,
@@ -438,6 +447,22 @@ public final class MTPDrafterContainer: Sendable {
     ) async rethrows -> sending R {
         try await context.read {
             try await action($0)
+        }
+    }
+
+    /// The memory the drafter's private caches hold as the context grows.
+    ///
+    /// Combine it with the target's ``GenerationEstimator/cache`` to budget both.
+    /// A stateless drafter holds no private cache: its estimate has no layers.
+    /// `nil` when a stateful drafter cannot describe its caches.
+    public func cacheEstimate(parameters: GenerateParameters? = nil) async -> GenerationEstimator
+        .Cache?
+    {
+        await context.read { context in
+            guard let drafter = context.model as? any StatefulMTPDrafterModel else {
+                return GenerationEstimator.Cache(layers: [])
+            }
+            return drafter.cacheEstimate(parameters: parameters)
         }
     }
 }
