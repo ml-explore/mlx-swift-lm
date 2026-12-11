@@ -115,6 +115,8 @@ public enum VLMTypeRegistry {
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+        "qwen4_exp": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
+        "qwen4_moe": create(Qwen4MoEConfiguration.self, Qwen4MoE.init),
     ])
 }
 
@@ -301,6 +303,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<|im_end|>"]
     )
 
+    static public let qwen4_35B_A3B_4bit = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit",
+        defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
     static public let qwen3_8_27B_4bit = ModelConfiguration(
         id: "mlx-community/Qwen3.8-27B-4bit",
         defaultPrompt: "Describe the image in English",
@@ -357,6 +365,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             fastvlm,
             qwen3_5_27B_4bit,
             qwen3_5_35B_A3B_4bit,
+            qwen4_35B_A3B_4bit,
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
             bonsai2_27B_ternary_2bit,
@@ -694,7 +703,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func drafters() -> [any MTPDrafterArchitecture.Type] {
         [
             Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
-            Qwen35VLMNextNDraftModel.self,
+            Qwen35VLMNextNDraftModel.self, Qwen4MoEMTPDraftModel.self,
         ]
     }
 }
