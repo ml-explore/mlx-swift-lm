@@ -847,7 +847,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
             !$0.key.contains("self_attn.rotary_emb.inv_freq")
         }
 
-        return final
+        return visionModel.sanitize(weights: final)
     }
 }
 

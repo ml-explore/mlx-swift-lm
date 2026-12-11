@@ -206,7 +206,7 @@ public enum ModelConversionError: LocalizedError, Equatable {
         case .unsupportedPyTorchWeights(let directory):
             "PyTorch .bin weights in \(directory.path) are not supported. Use a safetensors model."
         case .sourceAlreadyQuantized(let directory):
-            "The source model in \(directory.path) is already quantized. Re-quantizing is not supported by this conversion helper."
+            "The source model in \(directory.path) has quantized weights, but its config.json does not describe their quantization."
         case .invalidShardSize(let shardSize):
             "Shard size must be greater than zero, got \(shardSize)."
         case .incompatibleCalibration(let calibration, let quantization):
@@ -221,6 +221,14 @@ public enum ModelConversionError: LocalizedError, Equatable {
 /// ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:embeddingStorage:)-1uqs8``, applies quantization,
 /// writes safetensors shards and an index, copies tokenizer/config sidecar files, and updates
 /// `config.json` with the requested quantization block.
+///
+/// A quantized source is dequantized first, so an 8-bit model can become a 4-bit one. Its
+/// quantization comes from `perLayerQuantization`, or else from the source `config.json`.
+/// Each conversion of quantized weights adds rounding error, so convert from full precision
+/// when you can.
+///
+/// The conversion frees the weights of `model` while it saves them. Do not use `model` after
+/// the conversion.
 public func convert(
     modelDirectory: URL,
     tokenizerDirectory: URL? = nil,
@@ -230,11 +238,9 @@ public func convert(
     progressHandler: @Sendable (ModelConversionProgress) -> Void = { _ in },
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil
 ) throws -> ModelConversionResult {
-    try validateConvertibleWeights(in: modelDirectory)
-    try validateSourceConfigurationForModelConversion(in: modelDirectory)
-    if perLayerQuantization != nil {
-        throw ModelConversionError.sourceAlreadyQuantized(modelDirectory)
-    }
+    let sourceQuantization =
+        try perLayerQuantization ?? sourceQuantizationForModelConversion(in: modelDirectory)
+    try validateConvertibleWeights(in: modelDirectory, isQuantized: sourceQuantization != nil)
     try validateModelConversionCalibration(options.quantization)
     // Resolved once, before any filesystem mutation, and reused below. Re-running the
     // predicate after the output exists would let a stateful one pass preflight and then
@@ -259,20 +265,32 @@ public func convert(
     try loadWeights(
         modelDirectory: modelDirectory,
         model: model,
-        perLayerQuantization: perLayerQuantization,
-        componentLoading: .immediate)
+        perLayerQuantization: sourceQuantization,
+        componentLoading: .immediate,
+        embeddingStorage: .resident,
+        transformingCheckpoint: dequantizedForModelConversion,
+        materializing: false)
 
     progressHandler(.init(stage: .quantizing))
+    // `consume` releases the replaced float layers. If they stayed, every float tensor that
+    // saving computes would stay in memory with them.
     let quantizationResult = quantizeForModelConversion(
-        model: model, options: options, decisions: quantizationDecisions)
-    eval(model)
+        model: model, options: options, decisions: consume quantizationDecisions)
 
+    // The weights are still lazy. Saving evaluates one tensor at a time, so each source
+    // tensor is read, quantized and released in turn.
     progressHandler(.init(stage: .savingWeights))
+    let metadata = modelConversionSafetensorsMetadata(for: model)
+    // As in `mlx_lm.convert`, the model gives its weights to the save, so each shard is freed
+    // after it is written. `update` replaces the contents of the model's arrays in place, so the
+    // save takes new arrays: `stopGradient` gives the same values and shares the buffer.
+    let weights = model.parameters().flattened().map { ($0, stopGradient($1)) }
+    model.update(parameters: model.mapParameters { _ in MLXArray([Float]()) })
     let weightsURLs = try saveModelConversionWeights(
-        model.parameters().flattened(),
+        consume weights,
         to: outputDirectory,
         maxShardSize: options.maxShardSize,
-        metadata: modelConversionSafetensorsMetadata(for: model))
+        metadata: metadata)
 
     progressHandler(.init(stage: .updatingConfiguration))
     try updateModelConfigWithQuantization(
@@ -281,6 +299,50 @@ public func convert(
         layerQuantization: quantizationResult.layerQuantization)
 
     return ModelConversionResult(outputDirectory: outputDirectory, weightsURLs: weightsURLs)
+}
+
+/// Quantize and save a resolved local checkpoint, with the model that `createModel` builds
+/// from its configuration data and model type.
+///
+/// Model factories call this, so every factory converts the same way. When `options` has no
+/// predicate, `defaultPredicate` can give one for the created model.
+package func convertModel(
+    configuration: ResolvedModelConfiguration,
+    to outputDirectory: URL,
+    options: ModelConversionOptions,
+    progressHandler: @Sendable (ModelConversionProgress) -> Void,
+    defaultPredicate: (BaseLanguageModel) -> ModelConversionQuantizationPredicate? = { _ in nil },
+    createModel: (Data, String) async throws -> BaseLanguageModel
+) async throws -> ModelConversionResult {
+    let modelDirectory = configuration.modelDirectory
+    let configurationURL = modelDirectory.appendingPathComponent("config.json")
+
+    let configData: Data
+    do {
+        configData = try Data(contentsOf: configurationURL)
+    } catch {
+        throw ModelFactoryError.configurationFileError(
+            configurationURL.lastPathComponent, configuration.name, error)
+    }
+
+    let model: BaseLanguageModel
+    do {
+        let baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
+        model = try await createModel(configData, baseConfig.modelType)
+    } catch let error as DecodingError {
+        throw ModelFactoryError.configurationDecodingError(
+            configurationURL.lastPathComponent, configuration.name, error)
+    }
+
+    var options = options
+    options.quantizationPredicate = options.quantizationPredicate ?? defaultPredicate(model)
+    return try convert(
+        modelDirectory: modelDirectory,
+        tokenizerDirectory: configuration.tokenizerDirectory,
+        model: model,
+        to: outputDirectory,
+        options: options,
+        progressHandler: progressHandler)
 }
 
 package func prepareOutputDirectoryForModelConversion(
@@ -392,23 +454,28 @@ package func resolveForModelConversion(
         tokenizerDirectory: tokenizerDirectory)
 }
 
-package func validateSourceConfigurationForModelConversion(in directory: URL) throws {
-    let configURL = directory.appendingPathComponent("config.json")
-    guard let data = try? Data(contentsOf: configURL) else {
-        return
+/// The quantization that the `config.json` in `directory` declares, or `nil` for full precision.
+package func sourceQuantizationForModelConversion(
+    in directory: URL
+) throws -> BaseConfiguration.PerLayerQuantization? {
+    guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+        sourceConfigurationIsQuantized(data)
+    else {
+        return nil
     }
-    if sourceConfigurationIsQuantized(data) {
-        throw ModelConversionError.sourceAlreadyQuantized(directory)
-    }
+    return try JSONDecoder.json5().decode(BaseConfiguration.self, from: data).perLayerQuantization
 }
 
-package func validateConvertibleWeights(in directory: URL) throws {
+/// Throws unless `directory` holds safetensors weights that a conversion can read.
+///
+/// Quantized weights are readable only when the configuration describes their quantization.
+package func validateConvertibleWeights(in directory: URL, isQuantized: Bool = false) throws {
     let files = try contentsOfModelDirectory(
         directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
 
     let safetensors = files.contains { $0.pathExtension == "safetensors" }
     if safetensors {
-        if try safetensorsContainQuantizedWeights(files) {
+        if !isQuantized, try safetensorsContainQuantizedWeights(files) {
             throw ModelConversionError.sourceAlreadyQuantized(directory)
         }
         return
@@ -602,6 +669,30 @@ private func removeModelConversionWeights(in outputDirectory: URL) throws {
             try FileManager.default.removeItem(at: file)
         }
     }
+}
+
+/// Restores the full-precision weights of the quantized layers in `checkpoint`, so that a
+/// conversion can quantize them again.
+func dequantizedForModelConversion(_ checkpoint: ModelCheckpoint) -> ModelCheckpoint {
+    guard let quantization = checkpoint.perLayerQuantization else { return checkpoint }
+    var checkpoint = checkpoint
+    for key in checkpoint.weights.keys where key.hasSuffix(".scales") {
+        let layer = String(key.dropLast(".scales".count))
+        guard let weight = checkpoint.weights["\(layer).weight"],
+            let scales = checkpoint.weights[key],
+            let layerQuantization = quantization.quantization(layer: layer)
+        else {
+            continue
+        }
+        checkpoint.weights["\(layer).weight"] = dequantized(
+            weight, scales: scales, biases: checkpoint.weights["\(layer).biases"],
+            groupSize: layerQuantization.groupSize, bits: layerQuantization.bits,
+            mode: layerQuantization.mode)
+        checkpoint.weights[key] = nil
+        checkpoint.weights["\(layer).biases"] = nil
+    }
+    checkpoint.perLayerQuantization = nil
+    return checkpoint
 }
 
 private func quantizeForModelConversion(
@@ -950,25 +1041,30 @@ package func makeModelConversionShards(
 }
 
 package func saveModelConversionWeights(
-    _ weights: [(String, MLXArray)],
+    _ weights: consuming [(String, MLXArray)],
     to outputDirectory: URL,
     maxShardSize: Int64,
     metadata: [String: String] = [:]
 ) throws -> [URL] {
-    let shards = try makeModelConversionShards(weights, maxShardSize: maxShardSize)
+    let totalSize = weights.reduce(Int64(0)) { $0 + Int64($1.1.nbytes) }
+    var shards = try makeModelConversionShards(consume weights, maxShardSize: maxShardSize)
     let totalShards = shards.count
     var weightMap = [String: String]()
-    let totalSize = weights.reduce(Int64(0)) { $0 + Int64($1.1.nbytes) }
     var weightsURLs = [URL]()
 
-    for (index, shard) in shards.enumerated() {
+    for index in shards.indices {
+        // Only this loop keeps the shard, so its tensors are freed after it is written.
+        let shard = shards[index]
+        shards[index] = []
         let filename =
             totalShards == 1
             ? "model.safetensors"
             : String(format: "model-%05d-of-%05d.safetensors", index + 1, totalShards)
         let url = outputDirectory.appendingPathComponent(filename)
         let arrays = Dictionary(uniqueKeysWithValues: shard)
-        eval(Array(arrays.values))
+        // One tensor at a time: conversion weights are lazy, and one evaluation of the
+        // shard would hold all of its source tensors at once.
+        for array in arrays.values { eval(array) }
         try save(arrays: arrays, metadata: modelConversionSafetensorsMetadata(metadata), url: url)
 
         for (key, _) in shard {
