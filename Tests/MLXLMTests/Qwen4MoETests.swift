@@ -1471,6 +1471,25 @@ final class Qwen4MoETests: XCTestCase {
         assertBitIdentical(try prefillThenDecode(fused, prefill: 4), updated, "prepared again")
     }
 
+    /// Threads that decode with one model validate its traces against one fusion state, which
+    /// invalidates each trace once.
+    func testConcurrentDecodersInvalidateEachTraceOnce() {
+        final class Trace: CompiledTraceInvalidating, @unchecked Sendable {
+            // Invalidations run under the fusion lock, so the count needs no lock of its own.
+            var invalidationCount = 0
+            func invalidate() { invalidationCount += 1 }
+        }
+        let fusion = Qwen4ExpTracedFusion()
+        let traces = [Trace(), Trace()]
+        DispatchQueue.concurrentPerform(iterations: 4096) { _ in
+            fusion.validate(traces, for: [true, false])
+        }
+        XCTAssertEqual(traces.map(\.invalidationCount), [1, 1])
+
+        fusion.validate(traces, for: [true, true])
+        XCTAssertEqual(traces.map(\.invalidationCount), [2, 2])
+    }
+
     /// The fused sparse attention kernel against softmax attention over the same rows.
     func testSparseAttentionKernelMatchesGatheredAttention() throws {
         let (heads, kvHeads, length, rows, dimensions, picks) = (16, 2, 5, 300, 256, 70)
