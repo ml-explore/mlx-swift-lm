@@ -6,6 +6,8 @@ private let messageContentLogger = MLXLogger(label: "MessageContent")
 
 package enum MessageContentLayout: Sendable {
     case imagesThenVideosThenText
+    /// For models that hear audio: each audio clip takes a part after the visual media.
+    case imagesThenVideosThenAudiosThenText
     case imagesThenText
     case textThenImages
 }
@@ -233,6 +235,11 @@ extension MessageGenerator {
         case .imagesThenVideosThenText:
             appendImages()
             parts.append(contentsOf: message.videos.map { _ in ["type": "video"] })
+            appendText(message.content)
+        case .imagesThenVideosThenAudiosThenText:
+            appendImages()
+            parts.append(contentsOf: message.videos.map { _ in ["type": "video"] })
+            parts.append(contentsOf: message.audios.map { _ in ["type": "audio"] })
             appendText(message.content)
         case .imagesThenText:
             appendImages()
