@@ -47,6 +47,27 @@ struct PromptCacheFileTests {
         #expect(snapshot.state == nil)
     }
 
+    /// Slot counts and indices come from the file; each of these stopped the process or asked
+    /// for an array of billions of slots.
+    @Test(arguments: [
+        ["2.0": "MambaCache", "0.0.0": "-1", "0.0.1": "0"],
+        ["2.0": "MambaCache", "0.0.0": "999999999999", "0.0.1": "0"],
+        ["2.0": "MambaCache", "0.0.0": "2", "0.0.1": "-1"],
+        ["2.0": "MambaCache", "0.0.0": "2", "0.0.1": "5"],
+        ["2.0": "ArraysCache", "0.0.0": "-1", "0.0.1": "0"],
+        ["2.0": "CacheList", "0.0.0": "-1"],
+        ["2.0": "CacheList", "0.0.0": "1", "0.0.1": "KVCache", "0.0.2": "-1", "0.0.3": "0"],
+    ])
+    func slotCountsAndIndicesOutOfRangeAreRefused(metadata: [String: String]) throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("cache.safetensors")
+        try MLX.save(arrays: ["0.0": MLXArray.ones([1, 4])], metadata: metadata, url: url)
+        #expect(throws: (any Error).self) {
+            _ = try loadPromptCacheSnapshot(url: url)
+        }
+    }
+
     @Test func metadataIndexPastTheKeysIsRefused() throws {
         let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

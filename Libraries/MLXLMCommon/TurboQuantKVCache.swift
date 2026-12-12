@@ -652,6 +652,9 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
         // The metadata has no group size; the stored keys give it. Eight-bit keys pack
         // four values into each 32-bit word.
         if let words = cache.affKeyW, let scales = cache.affKeyScales {
+            guard words.ndim > 0, scales.ndim > 0 else {
+                throw KVCacheError(message: "Corrupt TurboQuantKVCache: key group size")
+            }
             let packed = words.dim(-1) * 4
             guard scales.dim(-1) > 0, packed % scales.dim(-1) == 0,
                 [32, 64, 128].contains(packed / scales.dim(-1))

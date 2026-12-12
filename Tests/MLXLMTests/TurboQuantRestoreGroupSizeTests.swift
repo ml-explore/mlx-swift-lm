@@ -69,5 +69,12 @@ struct TurboQuantRestoreGroupSizeTests {
         #expect(throws: (any Error).self) {
             _ = try TurboQuantKVCache.restore(state: state, metaState: cache.metaState)
         }
+        // A scalar in their place has no last axis to read.
+        let scalars = cache.state.map { array in
+            array.ndim == 4 && array.dim(-1) == 4 ? MLXArray(Float(1)).asType(array.dtype) : array
+        }
+        #expect(throws: (any Error).self) {
+            _ = try TurboQuantKVCache.restore(state: scalars, metaState: cache.metaState)
+        }
     }
 }

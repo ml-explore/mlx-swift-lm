@@ -1859,6 +1859,7 @@ public class ArraysCache: BaseKVCache {
         state: [MLXArray], metaState: [String]
     ) throws -> any KVCache {
         let cache = ArraysCache(size: 0)
+        try checkSavedSlots(state: state, metaState: metaState)
         cache.restoreFromMetaState(state: state, savedMetaState: metaState)
         return cache
     }
@@ -2032,6 +2033,21 @@ public class ArraysCache: BaseKVCache {
         }
     }
 
+    /// The most slots a saved cache may declare. A recurrent layer keeps a handful.
+    private static let maximumSavedSlots = 1 << 16
+
+    /// Refuses a slot count or slot index from a file that `restoreFromMetaState` would
+    /// allocate or index with: a negative count, a count in the billions, a slot outside it.
+    internal static func checkSavedSlots(state: [MLXArray], metaState: [String]) throws {
+        guard metaState.count >= 2, let slotCount = Int(metaState[0]) else { return }
+        let slots = metaState[1].isEmpty ? [] : metaState[1].split(separator: ",").map { Int($0) }
+        guard (0 ... maximumSavedSlots).contains(slotCount), slots.count <= state.count,
+            slots.allSatisfy({ $0.map { (0 ..< slotCount).contains($0) } ?? false })
+        else {
+            throw KVCacheError(message: "Corrupt prompt cache: invalid slots")
+        }
+    }
+
     /// Restore from saved metaState + state arrays. Handles both new (slot-aware) and legacy formats.
     internal func restoreFromMetaState(state: [MLXArray], savedMetaState: [String]) {
         // Detect new format: first element parses as int (slotCount), second element is present slots
@@ -2071,6 +2087,7 @@ public class MambaCache: ArraysCache {
         state: [MLXArray], metaState: [String]
     ) throws -> any KVCache {
         let cache = MambaCache()
+        try checkSavedSlots(state: state, metaState: metaState)
         cache.restoreFromMetaState(state: state, savedMetaState: metaState)
         return cache
     }
@@ -2576,6 +2593,10 @@ public class CacheList: BaseKVCache {
             throw KVCacheError(message: "CacheList metaState missing child count")
         }
 
+        guard childCount >= 0 else {
+            throw KVCacheError(message: "CacheList: invalid child count")
+        }
+
         var children: [KVCache] = []
         var metaIdx = 1  // skip childCount
         var stateIdx = 0
@@ -2585,10 +2606,10 @@ public class CacheList: BaseKVCache {
                 throw KVCacheError(message: "CacheList metaState truncated")
             }
             let className = metaState[metaIdx]
-            guard let stateCount = Int(metaState[metaIdx + 1]) else {
+            guard let stateCount = Int(metaState[metaIdx + 1]), stateCount >= 0 else {
                 throw KVCacheError(message: "CacheList: invalid stateCount for child")
             }
-            guard let metaCount = Int(metaState[metaIdx + 2]) else {
+            guard let metaCount = Int(metaState[metaIdx + 2]), metaCount >= 0 else {
                 throw KVCacheError(message: "CacheList: invalid metaStateCount for child")
             }
             metaIdx += 3
