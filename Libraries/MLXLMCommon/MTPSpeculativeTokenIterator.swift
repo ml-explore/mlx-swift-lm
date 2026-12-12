@@ -987,6 +987,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        telemetry.recordPlainStep()
         // A drafting round may follow, so its snapshot must fit the cache as after any commit.
         if !reconcileSharedKVState(
             &mainState, discarding: 0,
