@@ -33,6 +33,17 @@ public enum ModelConversionQuantizationCalibration: Sendable, Equatable {
     /// `QuantizedEmbedding` has no initializer accepting precomputed scales and biases.
     /// The stored format is identical either way, so this affects accuracy, not loadability.
     case q4Zero
+
+    /// Choose each group's scale and bias by searching for the lowest squared error, similar
+    /// to llama.cpp's K-quants. A group keeps the standard scale and bias when no candidate
+    /// beats it.
+    ///
+    /// Requires `QuantizationMode.affine`, 4, 5, 6 or 8 bits, and a group size of 32, 64 or
+    /// 128. Anything else throws ``ModelConversionError/incompatibleCalibration(_:_:)``.
+    ///
+    /// `Linear` and `Embedding` layers are fitted. Other quantizable layers, such as the
+    /// `SwitchLinear` experts of mixture-of-experts models, are quantized the standard way.
+    case rangeFit
 }
 
 /// Quantization settings for one conversion pass or layer.
@@ -209,6 +220,8 @@ public enum ModelConversionError: LocalizedError, Equatable {
             "The source model in \(directory.path) is already quantized. Re-quantizing is not supported by this conversion helper."
         case .invalidShardSize(let shardSize):
             "Shard size must be greater than zero, got \(shardSize)."
+        case .incompatibleCalibration(.rangeFit, let quantization):
+            "rangeFit calibration requires affine mode, bits 4, 5, 6 or 8, and group size 32, 64 or 128, but got bits \(quantization.bits.map(String.init) ?? "default"), group size \(quantization.groupSize.map(String.init) ?? "default"), mode \(quantization.mode)."
         case .incompatibleCalibration(let calibration, let quantization):
             "\(calibration) calibration requires bits 4, group size 32, and affine mode, but got bits \(quantization.bits.map(String.init) ?? "default"), group size \(quantization.groupSize.map(String.init) ?? "default"), mode \(quantization.mode)."
         }
@@ -686,6 +699,14 @@ func validateModelConversionCalibration(_ quantization: ModelConversionQuantizat
         if !compatible {
             throw ModelConversionError.incompatibleCalibration(.q4Zero, quantization)
         }
+    case .rangeFit:
+        let effective = effectiveModelConversionQuantization(quantization)
+        let compatible =
+            quantization.mode == .affine && [4, 5, 6, 8].contains(effective.bits)
+            && [32, 64, 128].contains(effective.groupSize)
+        if !compatible {
+            throw ModelConversionError.incompatibleCalibration(.rangeFit, quantization)
+        }
     }
 }
 
@@ -750,6 +771,109 @@ func q4ZeroQuantized(_ weight: MLXArray) -> (weight: MLXArray, scales: MLXArray,
     return (packed, scaleGrid, (scaleGrid * -q4ZeroNegativeExtent).asType(weight.dtype))
 }
 
+/// Shares of each group's min-to-max range that ``rangeFitQuantized(_:groupSize:bits:)``
+/// starts its search from.
+private let rangeFitRatios: [Float] = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.5]
+
+/// Quantizes one weight tensor with ``ModelConversionQuantizationCalibration/rangeFit``.
+///
+/// For each ratio the group's range is shrunk around its centre, then the scale and bias are
+/// refitted by least squares to the codes three times. Each group keeps the candidate with
+/// the lowest squared error, `MLX.quantized`'s own scale and bias included. Returns MLX's
+/// affine triplet, as `MLX.quantized` does.
+func rangeFitQuantized(_ weight: MLXArray, groupSize: Int, bits: Int) -> (
+    weight: MLXArray, scales: MLXArray, biases: MLXArray
+) {
+    let rows = weight.dim(0)
+    // At most 2^24 weights per pass, so each float32 temporary stays at 64 MB.
+    let rowsPerPass = max(1, (1 << 24) / weight.dim(-1))
+    var parts = [(MLXArray, MLXArray, MLXArray)]()
+    for start in stride(from: 0, to: rows, by: rowsPerPass) {
+        let part = rangeFitRows(
+            weight[start ..< min(start + rowsPerPass, rows)], groupSize: groupSize, bits: bits)
+        eval(part.0, part.1, part.2)
+        parts.append(part)
+    }
+    return (
+        concatenated(parts.map(\.0), axis: 0),
+        concatenated(parts.map(\.1), axis: 0),
+        concatenated(parts.map(\.2), axis: 0)
+    )
+}
+
+private func rangeFitRows(_ weight: MLXArray, groupSize: Int, bits: Int) -> (
+    MLXArray, MLXArray, MLXArray
+) {
+    let rows = weight.dim(0)
+    let groups = weight.dim(-1) / groupSize
+    let x = weight.asType(.float32).reshaped(rows * groups, groupSize)
+    let levels = Float((1 << bits) - 1)
+    let low = x.min(axis: -1, keepDims: true)
+    let high = x.max(axis: -1, keepDims: true)
+    let middle = (low + high) / 2
+    let half = (high - low) / 2
+    let xMean = x.mean(axis: -1, keepDims: true)
+
+    // Start from MLX's own grid, so no group ends up worse than the standard conversion.
+    let standard = MLX.quantized(weight, groupSize: groupSize, bits: bits)
+    let standardScales = standard.scales.asType(.float32).reshaped(rows * groups, 1)
+    let standardBiases = standard.biases!.asType(.float32).reshaped(rows * groups, 1)
+    let standardCodes = clip(
+        round((x - standardBiases) / standardScales), min: Float(0), max: levels)
+    var best = (
+        codes: standardCodes, scales: standardScales, biases: standardBiases,
+        error: square(standardCodes * standardScales + standardBiases - x).sum(
+            axis: -1, keepDims: true)
+    )
+    for ratio in rangeFitRatios {
+        var scales = maximum(half * (2 * ratio / levels), Float(1e-8))
+        var biases = middle - half * ratio
+        for _ in 0 ..< 3 {
+            let codes = clip(round((x - biases) / scales), min: Float(0), max: levels)
+            let codesMean = codes.mean(axis: -1, keepDims: true)
+            let variance = square(codes - codesMean).sum(axis: -1, keepDims: true)
+            let covariance = ((codes - codesMean) * (x - xMean)).sum(axis: -1, keepDims: true)
+            let refit = covariance / maximum(variance, Float(1e-12))
+            scales = which((variance .> 0) .&& (refit .> Float(1e-8)), refit, scales)
+            biases = xMean - scales * codesMean
+        }
+        // Measure the error with the scale and bias as they will be stored.
+        scales = scales.asType(weight.dtype).asType(.float32)
+        biases = biases.asType(weight.dtype).asType(.float32)
+        let codes = clip(round((x - biases) / scales), min: Float(0), max: levels)
+        let error = square(codes * scales + biases - x).sum(axis: -1, keepDims: true)
+        let better = error .< best.error
+        best = (
+            which(better, codes, best.codes), which(better, scales, best.scales),
+            which(better, biases, best.biases), which(better, error, best.error)
+        )
+        eval(best.codes, best.scales, best.biases, best.error)
+    }
+
+    let (codes, scales, biases, _) = best
+    return (
+        packAffineCodes(codes.asType(.uint32).reshaped(rows, -1), bits: bits),
+        scales.reshaped(rows, groups).asType(weight.dtype),
+        biases.reshaped(rows, groups).asType(weight.dtype)
+    )
+}
+
+/// Packs codes into uint32 words the way MLX's affine quantization lays them out.
+private func packAffineCodes(_ codes: MLXArray, bits: Int) -> MLXArray {
+    let rows = codes.dim(0)
+    if 32 % bits == 0 {
+        let perWord = 32 / bits
+        let shifts = (MLXArray(0 ..< perWord) * bits).asType(.uint32)
+        return (codes.reshaped(rows, -1, perWord) << shifts).sum(axis: 2).asType(.uint32)
+    }
+    // Widths that do not divide 32, such as 5 and 6: one bit stream, lowest bit first.
+    let bitPlanes =
+        (codes.expandedDimensions(axis: -1) >> MLXArray(0 ..< bits).asType(.uint32))
+        & MLXArray(UInt32(1))
+    return (bitPlanes.reshaped(rows, -1, 32) << MLXArray(0 ..< 32).asType(.uint32))
+        .sum(axis: -1).asType(.uint32)
+}
+
 private func isConvertibleQuantizationTarget(_ module: Module, groupSize: Int) -> Bool {
     if module is Quantized {
         return false
@@ -763,7 +887,7 @@ private func isConvertibleQuantizationTarget(_ module: Module, groupSize: Int) -
     return module is Quantizable
 }
 
-private func quantizeLayerForModelConversion(
+func quantizeLayerForModelConversion(
     layer: Module,
     quantization: ModelConversionQuantization
 ) -> (module: Module, quantization: EffectiveModelConversionQuantization)? {
@@ -793,6 +917,23 @@ private func quantizeLayerForModelConversion(
             )
         }
 
+        if quantization.calibration == .rangeFit {
+            let (weight, scales, biases) = rangeFitQuantized(
+                linear.weight, groupSize: effectiveQuantization.groupSize,
+                bits: effectiveQuantization.bits)
+            return (
+                QuantizedLinear(
+                    weight: weight,
+                    bias: linear.bias,
+                    scales: scales,
+                    biases: biases,
+                    groupSize: effectiveQuantization.groupSize,
+                    bits: effectiveQuantization.bits,
+                    mode: .affine),
+                effectiveQuantization
+            )
+        }
+
         let (weight, scales, biases) = MLX.quantized(
             linear.weight, groupSize: quantization.groupSize, bits: quantization.bits, mode: mode)
         let actualQuantization =
@@ -815,6 +956,18 @@ private func quantizeLayerForModelConversion(
     }
 
     if let embedding = layer as? Embedding {
+        if quantization.calibration == .rangeFit {
+            let (weight, scales, biases) = rangeFitQuantized(
+                embedding.weight, groupSize: effectiveQuantization.groupSize,
+                bits: effectiveQuantization.bits)
+            return (
+                QuantizedEmbedding(
+                    weight: weight, scales: scales, biases: biases,
+                    groupSize: effectiveQuantization.groupSize,
+                    bits: effectiveQuantization.bits, mode: .affine),
+                effectiveQuantization
+            )
+        }
         return (
             QuantizedEmbedding(
                 weight: embedding.weight,

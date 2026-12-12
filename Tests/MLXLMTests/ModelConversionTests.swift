@@ -728,6 +728,120 @@ final class ModelConversionTests: XCTestCase {
         XCTAssertTrue(counts.snapshot().values.allSatisfy { $0 == 1 })
     }
 
+    // MARK: - rangeFit calibration
+
+    /// Normal weights with a few large values, the case where min/max wastes most levels.
+    private func weightsWithOutliers(rows: Int, columns: Int) -> MLXArray {
+        MLXRandom.seed(0)
+        let base = MLXRandom.normal([rows, columns])
+        let spikes = MLXRandom.uniform(Float(0) ..< Float(1), [rows, columns]) .> 0.99
+        return which(spikes, base * 8, base)
+    }
+
+    /// Squared error of each group, `[rows, columns / groupSize]`.
+    private func groupErrors(
+        _ weight: MLXArray, _ triplet: (MLXArray, MLXArray, MLXArray), groupSize: Int,
+        bits: Int
+    ) -> MLXArray {
+        let restored = dequantized(
+            triplet.0, scales: triplet.1, biases: triplet.2, groupSize: groupSize, bits: bits,
+            mode: .affine)
+        return square(restored - weight).reshaped(weight.dim(0), -1, groupSize).sum(axis: -1)
+    }
+
+    /// Covers the packing for every supported bit width: a wrong layout would decode to far
+    /// larger error.
+    func testRangeFitIsNoWorseThanStandardInAnyGroup() {
+        let weight = weightsWithOutliers(rows: 16, columns: 256)
+        for bits in [4, 5, 6, 8] {
+            for groupSize in [32, 64, 128] {
+                let fitted = rangeFitQuantized(weight, groupSize: groupSize, bits: bits)
+                let standard = MLX.quantized(weight, groupSize: groupSize, bits: bits)
+
+                XCTAssertEqual(fitted.weight.shape, standard.wq.shape)
+                XCTAssertEqual(fitted.weight.dtype, .uint32)
+                XCTAssertEqual(fitted.scales.shape, standard.scales.shape)
+                let fittedErrors = groupErrors(
+                    weight, fitted, groupSize: groupSize, bits: bits)
+                let standardErrors = groupErrors(
+                    weight, (standard.wq, standard.scales, standard.biases!),
+                    groupSize: groupSize, bits: bits)
+                let label = "bits \(bits) group \(groupSize)"
+                XCTAssertTrue(
+                    all(fittedErrors .<= standardErrors * 1.0001 + 1e-9).item(Bool.self), label)
+                XCTAssertLessThan(
+                    fittedErrors.sum().item(Float.self), standardErrors.sum().item(Float.self),
+                    label)
+            }
+        }
+    }
+
+    func testRangeFitKeepsConstantFloat16GroupsFinite() {
+        let weight = MLXArray([Float](repeating: 0.001, count: 64), [1, 64]).asType(.float16)
+
+        let fitted = rangeFitQuantized(weight, groupSize: 32, bits: 4)
+        let restored = dequantized(
+            fitted.weight, scales: fitted.scales, biases: fitted.biases, groupSize: 32, bits: 4,
+            mode: .affine
+        ).asType(.float32)
+
+        XCTAssertEqual(fitted.scales.dtype, .float16)
+        for value in restored.asArray(Float.self) {
+            XCTAssertEqual(value, 0.001, accuracy: 1e-5)
+        }
+    }
+
+    func testRangeFitValidatesModeBitsAndGroupSize() {
+        let rejected = [
+            ModelConversionQuantization(mode: .mxfp4, calibration: .rangeFit),
+            ModelConversionQuantization(bits: 3, calibration: .rangeFit),
+            ModelConversionQuantization(bits: 7, calibration: .rangeFit),
+            ModelConversionQuantization(groupSize: 16, calibration: .rangeFit),
+            ModelConversionQuantization(groupSize: 256, calibration: .rangeFit),
+        ]
+        for quantization in rejected {
+            XCTAssertThrowsError(try validateModelConversionCalibration(quantization)) { error in
+                guard case ModelConversionError.incompatibleCalibration(.rangeFit, _) = error
+                else {
+                    return XCTFail("expected incompatibleCalibration, got \(error)")
+                }
+            }
+        }
+        XCTAssertNoThrow(
+            try validateModelConversionCalibration(
+                ModelConversionQuantization(calibration: .rangeFit)))
+        XCTAssertNoThrow(
+            try validateModelConversionCalibration(
+                ModelConversionQuantization(bits: 5, groupSize: 128, calibration: .rangeFit)))
+    }
+
+    func testRangeFitQuantizesLinearAndEmbedding() throws {
+        let weight = weightsWithOutliers(rows: 16, columns: 256)
+        let expected = rangeFitQuantized(weight, groupSize: 64, bits: 4)
+        let quantization = ModelConversionQuantization(calibration: .rangeFit)
+
+        let layers: [Module] = [
+            Linear(weight: weight, bias: MLXArray.zeros([16])), Embedding(weight: weight),
+        ]
+        for layer in layers {
+            let result = try XCTUnwrap(
+                quantizeLayerForModelConversion(layer: layer, quantization: quantization))
+            XCTAssertEqual(result.quantization.groupSize, 64)
+            XCTAssertEqual(result.quantization.bits, 4)
+
+            let parameters = Dictionary(
+                uniqueKeysWithValues: result.module.parameters().flattened())
+            for (key, value) in [
+                ("weight", expected.weight), ("scales", expected.scales),
+                ("biases", expected.biases),
+            ] {
+                let actual = try XCTUnwrap(parameters[key], key)
+                XCTAssertTrue(
+                    arrayEqual(actual, value).item(Bool.self), "\(type(of: layer)) \(key)")
+            }
+        }
+    }
+
     private final class LockedCounts: @unchecked Sendable {
         private let lock = NSLock()
         private var storage = [String: Int]()
