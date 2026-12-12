@@ -1859,6 +1859,7 @@ public class ArraysCache: BaseKVCache {
         state: [MLXArray], metaState: [String]
     ) throws -> any KVCache {
         let cache = ArraysCache(size: 0)
+        try checkSavedSlots(state: state, metaState: metaState)
         cache.restoreFromMetaState(state: state, savedMetaState: metaState)
         return cache
     }
@@ -2032,6 +2033,21 @@ public class ArraysCache: BaseKVCache {
         }
     }
 
+    /// The most slots a saved cache may declare. A recurrent layer keeps a handful.
+    private static let maximumSavedSlots = 1 << 16
+
+    /// Refuses a slot count or slot index from a file that `restoreFromMetaState` would
+    /// allocate or index with: a negative count, a count in the billions, a slot outside it.
+    internal static func checkSavedSlots(state: [MLXArray], metaState: [String]) throws {
+        guard metaState.count >= 2, let slotCount = Int(metaState[0]) else { return }
+        let slots = metaState[1].isEmpty ? [] : metaState[1].split(separator: ",").map { Int($0) }
+        guard (0 ... maximumSavedSlots).contains(slotCount), slots.count <= state.count,
+            slots.allSatisfy({ $0.map { (0 ..< slotCount).contains($0) } ?? false })
+        else {
+            throw KVCacheError(message: "Corrupt prompt cache: invalid slots")
+        }
+    }
+
     /// Restore from saved metaState + state arrays. Handles both new (slot-aware) and legacy formats.
     internal func restoreFromMetaState(state: [MLXArray], savedMetaState: [String]) {
         // Detect new format: first element parses as int (slotCount), second element is present slots
@@ -2071,6 +2087,7 @@ public class MambaCache: ArraysCache {
         state: [MLXArray], metaState: [String]
     ) throws -> any KVCache {
         let cache = MambaCache()
+        try checkSavedSlots(state: state, metaState: metaState)
         cache.restoreFromMetaState(state: state, savedMetaState: metaState)
         return cache
     }
@@ -2576,6 +2593,10 @@ public class CacheList: BaseKVCache {
             throw KVCacheError(message: "CacheList metaState missing child count")
         }
 
+        guard childCount >= 0 else {
+            throw KVCacheError(message: "CacheList: invalid child count")
+        }
+
         var children: [KVCache] = []
         var metaIdx = 1  // skip childCount
         var stateIdx = 0
@@ -2585,10 +2606,10 @@ public class CacheList: BaseKVCache {
                 throw KVCacheError(message: "CacheList metaState truncated")
             }
             let className = metaState[metaIdx]
-            guard let stateCount = Int(metaState[metaIdx + 1]) else {
+            guard let stateCount = Int(metaState[metaIdx + 1]), stateCount >= 0 else {
                 throw KVCacheError(message: "CacheList: invalid stateCount for child")
             }
-            guard let metaCount = Int(metaState[metaIdx + 2]) else {
+            guard let metaCount = Int(metaState[metaIdx + 2]), metaCount >= 0 else {
                 throw KVCacheError(message: "CacheList: invalid metaStateCount for child")
             }
             metaIdx += 3
@@ -2662,12 +2683,16 @@ public struct PromptCacheSnapshot {
 ///   - cache: The model cache state
 ///   - metadata: Optional metadata to save along with cache state
 ///   - state: Optional model state associated with the cache
+/// - Throws: if `metadata` uses a reserved key such as `__mlx_lm_position`
 public func savePromptCache(
     url: URL,
     cache: [KVCache],
     metadata: [String: String] = [:],
     state: LMOutput.State? = nil
 ) throws {
+    guard metadata[promptCachePositionKey] == nil else {
+        throw KVCacheError(message: "User metadata uses the reserved prompt cache position key")
+    }
     let stateArrays = try promptCacheStateArrays(state, userMetadata: metadata)
     guard stateArrays.isEmpty || !cache.isEmpty else {
         throw KVCacheError(message: "Model state requires at least one prompt cache")
@@ -2709,6 +2734,10 @@ public func savePromptCache(
         flattenedMetadata["2.\(i)"] = className
     }
 
+    if let position = attentionFreePosition(of: cache) {
+        flattenedMetadata["1.\(promptCachePositionKey)"] = String(position)
+    }
+
     addPromptCacheState(
         stateArrays, flattenedData: &flattenedData, flattenedMetadata: &flattenedMetadata)
 
@@ -2748,7 +2777,7 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
     eval(arrays.values)
 
     // Unflatten metadata using tree_unflatten compatible logic
-    let unflattenedMetadata = unflattenMetadata(metadata)
+    let unflattenedMetadata = try unflattenMetadata(metadata)
 
     // Extract cache_info, user_metadata, and cache_classes from unflattened structure
     // Structure: [cache_info, user_metadata, cache_classes]
@@ -2782,8 +2811,40 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
         caches.append(cache)
     }
 
-    return PromptCacheSnapshot(cache: caches, metadata: userMetadata, state: state)
+    let callerMetadata = try restorePromptCachePosition(of: caches, from: userMetadata)
+    return PromptCacheSnapshot(cache: caches, metadata: callerMetadata, state: state)
 }
+
+/// The position of a cache without attention layers, whose arrays do not record it.
+private func attentionFreePosition(of cache: [KVCache]) -> Int? {
+    let leaves = KVCacheTree.leaves(in: cache)
+    guard !leaves.contains(where: \.isAttentionCache),
+        let position = leaves.map(\.cache.offset).min(), position > 0
+    else { return nil }
+    return position
+}
+
+/// Gives an attention-free cache back its saved position and returns the rest of `metadata`.
+private func restorePromptCachePosition(
+    of cache: [KVCache], from metadata: [String: String]
+) throws -> [String: String] {
+    var metadata = metadata
+    guard let value = metadata.removeValue(forKey: promptCachePositionKey) else {
+        return metadata
+    }
+    let leaves = KVCacheTree.leaves(in: cache)
+    guard let position = Int(value), position > 0,
+        !leaves.contains(where: \.isAttentionCache)
+    else {
+        throw KVCacheError(message: "Corrupt prompt cache: invalid position")
+    }
+    for leaf in leaves {
+        (leaf.cache as? ArraysCache)?.offset = position
+    }
+    return metadata
+}
+
+private let promptCachePositionKey = "__mlx_lm_position"
 
 private func promptCacheStateArrays(
     _ state: LMOutput.State?, userMetadata: [String: String]
@@ -2987,17 +3048,33 @@ private func unflattenArrays(
 }
 
 /// Unflatten metadata from tree_flatten format to nested structure
-private func unflattenMetadata(_ flatMetadata: [String: String]) -> [Any] {
+private func unflattenMetadata(_ flatMetadata: [String: String]) throws -> [Any] {
+    // Each slot of a saved list has its own key, so no index of a valid file reaches the key
+    // count. A larger one would grow the lists to whatever size the file names.
+    let indexLimit = flatMetadata.count
+    func index(_ component: Substring) throws -> Int? {
+        guard let index = Int(component) else { return nil }
+        guard (0 ..< indexLimit).contains(index) else {
+            throw KVCacheError(message: "Corrupt prompt cache: metadata index \(component)")
+        }
+        return index
+    }
     var cacheInfo: [[String]] = []
     var userMetadata: [String: String] = [:]
     var cacheClasses: [String] = []
 
     for (key, value) in flatMetadata {
+        // A user key can hold any dots, so only the leading "1." is structure.
+        if key.hasPrefix("1.") {
+            userMetadata[String(key.dropFirst(2))] = value
+            continue
+        }
+
         let components = key.split(separator: ".")
 
         if components.count >= 3 && components[0] == "0" {
             // Cache info: "0.i.j" format
-            if let i = Int(components[1]), let j = Int(components[2]) {
+            if let i = try index(components[1]), let j = try index(components[2]) {
                 // Ensure cacheInfo is large enough
                 while cacheInfo.count <= i {
                     cacheInfo.append([])
@@ -3008,13 +3085,9 @@ private func unflattenMetadata(_ flatMetadata: [String: String]) -> [Any] {
                 }
                 cacheInfo[i][j] = value
             }
-        } else if components.count >= 2 && components[0] == "1" {
-            // User metadata: "1.key" format
-            let metaKey = components.dropFirst().joined(separator: ".")
-            userMetadata[metaKey] = value
         } else if components.count >= 2 && components[0] == "2" {
             // Cache classes: "2.i" format
-            if let i = Int(components[1]) {
+            if let i = try index(components[1]) {
                 // Ensure cacheClasses is large enough
                 while cacheClasses.count <= i {
                     cacheClasses.append("")
@@ -3262,7 +3335,16 @@ public func quantizedScaledDotProductAttention(
     // 4-D mask needs an extra axis to line up `B` with the batch dimension.
     func applyMask(_ maskArray: MLXArray, to scores: MLXArray) -> MLXArray {
         var maskArray = maskArray
-        if nRepeats > 1 && maskArray.ndim == 4 {
+        if nRepeats > 1 && (maskArray.ndim == 3 || maskArray.ndim == 4)
+            && maskArray.dim(-3) == nQHeads
+        {
+            // A mask per query head splits its head axis the way the queries do. As in
+            // scaledDotProductAttention, the leading axis of a 3-D mask is the head axis.
+            let headAxis = maskArray.ndim - 3
+            var shape = maskArray.shape
+            shape[headAxis ... headAxis] = [nKVHeads, nRepeats]
+            maskArray = maskArray.reshaped(shape)
+        } else if nRepeats > 1 && maskArray.ndim == 4 {
             maskArray = expandedDimensions(maskArray, axis: -3)
         }
         if maskArray.dtype == .bool {
