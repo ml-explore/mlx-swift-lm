@@ -80,6 +80,8 @@ public struct SignedBlockHadamard: Sendable, Equatable {
 
     private func transform(_ x: MLXArray) -> MLXArray {
         precondition(x.dim(-1) % blockSize == 0, "last axis must be a multiple of blockSize")
+        // `hadamardTransform` refuses an empty array; the kernel returns one.
+        guard x.size > 0 else { return x }
         let shape = x.shape
         let scale = 1 / Float(blockSize).squareRoot()
         return hadamardTransform(x.reshaped(-1, blockSize), scale: scale).reshaped(shape)

@@ -239,6 +239,30 @@ final class HadamardQuantizedTests: XCTestCase {
         }
     }
 
+    /// The ops path returns an empty input as the kernel does; `hadamardTransform` would trap.
+    func testEmptyInputRotatesToAnEmptyResultOnEveryPath() {
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(64)
+        for shape in [[0, 64], [2, 0, 64]] {
+            let x = MLXArray.zeros(shape, dtype: .float16)
+            func rotated(useKernel: Bool) -> [MLXArray] {
+                let values = [
+                    rotation.forward(x, signs: signs, useKernel: useKernel),
+                    rotation.inverse(x, signs: signs, useKernel: useKernel),
+                ]
+                eval(values)
+                return values
+            }
+            let results =
+                rotated(useKernel: true) + rotated(useKernel: false)
+                + Device.withDefaultDevice(.cpu) { rotated(useKernel: true) }
+            for result in results {
+                XCTAssertEqual(result.shape, shape)
+                XCTAssertEqual(result.dtype, .float16)
+            }
+        }
+    }
+
     // MARK: - Substitution
 
     private final class TinyMLP: Module {
