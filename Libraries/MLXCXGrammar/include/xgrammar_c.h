@@ -232,8 +232,8 @@ XGStatus xg_compile_grammar_from_ebnf(
 /*
  * Parse `structural_tag_json` as xgrammar's structural-tag JSON format
  * and compile it against the compiler's bound tokenizer in one call.
- * Combines `xgrammar::Grammar::FromStructuralTag(json, nullopt)` with
- * `GrammarCompiler::CompileGrammar(grammar)` so the shim exposes a
+ * Combines `xgrammar::Grammar::FromStructuralTag(json, tokenizer_info)`
+ * with `GrammarCompiler::CompileGrammar(grammar)` so the shim exposes a
  * single-call entry point parallel to `xg_compile_grammar_from_ebnf`.
  *
  * Used by the Qwen tool-calling pipeline: the wrapped-vs-bare
@@ -244,13 +244,9 @@ XGStatus xg_compile_grammar_from_ebnf(
  * rolled GBNF would have to reimplement the JSON-schema-to-grammar
  * compile that `Grammar::FromJSONSchema` already does internally.
  *
- * Tokenizer info is passed as `nullopt`: the structural-tag body used
- * here contains only `const_string` and `json_schema` formats, neither
- * of which reference token ids or token strings. A future structural-
- * tag body that uses `token`, `token_dispatch`, or `token_triggered_
- * tags` formats will need a variant of this entry point that threads
- * the compiler's bound `TokenizerInfo` through to
- * `FromStructuralTag`'s second argument.
+ * The compiler's bound tokenizer info is passed to `FromStructuralTag`,
+ * so `token`, `token_dispatch`, and `token_triggered_tags` formats can
+ * name tokens by their strings.
  *
  * Errors map via the shim's discriminated-status path. Malformed
  * structural-tag JSON surfaces as `XG_ERR_INVALID_STRUCTURAL_TAG`
@@ -348,12 +344,11 @@ XGStatus xg_matcher_accept_token(XGMatcher *matcher, int32_t token_id);
  * the matcher to the state it held before those commits. Accepts a
  * zero argument as a no-op.
  *
- * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. xgrammar
- * tracks a bounded rollback history sized by the `max_rollback_tokens`
- * construction argument (currently inherited as unlimited at
- * compile_grammar time); rolling back more than the history supports
- * throws an xgrammar internal error which surfaces here as
- * XG_ERR_INTERNAL with `xg_last_error_message()` populated.
+ * Mirrors `xgrammar::GrammarMatcher::Rollback(num_tokens)`. The matcher
+ * keeps the whole history (`max_rollback_tokens` is unused since v0.2.9);
+ * rolling back more tokens than were accepted throws an xgrammar internal
+ * error which surfaces here as XG_ERR_INTERNAL with
+ * `xg_last_error_message()` populated.
  *
  * Return codes:
  *   XG_OK              -- matcher state rewound `num_tokens` steps.
@@ -424,6 +419,16 @@ XGStatus xg_matcher_find_jump_forward_string(
 XGStatus xg_matcher_fork(
     XGMatcher *matcher,
     XGMatcher **out_matcher
+);
+
+/*
+ * Reports the stack size in bytes and the QOS class of the thread that
+ * grammars compile on when compiled from the calling thread. On platforms
+ * without QOS classes `*out_qos_class` is 0.
+ */
+XGStatus xg_compile_thread_info(
+    size_t *out_stack_size,
+    int32_t *out_qos_class
 );
 
 #ifdef __cplusplus

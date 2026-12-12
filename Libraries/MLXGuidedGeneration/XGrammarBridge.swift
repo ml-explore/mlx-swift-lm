@@ -392,7 +392,7 @@ public final class GrammarConstraint: @unchecked Sendable {
     /// Compile a structural-tag JSON source into a matcher.
     ///
     /// Routes through xgrammar's
-    /// `Grammar::FromStructuralTag(json, nullopt)` + `CompileGrammar`
+    /// `Grammar::FromStructuralTag(json, tokenizerInfo)` + `CompileGrammar`
     /// path. Structural tag is xgrammar's first-class format for
     /// multi-format tool-calling dispatch — an `or` / `sequence` /
     /// `tag` / `json_schema` / `const_string` body lets callers express
@@ -401,13 +401,8 @@ public final class GrammarConstraint: @unchecked Sendable {
     /// JSON-schema-to-grammar compile that xgrammar does internally is
     /// the same one `jsonSchema:` reuses directly.
     ///
-    /// The structural-tag bodies used here reference only
-    /// `const_string` and `json_schema` formats, so the shim passes
-    /// `std::nullopt` for `tokenizer_info`. A future caller that wants
-    /// to use `token` / `token_dispatch` / `token_triggered_tags` in
-    /// the body will need a variant of this init that threads the
-    /// bound `GrammarTokenizer` through to
-    /// `Grammar::FromStructuralTag`'s second argument.
+    /// The bound tokenizer resolves `token`, `token_dispatch`, and
+    /// `token_triggered_tags` formats that name tokens by their strings.
     ///
     /// - Parameters:
     ///   - tokenizer: The tokenizer the grammar binds to. Must outlive

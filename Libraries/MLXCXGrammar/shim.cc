@@ -23,12 +23,23 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <picojson.h>
+#include <support/json_parse.h>
+
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <optional>
 #include <string>
 #include <typeinfo>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -43,7 +54,7 @@
 namespace {
 // The pinned upstream commit sha, kept in sync with
 // Libraries/MLXCXGrammar/xgrammar/VERSION by scripts/sync-xgrammar-source.sh.
-constexpr const char kXGrammarVersion[] = "v0.1.30";
+constexpr const char kXGrammarVersion[] = "v0.2.9";
 
 xgrammar::VocabType MapVocabType(XGVocabType type) {
     switch (type) {
@@ -98,6 +109,21 @@ void SetLastErrorMessage(const char *what_message) {
 // bottom-most catch-all clears the buffer and returns XG_ERR_INTERNAL;
 // it should only fire for non-std::exception throws, which xgrammar is
 // not expected to produce.
+
+// Thrown when the compile thread cannot be set up. Compiling on the calling
+// thread instead could overflow its stack on deeply nested input.
+struct CompileThreadError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Thrown for a schema `pattern` xgrammar would compile wrongly or not survive:
+// a lookahead or lookbehind is dropped, which widens the pattern
+// (mlc-ai/xgrammar#1001); a repetition bound past INT32_MAX wraps; and its
+// regex converter recurses once per nested group with no depth limit.
+struct UnsupportedPatternError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ExceptionMapping {
     const std::type_info *type;
     XGStatus status;
@@ -107,6 +133,9 @@ const ExceptionMapping kExceptionMappings[] = {
     {&typeid(xgrammar::InvalidJSONSchemaError), XG_ERR_INVALID_JSON_SCHEMA},
     {&typeid(xgrammar::InvalidStructuralTagError), XG_ERR_INVALID_STRUCTURAL_TAG},
     {&typeid(xgrammar::InvalidJSONError), XG_ERR_INVALID_JSON},
+    {&typeid(UnsupportedPatternError), XG_ERR_INVALID_JSON_SCHEMA},
+    // Not an input error, whatever the calling function's error domain.
+    {&typeid(CompileThreadError), XG_ERR_INTERNAL},
 };
 
 XGStatus MapException(const std::exception &e, XGStatus default_error) {
@@ -131,6 +160,61 @@ XGStatus WithExceptionBoundary(XGStatus default_error, F &&body) noexcept {
     }
 }
 
+// xgrammar parses and normalizes grammars and schemas recursively, as deep as
+// the input nests. Its recursion limit throws before an 8 MB main-thread stack
+// runs out, but a 512 KB secondary thread, such as a Swift concurrency worker,
+// overflows first. Compiling on a thread with this stack lets the limit throw
+// in Debug builds too, whatever thread the caller is on.
+constexpr size_t kCompileStackSize = 16 * 1024 * 1024;
+
+// Runs `body` on a thread with kCompileStackSize of stack and returns its
+// result, or rethrows its exception on the calling thread.
+template <typename F>
+auto OnCompileStack(F &&body) -> decltype(body()) {
+    using Result = decltype(body());
+    struct Job {
+        F &run;
+        std::optional<Result> result;
+        std::exception_ptr error;
+    } job{body, std::nullopt, nullptr};
+
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes) != 0) {
+        throw CompileThreadError("Cannot initialize the grammar compile thread attributes");
+    }
+    if (pthread_attr_setstacksize(&attributes, kCompileStackSize) != 0) {
+        pthread_attr_destroy(&attributes);
+        throw CompileThreadError("Cannot set the grammar compile thread stack size");
+    }
+#if defined(__APPLE__)
+    // A new thread starts at the default QOS class whatever its creator's,
+    // and joining it does not raise it. Give it the caller's class so the
+    // caller does not wait on lower-priority work.
+    pthread_attr_set_qos_class_np(&attributes, qos_class_self(), 0);
+#endif
+    pthread_t thread;
+    int created = pthread_create(
+        &thread,
+        &attributes,
+        [](void *context) -> void * {
+            auto &pending = *static_cast<Job *>(context);
+            try {
+                pending.result.emplace(pending.run());
+            } catch (...) {
+                pending.error = std::current_exception();
+            }
+            return nullptr;
+        },
+        &job
+    );
+    pthread_attr_destroy(&attributes);
+    if (created != 0) throw CompileThreadError("Cannot start the grammar compile thread");
+
+    pthread_join(thread, nullptr);
+    if (job.error) std::rethrow_exception(job.error);
+    return std::move(*job.result);
+}
+
 // Shared scaffolding for every shim function whose contract is
 // "consume a schema source string, hand back a heap-allocated opaque
 // wrapper, treat any failure as a JSON-schema error". Both
@@ -145,6 +229,204 @@ XGStatus WithExceptionBoundary(XGStatus default_error, F &&body) noexcept {
 // fully-formed std::string so it can pass it into xgrammar by
 // const-ref. We delay the std::string construction until inside the
 // boundary because it can throw on allocation failure.
+// Whether a regular expression has a lookahead or lookbehind outside a
+// character class.
+bool HasLookaround(const std::string &pattern) {
+    bool in_class = false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(' && pattern.compare(i, 2, "(?") == 0) {
+            const std::string kind = pattern.substr(i + 2, 2);
+            if (kind[0] == '=' || kind[0] == '!' || kind == "<=" || kind == "<!") return true;
+        }
+    }
+    return false;
+}
+
+// The most groups a pattern may nest. Far above any written pattern, and far
+// below the depth that overflows the compile thread's stack.
+constexpr size_t kMaxPatternGroupDepth = 1000;
+
+// Whether a regular expression nests groups deeper than `kMaxPatternGroupDepth`
+// or has a repetition bound that does not fit in an int.
+bool HasUnsupportedSize(const std::string &pattern) {
+    bool in_class = false;
+    bool in_bound = false;
+    size_t depth = 0;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            if (++depth > kMaxPatternGroupDepth) return true;
+        } else if (c == ')') {
+            if (depth > 0) --depth;
+        } else if (c == '}') {
+            in_bound = false;
+        } else if (c == '{' || (c == ',' && in_bound)) {
+            // The digits of a bound, in `{n}`, `{n,}` or `{n,m}`.
+            in_bound = true;
+            uint64_t bound = 0;
+            for (size_t j = i + 1; j < pattern.size(); ++j) {
+                if (!std::isdigit(static_cast<unsigned char>(pattern[j]))) break;
+                bound = bound * 10 + static_cast<uint64_t>(pattern[j] - '0');
+                if (bound > static_cast<uint64_t>(INT32_MAX)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+    if (HasLookaround(pattern)) {
+        throw UnsupportedPatternError(
+            std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
+            + pattern
+        );
+    }
+    if (HasUnsupportedSize(pattern)) {
+        throw UnsupportedPatternError(
+            std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
+            + " levels or a repetition bound past INT32_MAX in " + keyword
+        );
+    }
+}
+
+// `text` with each "%XX" escape replaced by its byte, as xgrammar decodes a
+// `$ref` fragment before it splits the pointer.
+std::string PercentDecode(const std::string &text) {
+    std::string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size()
+            && std::isxdigit(static_cast<unsigned char>(text[i + 1]))
+            && std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+            result += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            result += text[i];
+        }
+    }
+    return result;
+}
+
+// The schema a local `$ref` such as "#/$defs/name" points to in `root`, or
+// nullptr. Decodes and follows the JSON Pointer through objects and arrays,
+// as xgrammar's resolver does.
+const picojson::value *ResolveLocalRef(const picojson::value &root, const std::string &ref) {
+    if (ref == "#") return &root;
+    if (ref.compare(0, 2, "#/") != 0) return nullptr;
+    const std::string pointer = PercentDecode(ref.substr(2));
+    const picojson::value *current = &root;
+    size_t start = 0;
+    while (true) {
+        const size_t end = pointer.find('/', start);
+        std::string token =
+            pointer.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        for (size_t at = 0; (at = token.find('~', at)) != std::string::npos; ++at) {
+            if (at + 1 < token.size() && token[at + 1] == '1') token.replace(at, 2, "/");
+            else if (at + 1 < token.size() && token[at + 1] == '0') token.replace(at, 2, "~");
+        }
+        if (current->is<picojson::object>()) {
+            const auto &object = current->get<picojson::object>();
+            const auto found = object.find(token);
+            if (found == object.end()) return nullptr;
+            current = &found->second;
+        } else if (current->is<picojson::array>()) {
+            const auto &array = current->get<picojson::array>();
+            if (token.empty() || token.find_first_not_of("0123456789") != std::string::npos
+                || token.size() > 9 || (token.size() > 1 && token[0] == '0')) {
+                return nullptr;
+            }
+            const size_t index = std::stoul(token);
+            if (index >= array.size()) return nullptr;
+            current = &array[index];
+        } else {
+            return nullptr;
+        }
+        if (end == std::string::npos) return current;
+        start = end + 1;
+    }
+}
+
+// Throws UnsupportedPatternError for a lookaround in a `pattern` or a
+// `patternProperties` key that xgrammar compiles from `schema`. Follows the
+// keywords xgrammar compiles subschemas from and the local `$ref`s it
+// resolves, so a pattern reached only through a reference is checked, and one
+// in an unreferenced definition, an annotation or a keyword xgrammar ignores,
+// such as `not`, is not. Walks with a work list, so a long chain of
+// references costs neither stack nor quadratic time.
+void RejectLookaroundPatterns(const picojson::value &root) {
+    std::vector<const picojson::value *> pending{&root};
+    std::unordered_set<const picojson::value *> visited;
+    const auto walk = [&](const picojson::value &subschema) { pending.push_back(&subschema); };
+    while (!pending.empty()) {
+        const picojson::value &schema = *pending.back();
+        pending.pop_back();
+        if (!schema.is<picojson::object>() || !visited.insert(&schema).second) continue;
+        for (const auto &[key, member] : schema.get<picojson::object>()) {
+            if (key == "pattern" && member.is<std::string>()) {
+                ThrowIfLookaround(member.get<std::string>(), "pattern");
+            } else if (key == "$ref" && member.is<std::string>()) {
+                if (const auto *target = ResolveLocalRef(root, member.get<std::string>())) {
+                    walk(*target);
+                }
+            } else if (key == "properties" || key == "patternProperties") {
+                if (!member.is<picojson::object>()) continue;
+                for (const auto &[name, subschema] : member.get<picojson::object>()) {
+                    if (key == "patternProperties") ThrowIfLookaround(name, "patternProperties");
+                    walk(subschema);
+                }
+            } else if (key == "allOf" || key == "anyOf" || key == "oneOf"
+                       || key == "prefixItems" || key == "items") {
+                if (member.is<picojson::array>()) {
+                    for (const auto &subschema : member.get<picojson::array>()) walk(subschema);
+                } else {
+                    walk(member);
+                }
+            } else if (key == "additionalProperties" || key == "unevaluatedProperties"
+                       || key == "unevaluatedItems" || key == "propertyNames") {
+                walk(member);
+            }
+        }
+    }
+}
+
+// Applies RejectLookaroundPatterns to every `json_schema` of a structural
+// tag.
+void RejectLookaroundPatternsInTag(const picojson::value &tag) {
+    if (tag.is<picojson::array>()) {
+        for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
+        return;
+    }
+    if (!tag.is<picojson::object>()) return;
+    for (const auto &[key, member] : tag.get<picojson::object>()) {
+        if (key == "json_schema") {
+            RejectLookaroundPatterns(member);
+        } else {
+            RejectLookaroundPatternsInTag(member);
+        }
+    }
+}
+
+// Parses `json` with xgrammar's depth limit and passes it to `check`.
+// Leaves JSON that is malformed or nested too deeply to xgrammar, which
+// rejects it with its own message.
+template <typename Check>
+void CheckParsedJSON(const std::string &json, Check &&check) {
+    picojson::value value;
+    if (xgrammar::ParseJSON(value, json).empty()) check(value);
+}
+
 template <typename XGWrapper, typename Factory>
 XGStatus CompileSchemaInto(
     const char *schema_json,
@@ -156,7 +438,15 @@ XGStatus CompileSchemaInto(
     if (schema_json == nullptr) return XG_ERR_INTERNAL;
 
     return WithExceptionBoundary(default_error, [&]() -> XGStatus {
-        *out_wrapper = new XGWrapper{factory(std::string(schema_json))};
+        *out_wrapper = new XGWrapper{
+            OnCompileStack([&] {
+                std::string schema(schema_json);
+                CheckParsedJSON(schema, [](const picojson::value &value) {
+                    RejectLookaroundPatterns(value);
+                });
+                return factory(schema);
+            })
+        };
         return XG_OK;
     });
 }
@@ -200,6 +490,9 @@ struct XGGrammar {
 
 struct XGGrammarCompiler {
     xgrammar::GrammarCompiler inner;
+    // The compiler keeps no public accessor for its tokenizer; structural
+    // tags need it to resolve `token` elements.
+    xgrammar::TokenizerInfo tokenizer_info;
 };
 
 struct XGCompiledGrammar {
@@ -298,7 +591,7 @@ XGStatus xg_grammar_compiler_new(
 
     return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
         xgrammar::GrammarCompiler compiler(tokenizer_info->inner);
-        *out_compiler = new XGGrammarCompiler{std::move(compiler)};
+        *out_compiler = new XGGrammarCompiler{std::move(compiler), tokenizer_info->inner};
         return XG_OK;
     });
 }
@@ -346,8 +639,9 @@ XGStatus xg_compile_grammar_from_ebnf(
         std::string root = (root_rule_name != nullptr && *root_rule_name != '\0')
             ? std::string(root_rule_name)
             : std::string("root");
-        xgrammar::Grammar grammar = xgrammar::Grammar::FromEBNF(ebnf, root);
-        *out_compiled = new XGCompiledGrammar{compiler->inner.CompileGrammar(grammar)};
+        *out_compiled = new XGCompiledGrammar{OnCompileStack([&] {
+            return compiler->inner.CompileGrammar(xgrammar::Grammar::FromEBNF(ebnf, root));
+        })};
         return XG_OK;
     });
 }
@@ -362,18 +656,27 @@ XGStatus xg_compile_structural_tag(
     if (out_compiled == nullptr) return XG_ERR_INTERNAL;
 
     return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
-        auto result = xgrammar::Grammar::FromStructuralTag(
-            std::string(structural_tag_json)
-        );
-        // FromStructuralTag returns a discriminated union rather than
-        // throwing on parse failure. The error arm is itself a
-        // `std::variant` over three exception types (InvalidJSONError,
-        // InvalidJSONSchemaError, InvalidStructuralTagError); visit it
-        // so we pick the right discriminated status for each case,
-        // matching how `kExceptionMappings` routes the same types when
-        // they throw from the JSON-schema compile path.
-        if (std::holds_alternative<xgrammar::StructuralTagError>(result)) {
-            const auto &error_variant = std::get<xgrammar::StructuralTagError>(result);
+        // Parse and compile on one compile thread. The tokenizer resolves
+        // `token` elements of the tag to their ids.
+        using Outcome = std::variant<xgrammar::CompiledGrammar, xgrammar::StructuralTagError>;
+        Outcome outcome = OnCompileStack([&]() -> Outcome {
+            CheckParsedJSON(std::string(structural_tag_json), [](const picojson::value &value) {
+                RejectLookaroundPatternsInTag(value);
+            });
+            auto parsed = xgrammar::Grammar::FromStructuralTag(
+                std::string(structural_tag_json), compiler->tokenizer_info);
+            if (auto *error = std::get_if<xgrammar::StructuralTagError>(&parsed)) {
+                return *error;
+            }
+            return compiler->inner.CompileGrammar(std::get<xgrammar::Grammar>(parsed));
+        });
+        // The error arm is itself a `std::variant` over three exception
+        // types (InvalidJSONError, InvalidJSONSchemaError,
+        // InvalidStructuralTagError); visit it so we pick the right
+        // discriminated status for each case, matching how
+        // `kExceptionMappings` routes the same types when they throw from
+        // the JSON-schema compile path.
+        if (auto *error_variant = std::get_if<xgrammar::StructuralTagError>(&outcome)) {
             return std::visit(
                 [](const auto &err) -> XGStatus {
                     SetLastErrorMessage(err.what());
@@ -386,11 +689,12 @@ XGStatus xg_compile_structural_tag(
                         return XG_ERR_INVALID_STRUCTURAL_TAG;
                     }
                 },
-                error_variant
+                *error_variant
             );
         }
-        xgrammar::Grammar grammar = std::move(std::get<xgrammar::Grammar>(result));
-        *out_compiled = new XGCompiledGrammar{compiler->inner.CompileGrammar(grammar)};
+        *out_compiled = new XGCompiledGrammar{
+            std::move(std::get<xgrammar::CompiledGrammar>(outcome))
+        };
         return XG_OK;
     });
 }
@@ -495,10 +799,35 @@ XGStatus xg_matcher_find_jump_forward_string(
 XGStatus xg_matcher_fork(XGMatcher *matcher, XGMatcher **out_matcher) {
     if (matcher == nullptr) return XG_ERR_INTERNAL;
     if (out_matcher == nullptr) return XG_ERR_INTERNAL;
-    // GrammarMatcher::Fork() was introduced in xgrammar v0.1.33.
-    // This build is pinned to v0.1.30 which does not have it.
-    SetLastErrorMessage("xg_matcher_fork: Fork() not available in xgrammar v0.1.30");
+    SetLastErrorMessage("xg_matcher_fork: matcher cloning is unsupported by this shim");
     return XG_ERR_INTERNAL;
+}
+
+XGStatus xg_compile_thread_info(size_t *out_stack_size, int32_t *out_qos_class) {
+    if (out_stack_size == nullptr) return XG_ERR_INTERNAL;
+    if (out_qos_class == nullptr) return XG_ERR_INTERNAL;
+
+    return WithExceptionBoundary(XG_ERR_INTERNAL, [&]() -> XGStatus {
+        auto info = OnCompileStack([] {
+#if defined(__APPLE__)
+            return std::make_pair(
+                pthread_get_stacksize_np(pthread_self()),
+                static_cast<int32_t>(qos_class_self())
+            );
+#else
+            size_t stack_size = 0;
+            pthread_attr_t attributes;
+            if (pthread_getattr_np(pthread_self(), &attributes) == 0) {
+                pthread_attr_getstacksize(&attributes, &stack_size);
+                pthread_attr_destroy(&attributes);
+            }
+            return std::make_pair(stack_size, int32_t{0});
+#endif
+        });
+        *out_stack_size = info.first;
+        *out_qos_class = info.second;
+        return XG_OK;
+    });
 }
 
 }  // extern "C"

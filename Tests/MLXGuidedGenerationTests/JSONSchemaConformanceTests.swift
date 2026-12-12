@@ -1,0 +1,149 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import Testing
+
+@testable import MLXGuidedGeneration
+
+/// Values a compiled JSON schema accepts and rejects, checked byte by byte against the grammar.
+struct JSONSchemaConformanceTests {
+
+    private func makeTokenizer(extraTokens: [String] = []) throws -> GrammarTokenizer {
+        let vocab = (0 ..< 256).map { String(format: "<0x%02X>", $0) } + extraTokens
+        return try GrammarTokenizer(vocab: vocab, vocabType: .byteFallback, eosTokenId: 0)
+    }
+
+    /// Returns whether the schema's grammar accepts `json` as a complete value.
+    private func accepts(_ schema: String, _ json: String) throws -> Bool {
+        let constraint = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+        do {
+            for byte in json.utf8 {
+                _ = try constraint.commitToken(Int32(byte))
+            }
+        } catch {
+            return false
+        }
+        let mask = try constraint.computeMask()
+        return mask.mask[0] & 1 == 1
+    }
+
+    @Test func propertiesWithTheSameNameKeepTheirOwnTypes() throws {
+        let schema = """
+            {"type":"object","properties":{\
+            "book":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},\
+            "rank":{"type":"object","properties":{"title":{"type":"integer"}},"required":["title"]}},\
+            "required":["book","rank"]}
+            """
+        #expect(try accepts(schema, #"{"book":{"title":"x"},"rank":{"title":1}}"#))
+        #expect(try !accepts(schema, #"{"book":{"title":"x"},"rank":{"title":"y"}}"#))
+    }
+
+    @Test func whitespaceClassMatchesNoBreakSpace() throws {
+        let schema = #"{"type":"string","pattern":"^\\s$"}"#
+        #expect(try accepts(schema, "\"\u{A0}\""))
+        #expect(try accepts(schema, #"" ""#))
+    }
+
+    @Test func constantWithSlashMatchesItself() throws {
+        #expect(try accepts(#"{"const":"a/b"}"#, #""a/b""#))
+    }
+
+    @Test func patternWithTopLevelAlternationStaysInsideTheString() throws {
+        let schema = """
+            {"type":"object","properties":{"total":{"type":"string",\
+            "pattern":"-|-?[0-9]+(\\\\.[0-9]+)?"}},"required":["total"]}
+            """
+        #expect(try accepts(schema, #"{"total":"49.35"}"#))
+        #expect(try accepts(schema, #"{"total":"-"}"#))
+        #expect(try !accepts(schema, #"{"total":49.35}"#))
+    }
+
+    @Test func structuralTagResolvesTokenElements() throws {
+        let tokenizer = try makeTokenizer(extraTokens: ["<tool_call>"])
+        let tag = #"{"type":"structural_tag","format":{"type":"token","token":"<tool_call>"}}"#
+        let constraint = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        _ = try constraint.commitToken(256)
+        let mask = try constraint.computeMask()
+        #expect(mask.mask[0] & 1 == 1)
+    }
+
+    @Test(arguments: [
+        #"{"type":"string","pattern":"^(?!bad$)[a-z]+$"}"#,
+        #"{"type":"string","pattern":"(?<=a)b"}"#,
+        #"{"type":"object","patternProperties":{"^(?=x)":{"type":"integer"}}}"#,
+        #"{"type":"object","properties":{"default":{"type":"string","pattern":"a(?=b)"}}}"#,
+        ##"{"$defs":{"word":{"type":"string","pattern":"(?<!x)y"}},"$ref":"#/$defs/word"}"##,
+        ##"{"type":"object","properties":{"a":{"$ref":"#/x-p"}},"x-p":{"type":"string","pattern":"^(?=a)b$"}}"##,
+        ##"{"$defs":{"a b":{"type":"string","pattern":"^(?!bad$)[a-z]+$"}},"$ref":"#/$defs/a%20b"}"##,
+    ])
+    func lookaroundPatternIsRejected(schema: String) throws {
+        // xgrammar drops the assertion, so "bad" would match "^(?!bad$)[a-z]+$".
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+        }
+    }
+
+    /// The check follows a long chain of references to the pattern at its end without
+    /// running out of stack.
+    @Test func lookaroundAtTheEndOfALongReferenceChainIsRejected() throws {
+        let links = 150_000
+        let definitions = (0 ..< links).map { ##""d\##($0)":{"$ref":"#/$defs/d\##($0 + 1)"}"## }
+        let schema =
+            ##"{"$ref":"#/$defs/d0","$defs":{"##
+            + definitions.joined(separator: ",")
+            + ##","d\##(links)":{"type":"string","pattern":"(?=x)y"}}}"##
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+        }
+    }
+
+    @Test func lookaroundInStructuralTagSchemaIsRejected() throws {
+        let tag = """
+            {"type":"structural_tag","format":{"type":"json_schema",\
+            "json_schema":{"type":"string","pattern":"^(?!bad$)[a-z]+$"}}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: tag)
+        }
+    }
+
+    @Test(arguments: [#"\\(?=x"#, #"[(?=]x"#, #"(?<name>a)x"#, #"(?:a)x"#])
+    func groupsThatAreNotLookaroundStillCompile(pattern: String) throws {
+        let schema = #"{"type":"string","pattern":""# + pattern + #""}"#
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+    }
+
+    @Test(arguments: [
+        #"{"type":"object","const":{"pattern":"(?=x)"}}"#,
+        #"{"type":"string","x-ui":{"pattern":"(?=draft)"}}"#,
+        #"{"type":"string","examples":[{"pattern":"(?!x)"}],"description":"(?=x)"}"#,
+        #"{"type":"string","$defs":{"unused":{"type":"string","pattern":"(?=x)y"}}}"#,
+        #"{"type":"string","not":{"pattern":"(?=x)y"}}"#,
+    ])
+    func annotationsAndValuesAreNotReadAsSchemas(schema: String) throws {
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), jsonSchema: schema)
+    }
+
+    // The cases below are open in xgrammar. Each records a known issue until a vendored update
+    // fixes it, and then fails so the expectation can move to the passing tests above.
+
+    @Test func referencedArrayLeavesOtherArraysOpen() throws {
+        let schema = """
+            {"type":"object","properties":{"fromRef":{"$ref":"#/$defs/list"},\
+            "inline":{"type":"array"}},"required":["fromRef","inline"],\
+            "$defs":{"list":{"type":"array"}}}
+            """
+        withKnownIssue("xgrammar caches the referenced rule under the inline schema's key") {
+            let accepted = try accepts(schema, #"{"fromRef":[],"inline":[1]}"#)
+            #expect(accepted)
+        }
+    }
+
+    @Test func prefixItemsAcceptTrue() throws {
+        withKnownIssue("xgrammar rejects a boolean schema in prefixItems") {
+            let schema = #"{"type":"array","prefixItems":[true],"items":false}"#
+            let accepted = try accepts(schema, "[42]")
+            #expect(accepted)
+        }
+    }
+}
