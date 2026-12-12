@@ -103,6 +103,12 @@ extension StreamingDetokenizer {
 }
 
 public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
+    /// The most tokens a segment holds before a new one starts.
+    ///
+    /// Each step decodes the whole segment, so a line without a newline (minified JSON,
+    /// base64) would otherwise cost time quadratic in its length.
+    static let maximumSegmentTokens = 64
+
     let tokenizer: any Tokenizer
 
     var segmentTokens = [Int]()
@@ -185,7 +191,13 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
             return nil
         }
 
-        if new.hasSuffix("\n") {
+        // Compare scalars: "\r\n" is one Character, which `hasSuffix("\n")` doesn't match.
+        // A full segment waits for a token with text of its own, the context the next segment
+        // starts from: a lone space piece decodes to nothing once its leading space is dropped.
+        if new.unicodeScalars.last == "\n"
+            || (segmentTokens.count >= Self.maximumSegmentTokens
+                && !tokenizer.decode(tokenIds: [segmentTokens[segmentTokens.count - 1]]).isEmpty)
+        {
             startNewSegment()
         } else {
             self.segment = newSegment

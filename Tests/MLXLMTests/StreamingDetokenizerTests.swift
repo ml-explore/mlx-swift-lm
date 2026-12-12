@@ -121,6 +121,55 @@ private struct ByteTokenizer: MLXLMCommon.Tokenizer {
     ) throws -> [Int] { [] }
 }
 
+/// Counts the tokens every `decode` call reads, to measure the detokenizer's cost.
+private final class DecodeCountingTokenizer: MLXLMCommon.Tokenizer, @unchecked Sendable {
+    let pieces: [Int: String]
+    private(set) var decodedTokens = 0
+
+    init(pieces: [Int: String]) {
+        self.pieces = pieces
+    }
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        decodedTokens += tokenIds.count
+        return tokenIds.map { pieces[$0] ?? "" }.joined()
+    }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { pieces[id] }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+/// SentencePiece-style word pieces: `\u{2581}` marks a space, and a leading space of the
+/// decoded text is dropped, so a segment that starts mid-line decodes without it.
+private struct WordPieceTokenizer: MLXLMCommon.Tokenizer {
+    let pieces: [Int: String]
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        let text = tokenIds.map { pieces[$0] ?? "" }.joined()
+            .replacingOccurrences(of: "\u{2581}", with: " ")
+        return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+    }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { pieces[id] }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
 final class StreamingDetokenizerTests: XCTestCase {
 
     private func stream(_ tokens: [Int], _ tokenizer: any Tokenizer) -> String {
@@ -363,5 +412,56 @@ final class StreamingDetokenizerTests: XCTestCase {
             XCTAssertFalse(streamed.unicodeScalars.contains("\u{fffd}"))
             XCTAssertEqual(streamed, tokenizer.decode(tokenIds: allTokens))
         }
+    }
+
+    // MARK: segment length
+
+    private func decodedTokens(streaming count: Int) -> Int {
+        let tokenizer = DecodeCountingTokenizer(pieces: [1: "a"])
+        _ = stream(Array(repeating: 1, count: count), tokenizer)
+        return tokenizer.decodedTokens
+    }
+
+    /// A line without a newline costs time linear in its length.
+    func testLongLineCostGrowsLinearly() {
+        let short = decodedTokens(streaming: 2000)
+        let long = decodedTokens(streaming: 4000)
+        XCTAssertLessThan(Double(long) / Double(short), 2.2, "short \(short), long \(long)")
+    }
+
+    func testCarriageReturnLineFeedStartsANewSegment() {
+        var det = NaiveStreamingDetokenizer(
+            tokenizer: AppendOnlyTokenizer(pieces: [1: "a", 2: "\r\n"]))
+        for _ in 0 ..< 10 {
+            det.append(token: 1)
+            _ = det.next()
+            det.append(token: 2)
+            _ = det.next()
+        }
+        XCTAssertEqual(det.segmentTokens, [2])
+    }
+
+    /// A segment doesn't start after a token that decodes to nothing, which gives the next word
+    /// no context for its leading space.
+    func testSegmentDoesNotStartAfterAnEmptyToken() {
+        let tokenizer = WordPieceTokenizer(pieces: [1: "x", 2: "", 3: "\u{2581}cat"])
+        let tokens = Array(repeating: 1, count: 63) + [2, 3]
+        XCTAssertEqual(stream(tokens, tokenizer), tokenizer.decode(tokenIds: tokens))
+    }
+
+    /// A lone space piece decodes to nothing, so a segment doesn't start after it either: a
+    /// zero-width joiner next would join the space and keep it from being dropped.
+    func testSegmentDoesNotStartAfterASpacePiece() {
+        let tokenizer = WordPieceTokenizer(pieces: [1: "x", 2: "\u{2581}", 3: "\u{200D}"])
+        let tokens = Array(repeating: 1, count: 63) + [2, 3]
+        XCTAssertEqual(stream(tokens, tokenizer), tokenizer.decode(tokenIds: tokens))
+    }
+
+    /// Segments that start mid-line keep the space before the next word.
+    func testLongLineAcrossSegmentsMatchesFullDecode() {
+        let tokenizer = WordPieceTokenizer(
+            pieces: [1: "\u{2581}the", 2: "\u{2581}cat", 3: ",", 4: "\u{2581}sat"])
+        let tokens = (0 ..< 500).map { [1, 2, 3, 4][$0 % 4] }
+        XCTAssertEqual(stream(tokens, tokenizer), tokenizer.decode(tokenIds: tokens))
     }
 }
