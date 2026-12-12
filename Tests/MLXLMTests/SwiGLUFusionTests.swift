@@ -128,6 +128,29 @@ final class SwiGLUFusionTests: XCTestCase {
         }
     }
 
+    func testSharedLFM2MLPIsBitEqualToUnfused() {
+        MLXRandom.seed(2373)
+        let pairs: [(DType, DType)] = [
+            (.float16, .float16), (.bfloat16, .bfloat16), (.float32, .float32),
+            (.float16, .float32), (.bfloat16, .float32),
+        ]
+        for (gateType, upType) in pairs {
+            let mlp = MLXLMCommon.LFM2MLP(
+                dim: 64, ffDim: 128, multipleOf: 64,
+                autoAdjustFFDim: false, ffnDimMultiplier: nil)
+            mlp.w1.update(parameters: mlp.w1.parameters().mapValues { $0.asType(gateType) })
+            mlp.w3.update(parameters: mlp.w3.parameters().mapValues { $0.asType(upType) })
+            let x = MLXRandom.normal([1, 3, 64]).asType(gateType)
+            let fused = mlp(x)
+            let unfused = mlp.w2(silu(mlp.w1(x)) * mlp.w3(x))
+            eval(fused, unfused)
+            XCTAssertEqual(fused.dtype, unfused.dtype)
+            XCTAssertTrue(
+                arrayEqual(fused, unfused).item(Bool.self),
+                "\(gateType)/\(upType): \(mismatch(fused, unfused))")
+        }
+    }
+
     func testSwiGLUInsideOuterCompileIsBitEqual() {
         MLXRandom.seed(2373)
         let outer: ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { inputs in
