@@ -1424,6 +1424,12 @@ private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDim
     /// Emit `mtpSharedKVStatesKey` without the source map that says which entry each tuple came
     /// from -- a snapshot the consumer cannot place against the cache.
     let omitSharedKVSources: Bool
+    /// Leave the source map out of a one-position forward after prefill only, which is what a
+    /// plain step is: the rounds before it still carry one.
+    let omitSharedKVSourcesOnPlainSteps: Bool
+    /// A key of the target's own, emitted with every snapshot, that must outlive speculation.
+    static let ownStateKey = LMOutput.Key<MLXArray>("test.ownState")
+    let emitsOwnState: Bool
     let prefillStyle: PrefillStyle
 
     private(set) var emittedSharedKVSpans: [[String: Int]] = []
@@ -1433,6 +1439,7 @@ private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDim
     init(
         script: [Int32], slidingWindow: Int, wideSlidingWindow: Int? = nil,
         omitDrafterState: Bool = false, omitSharedKVSources: Bool = false,
+        omitSharedKVSourcesOnPlainSteps: Bool = false, emitsOwnState: Bool = false,
         prefillStyle: PrefillStyle = .tokens
     ) {
         self.script = script
@@ -1440,6 +1447,8 @@ private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDim
         self.wideSlidingWindow = wideSlidingWindow
         self.omitDrafterState = omitDrafterState
         self.omitSharedKVSources = omitSharedKVSources
+        self.omitSharedKVSourcesOnPlainSteps = omitSharedKVSourcesOnPlainSteps
+        self.emitsOwnState = emitsOwnState
         self.prefillStyle = prefillStyle
         super.init()
     }
@@ -1502,7 +1511,9 @@ private final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDim
 
         var out = LMOutput.State()
         out[mtpLastHiddenStatesKey] = MLXArray.zeros([1, positions, 4])
-        if !omitSharedKVSources {
+        let plainStep = omitSharedKVSourcesOnPlainSteps && positions == 1 && forwardCallCount > 1
+        if emitsOwnState { out[Self.ownStateKey] = MLXArray([Int32(1)]) }
+        if !omitSharedKVSources && !plainStep {
             out[mtpSharedKVSourceIndicesKey] = ["full_attention": 0, "sliding_attention": 1]
         }
         out[mtpSharedKVStatesKey] = sharedKV
@@ -2089,4 +2100,25 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
     #expect(timeline <= prompt.count + emitted)
     #expect(timeline >= prompt.count + emitted - 1)
     #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
+}
+
+// MARK: - A plain step that stops speculating keeps the target's own state
+
+/// With one token left in the budget (10 here) the round is a plain step. When that step's shared K/V
+/// cannot be placed, speculation stops, and the state the target carries for itself stays.
+@Test
+func testPlainStepThatStopsSpeculatingKeepsTheTargetsOwnState() throws {
+    let prompt: [Int32] = [1, 2, 3]
+    let script = mixedAcceptanceScript(drafted: 7)
+    let model = PositionScriptedMainModel(
+        script: script, slidingWindow: 64, omitSharedKVSourcesOnPlainSteps: true,
+        emitsOwnState: true)
+    let reference = PositionScriptedMainModel(script: script, slidingWindow: 64)
+    let (tokens, iterator) = try runMTP(
+        model: model, drafter: MockDrafter(draftedTokenValue: 7), prompt: prompt, maxTokens: 10)
+
+    #expect(
+        iterator.passthroughReason == MTPSpeculativeTokenIterator.missingSharedKVSourcesReason)
+    #expect(iterator.state?[PositionScriptedMainModel.ownStateKey] != nil)
+    #expect(tokens == (try runGreedy(model: reference, prompt: prompt, maxTokens: 10)))
 }

@@ -345,6 +345,27 @@ struct SpeculativeDecodingTests {
             "Canonical processor didSample must match emitted tokens exactly; draft and verify copies must not pollute canonical state."
         )
     }
+
+    @Test(arguments: [0, -1])
+    func `SpeculativeTokenIterator without draft tokens decodes one token at a time`(
+        numDraftTokens: Int
+    ) throws {
+        let vocabularySize = 100
+        var iterator = try SpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([10])),
+            mainModel: StableTransitionLanguageModel(vocabularySize: vocabularySize),
+            draftModel: StableTransitionLanguageModel(vocabularySize: vocabularySize),
+            parameters: GenerateParameters(maxTokens: 5, temperature: 0.0),
+            numDraftTokens: numDraftTokens
+        )
+
+        var emittedTokens: [Int] = []
+        while let token = iterator.next() {
+            emittedTokens.append(token)
+        }
+
+        #expect(emittedTokens == [17, 34, 61, 98, 45])
+    }
 }
 
 /// ``StableTransitionLanguageModel`` variant that maintains a real KV cache,

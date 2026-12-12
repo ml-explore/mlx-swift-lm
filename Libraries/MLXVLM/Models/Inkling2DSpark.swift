@@ -299,7 +299,12 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
     }
 
     public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: layers.map { _ in KVCacheSimple() })
+        // A write of several rows keeps `maxSize - 1` rows before it, so a local layer holds
+        // its window and the block, and the block's trim still undoes exactly what it wrote.
+        MTPDrafterState(
+            cache: layers.map { layer in
+                layer.attention.window.map { RotatingKVCache(maxSize: $0 + 1) } ?? KVCacheSimple()
+            })
     }
 
     public func prepareDrafterState(

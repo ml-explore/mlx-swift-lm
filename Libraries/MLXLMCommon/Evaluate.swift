@@ -1562,6 +1562,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// > survives speculation. The vision models' M-RoPE anchors qualify — they position from the
     /// > cache offset, which the same trim rewinds.
     public internal(set) var state: LMOutput.State?
+    /// Model state carried by the draft model across rounds, as ``state`` is for the main model.
+    var draftState: LMOutput.State?
     let mainCacheStorage: KVCacheStorage
     let draftCacheStorage: KVCacheStorage
     var mainCache: [KVCache] {
@@ -1596,6 +1598,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// back into either model yet, so it is deliberately excluded.
     private var mainCommittedPendingTokenCount = 0
     private var draftCommittedPendingTokenCount = 0
+    /// Prompt tokens at the front of `draftY` that the draft has not read yet. The first round
+    /// reads them with the token the main model sampled during prefill.
+    private var draftPromptTokensPending = 0
 
     /// Why speculation stopped and the rest of the stream decodes one token at a time, or `nil`
     /// while rounds are still speculative. Engaged when a cache can neither stage nor trim a
@@ -1686,19 +1691,24 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             "Speculative caches must use the same KV-cache plan")
         let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage)
         let draftCacheStorage = try kvCachePlan.validated(draftCacheStorage)
-        guard mainCacheStorage.processedTokenCount == draftCacheStorage.processedTokenCount else {
-            throw KVCacheError(
-                message: "Speculative caches must represent the same processed-token position.")
-        }
-        guard canTrimPromptCache(draftCacheStorage.cache) else {
-            throw KVCacheError(
-                message: "Speculative decoding requires a trimmable draft KV cache.")
+        // Without draft tokens the draft cache is never read, and no round rewinds.
+        if numDraftTokens > 0 {
+            guard mainCacheStorage.processedTokenCount == draftCacheStorage.processedTokenCount
+            else {
+                throw KVCacheError(
+                    message:
+                        "Speculative caches must represent the same processed-token position.")
+            }
+            guard canTrimPromptCache(draftCacheStorage.cache) else {
+                throw KVCacheError(
+                    message: "Speculative decoding requires a trimmable draft KV cache.")
+            }
         }
         // The main cache rewinds rejected drafts by trimming, or through a staged round once a
         // rotating cache has wrapped and stopped being trimmable. Probe with a round at the
         // width rounds will use, as `MTPSpeculativeTokenIterator` does, so this check cannot
         // drift from the leaf classification.
-        if !canTrimPromptCache(mainCacheStorage.cache) {
+        if numDraftTokens > 0, !canTrimPromptCache(mainCacheStorage.cache) {
             guard
                 let probe = mainCacheStorage.beginRound(
                     maximumPositions: numDraftTokens + 1)
@@ -1740,6 +1750,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let inputLength = input.text.cacheSequenceLength
 
         // Prefill main model
+        let mainSampledFirstToken: Bool
         switch try mainModel.prepare(
             input, cache: mainCache, state: state, prefill: prefill)
         {
@@ -1750,6 +1761,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
                 "Main model prepare returned more tokens than it received")
             mainCacheStorage.commitProcessedTokens(inputLength - remainingLength)
             y = tokens
+            mainSampledFirstToken = false
             // the remaining tokens are consumed by the first verify pass; the
             // prompt is as processed as prefill will make it
             let total = input.text.tokens.size
@@ -1767,6 +1779,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             // silently start at the second generated token.
             pendingTokens.append(token.item(Int.self))
             recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
+            mainSampledFirstToken = true
+        }
+
+        // Without draft tokens the draft is never asked for a proposal.
+        guard numDraftTokens > 0 else {
+            try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+            return
         }
 
         // Prefill draft model, don't call didSample here -- processor tracks main model's accepted sequence only
@@ -1782,14 +1801,35 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
                 remainingLength <= inputLength,
                 "Draft model prepare returned more tokens than it received")
             draftCacheStorage.commitProcessedTokens(inputLength - remainingLength)
-            draftY = tokens
+            // When the main model sampled the first token, the draft reads it too: its first
+            // proposal must be for the token after `y`. A vision processor's prompt has a batch
+            // axis, the sampled token does not. The sampled token is visible in the mask.
+            if mainSampledFirstToken {
+                draftPromptTokensPending = remainingLength
+                draftY = .init(
+                    tokens: concatenated([tokens.tokens.reshaped(-1), y.tokens]),
+                    mask: tokens.mask.map { mask in
+                        concatenated(
+                            [mask.reshaped(1, -1), MLXArray.ones([1, 1], dtype: mask.dtype)],
+                            axis: 1)
+                    })
+            } else {
+                draftY = tokens
+            }
         case .logits(let result):
+            // The draft read the whole prompt and its own next token is not used. It reads the
+            // token the main model sampled, or, when the main model left the end of the prompt
+            // for the first verify pass, steps back one token so that its first proposal is for
+            // the token after the prompt.
             draftCacheStorage.commitProcessedTokens(inputLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let token = sampler.sample(logits: logits)
-            draftY = .init(tokens: token)
-            asyncEval(draftY.tokens)
+            draftState = result.state
+            if mainSampledFirstToken {
+                draftY = y
+            } else if draftCache.isEmpty || draftCacheStorage.trim(1) == 1 {
+                draftY = .init(tokens: y.tokens.reshaped(-1)[(-1)...])
+            } else {
+                passthroughReason = "draft KV cache could not rewind to the main model's position"
+            }
         }
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
@@ -1798,15 +1838,16 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Run one round of speculative decoding: draft, verify, accept/reject
     mutating func speculateRound() {
-        let remaining = maxTokens.map { $0 - tokenCount } ?? numDraftTokens
-        let numDraft = Swift.min(remaining, numDraftTokens)
-        guard numDraft > 0 else {
+        let remaining = maxTokens.map { $0 - tokenCount } ?? Swift.max(numDraftTokens, 1)
+        guard remaining > 0 else {
             return
         }
-        guard passthroughReason == nil else {
+        // Without draft tokens to propose, a round is one plain decode step.
+        guard numDraftTokens > 0, passthroughReason == nil else {
             plainRound()
             return
         }
+        let numDraft = Swift.min(remaining, numDraftTokens)
 
         // Rewinding must be possible *before* anything is written. A staged round commits only
         // the accepted rows, so it stays exact after a rotating cache wraps and can no longer
@@ -1831,11 +1872,11 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         // Draft generation: autoregressive loop with draft model
         var draftProcessor = processor?.copy()  // Copy to discard later
         var draftTokens = [MLXArray]()
-        var draftState: LMOutput.State?
         for _ in 0 ..< numDraft {
             let draftResult = draftModel(
                 draftY[text: .newAxis], cache: draftCache, state: draftState)
             draftCacheStorage.commitProcessedTokens(draftY.cacheSequenceLength)
+            draftPromptTokensPending = 0
             draftState = draftResult.state
             var draftLogits = draftResult.logits[0..., -1, 0...]
             draftLogits = draftProcessor?.process(logits: draftLogits) ?? draftLogits
@@ -1960,7 +2001,12 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// sampled token, sample the next, and commit exactly one position — no
     /// rewind is ever needed, so no rewindability is required.
     private mutating func plainRound() {
-        let result = mainModel(y[text: .newAxis], cache: mainCache, state: state)
+        // A prompt that `prepare` left with its batch axis is fed as it is. Only the last
+        // position's logits are read, so the model may skip the others.
+        let input = y.tokens.ndim == 1 ? y[text: .newAxis] : y
+        let result = withPreparedCache(mainCache, lengths: y.sequenceLengths) {
+            mainModel.nextTokenLogits(input, cache: mainCache, state: state)
+        }
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         state = result.state
         let modelLogits = result.logits[0..., -1, 0...]
@@ -2027,6 +2073,19 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
+        // Stopping on the token the main model sampled during prefill leaves the rest of the
+        // draft's prompt unread. Read it, so both caches hold the prompt.
+        if draftPromptTokensPending > 0, passthroughReason == nil, !Task.isCancelled {
+            let count = draftPromptTokensPending
+            let prompt = LMInput.Text(
+                tokens: draftY.tokens[0 ..< count], mask: draftY.mask?[0..., 0 ..< count])
+            draftState =
+                draftModel(prompt[text: .newAxis], cache: draftCache, state: draftState).state
+            eval(draftCache)
+            draftCacheStorage.commitProcessedTokens(count)
+            draftPromptTokensPending = 0
+        }
+
         // A round that accepted every draft left the last one for the next round to feed
         // (`draftY` carries it). Feed it now if it was returned, so both caches end together.
         if draftCommittedPendingTokenCount < mainCommittedPendingTokenCount,
@@ -2034,7 +2093,9 @@ extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             passthroughReason == nil, !Task.isCancelled
         {
             let lastDraft = LMInput.Text(tokens: draftY.tokens[0 ..< 1])
-            _ = draftModel(lastDraft[text: .newAxis], cache: draftCache, state: nil)
+            draftState =
+                draftModel(lastDraft[text: .newAxis], cache: draftCache, state: draftState)
+                .state
             eval(draftCache)
             draftCacheStorage.commitProcessedTokens(1)
             draftCommittedPendingTokenCount += 1
