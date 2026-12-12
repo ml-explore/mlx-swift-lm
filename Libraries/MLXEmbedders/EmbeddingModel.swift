@@ -8,6 +8,10 @@ import MLXNN
 public struct EmbeddingModelOutput {
     public let hiddenStates: MLXArray?
     public let pooledOutput: MLXArray?
+    /// The positions the model read as tokens, when it turned some of a row's tokens into
+    /// padding to fit its position table. `nil` when it read every token it was given.
+    /// ``Pooling`` leaves the other positions out.
+    public internal(set) var readTokens: MLXArray? = nil
 }
 
 public protocol EmbeddingModel: BaseLanguageModel {

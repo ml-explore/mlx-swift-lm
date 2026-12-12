@@ -20,7 +20,7 @@ import MLXLMCommon
 ///
 ///     let result = context.pooling(
 ///         modelOutput,
-///         normalize: true, applyLayerNorm: true
+///         mask: mask, normalize: true, applyLayerNorm: true
 ///     )
 ///     result.eval()
 ///     return result.map { $0.asArray(Float.self) }

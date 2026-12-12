@@ -53,7 +53,7 @@ let resultEmbeddings = await modelContainer.perform { context -> [[Float]] in
     let tokenTypes = MLXArray.zeros(like: padded)
     let result = context.pooling(
         context.model(padded, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: mask),
-        normalize: true, applyLayerNorm: true
+        mask: mask, normalize: true, applyLayerNorm: true
     )
     result.eval()
     // MLXArray is not Sendable; convert before returning from perform
