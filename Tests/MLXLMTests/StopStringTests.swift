@@ -170,6 +170,30 @@ final class StopStringTests: XCTestCase {
     }
 
     /// "\r\n" is a single Character, so a "\r" ending one chunk must be held as a scalar.
+    /// "\r\n" is one character, so a "\n" stop inside it was found only when the two arrived in
+    /// separate chunks.
+    func testStopInsideACharacterDoesNotDependOnChunking() {
+        for (stop, text) in [
+            ("\n", "a\r\n b"), ("\r", "a\r\n b"), ("e\u{301}", "xe\u{301}\u{301}y"),
+        ] {
+            var whole = StopStringFilter(stopStrings: [stop])
+            let wholeResult = whole.process(text)
+            var split = StopStringFilter(stopStrings: [stop])
+            var splitText = ""
+            var splitStopped = false
+            for scalar in text.unicodeScalars where !splitStopped {
+                let result = split.process(String(scalar))
+                splitText += result.text ?? ""
+                splitStopped = result.stopped
+            }
+            XCTAssertTrue(wholeResult.stopped, "\(stop.debugDescription) in one chunk")
+            XCTAssertTrue(splitStopped, "\(stop.debugDescription) scalar by scalar")
+            XCTAssertEqual(
+                wholeResult.text.map { Array($0.unicodeScalars) },
+                splitText.isEmpty ? nil : Array(splitText.unicodeScalars), stop.debugDescription)
+        }
+    }
+
     func testCarriageReturnLineFeedStopsWhenSplitAcrossChunks() {
         var filter = StopStringFilter(stopStrings: ["\r\n"])
 

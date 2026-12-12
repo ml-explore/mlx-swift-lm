@@ -65,7 +65,13 @@ struct StopStringFilter {
     private func earliestStopRange(in text: String) -> Range<String.Index>? {
         var earliest: Range<String.Index>?
         for stopString in stopStrings {
-            guard let range = text.range(of: stopString) else {
+            // A stop string can sit inside a character of the text, as "\n" does in "\r\n",
+            // where comparing characters does not find it. Comparing scalars does, so the text
+            // stops at the same place however it was split into chunks.
+            let ranges = [
+                text.range(of: stopString), Self.scalarRange(of: stopString, in: text),
+            ].compactMap { $0 }
+            guard let range = ranges.min(by: { $0.lowerBound < $1.lowerBound }) else {
                 continue
             }
             if let current = earliest {
@@ -77,6 +83,24 @@ struct StopStringFilter {
             }
         }
         return earliest
+    }
+
+    /// The first place the scalars of `stopString` appear in `text`.
+    private static func scalarRange(of stopString: String, in text: String) -> Range<String.Index>?
+    {
+        let scalars = text.unicodeScalars
+        let pattern = Array(stopString.unicodeScalars)
+        guard let first = pattern.first, scalars.count >= pattern.count else { return nil }
+        var start = scalars.startIndex
+        let lastStart = scalars.index(scalars.endIndex, offsetBy: -pattern.count)
+        while start <= lastStart {
+            if scalars[start] == first {
+                let end = scalars.index(start, offsetBy: pattern.count)
+                if scalars[start ..< end].elementsEqual(pattern) { return start ..< end }
+            }
+            start = scalars.index(after: start)
+        }
+        return nil
     }
 
     /// The number of trailing Unicode scalars of `text` that could begin a stop string.
