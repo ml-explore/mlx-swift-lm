@@ -116,9 +116,10 @@ struct CompileThreadError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Thrown for a schema `pattern` with a lookahead or lookbehind. xgrammar
-// compiles such a pattern with the assertion dropped, which widens it
-// (mlc-ai/xgrammar#1001).
+// Thrown for a schema `pattern` xgrammar would compile wrongly or not survive:
+// a lookahead or lookbehind is dropped, which widens the pattern
+// (mlc-ai/xgrammar#1001); a repetition bound past INT32_MAX wraps; and its
+// regex converter recurses once per nested group with no depth limit.
 struct UnsupportedPatternError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -248,11 +249,55 @@ bool HasLookaround(const std::string &pattern) {
     return false;
 }
 
+// The most groups a pattern may nest. Far above any written pattern, and far
+// below the depth that overflows the compile thread's stack.
+constexpr size_t kMaxPatternGroupDepth = 1000;
+
+// Whether a regular expression nests groups deeper than `kMaxPatternGroupDepth`
+// or has a repetition bound that does not fit in an int.
+bool HasUnsupportedSize(const std::string &pattern) {
+    bool in_class = false;
+    bool in_bound = false;
+    size_t depth = 0;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+        } else if (in_class) {
+            in_class = c != ']';
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            if (++depth > kMaxPatternGroupDepth) return true;
+        } else if (c == ')') {
+            if (depth > 0) --depth;
+        } else if (c == '}') {
+            in_bound = false;
+        } else if (c == '{' || (c == ',' && in_bound)) {
+            // The digits of a bound, in `{n}`, `{n,}` or `{n,m}`.
+            in_bound = true;
+            uint64_t bound = 0;
+            for (size_t j = i + 1; j < pattern.size(); ++j) {
+                if (!std::isdigit(static_cast<unsigned char>(pattern[j]))) break;
+                bound = bound * 10 + static_cast<uint64_t>(pattern[j] - '0');
+                if (bound > static_cast<uint64_t>(INT32_MAX)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
     if (HasLookaround(pattern)) {
         throw UnsupportedPatternError(
             std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
             + pattern
+        );
+    }
+    if (HasUnsupportedSize(pattern)) {
+        throw UnsupportedPatternError(
+            std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
+            + " levels or a repetition bound past INT32_MAX in " + keyword
         );
     }
 }
