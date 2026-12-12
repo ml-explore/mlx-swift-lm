@@ -19,7 +19,7 @@ struct SpeculativeDecodingConfigTests {
         #expect(configuration.memoryPolicy == nil)
 
         switch configuration.strategy {
-        case .mtp(let configuredDrafter, let blockSize):
+        case .mtp(let configuredDrafter, let blockSize, _):
             #expect(configuredDrafter === drafter)
             #expect(blockSize == 2)
         case .draftModel:
@@ -51,12 +51,26 @@ struct SpeculativeDecodingConfigTests {
         )
 
         #expect(configuration.numDraftTokens == 3)
-        guard case .mtp(let configuredDrafter, let blockSize) = configuration.strategy else {
+        guard case .mtp(let configuredDrafter, let blockSize, _) = configuration.strategy else {
             Issue.record("Expected the MTP speculative-decoding strategy")
             return
         }
         #expect(configuredDrafter === drafter)
         #expect(blockSize == 4)
+    }
+
+    @Test(
+        "MTP configuration carries its block sizing", arguments: [MTPBlockSizing.fixed, .adaptive])
+    func mtpBlockSizing(blockSizing: MTPBlockSizing) throws {
+        let configuration = try SpeculativeDecodingConfig(
+            mtpDrafter: makeMTPDrafterContainer(), blockSize: 9, blockSizing: blockSizing)
+
+        guard case .mtp(_, let blockSize, let sizing) = configuration.strategy else {
+            Issue.record("Expected the MTP speculative-decoding strategy")
+            return
+        }
+        #expect(blockSize == 9)
+        #expect(sizing == blockSizing)
     }
 
     @Test("Eager draft-model configuration remains source compatible")

@@ -172,10 +172,14 @@ public struct KVCacheStatus: Sendable, Hashable {
         layers.count { $0.state == .skipped }
     }
 
-    /// Bytes allocated across the live cache layers. Checkpoint storage is reported separately.
+    /// Bytes allocated across the live cache, including auxiliary entries such as indexer keys,
+    /// which ``layers`` leaves out. Checkpoint storage is reported separately.
     public var memoryBytes: Int {
-        layers.reduce(0) { $0 + $1.memoryBytes }
+        layers.reduce(auxiliaryMemoryBytes) { $0 + $1.memoryBytes }
     }
+
+    /// Bytes held by ``AuxiliaryKVCache`` entries.
+    private let auxiliaryMemoryBytes: Int
 
     /// Inspect a raw cache array using a typed request.
     public init(
@@ -231,6 +235,11 @@ public struct KVCacheStatus: Sendable, Hashable {
         self.capacityDisposition = capacity.disposition
         self.capacityAppliedLayerCount = capacity.applied
         self.capacityUnappliedLayerCount = capacity.unapplied
+        self.auxiliaryMemoryBytes = KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .filter { $0.cache is any AuxiliaryKVCache }
+            .reduce(0) { total, leaf in
+                leaf.cache.innerState().reduce(total) { $0 + $1.nbytes }
+            }
     }
 
     private static func capacityOutcome(

@@ -114,6 +114,12 @@ Verification is exact at any temperature: sampled drafts are kept with the
 probability-ratio rule, so the output follows the target's distribution. Pair each draft with the target named in its model card; loading
 or running incompatible architecture dimensions fails closed.
 
+The fastest block depends on the text and on the Mac: predictable text such as
+code or structured output keeps deep drafts, while free prose does not. Pass
+`blockSizing: .adaptive` to choose each round's block from the measured round
+times and acceptance, up to `blockSize`. The iterator then decodes without
+drafts when drafting does not pay.
+
 ## Evaluation Flow
 
 - Load the Model

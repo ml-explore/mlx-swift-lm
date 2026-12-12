@@ -2950,6 +2950,8 @@ public func generateTokens(
 ///   - blockSize: total tokens per round (`blockSize - 1` drafted plus the
 ///     bonus from the previous verify). Mirrors mlx-vlm's
 ///     `draft_block_size`. Default 4 matches mlx-vlm's example configs.
+///   - blockSizing: whether every round verifies `blockSize` tokens, or the block expected to
+///     emit tokens fastest, up to `blockSize`.
 ///   - components: optional behavioral components, e.g. a custom ``LogitProcessor``
 ///   - wiredMemoryTicket: optional wired memory ticket.
 ///   - tools: Optional tool schemas used to parse arguments and authorize function names.
@@ -2962,6 +2964,7 @@ public func generate(
     context: ModelContext,
     mtpDrafter: any MTPDrafterModel,
     blockSize: Int = 4,
+    blockSizing: MTPBlockSizing = .fixed,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil
@@ -2976,6 +2979,7 @@ public func generate(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
+        blockSizing: blockSizing,
         components: components
     )
     let (stream, _) = generateLoopTask(
@@ -3019,6 +3023,7 @@ public func generateTokens(
     context: ModelContext,
     mtpDrafter: any MTPDrafterModel,
     blockSize: Int = 4,
+    blockSizing: MTPBlockSizing = .fixed,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> AsyncStream<TokenGeneration> {
@@ -3029,6 +3034,7 @@ public func generateTokens(
         mainCache: cache,
         parameters: parameters,
         blockSize: blockSize,
+        blockSizing: blockSizing,
         components: components
     )
     let (stream, _) = generateLoopTask(
