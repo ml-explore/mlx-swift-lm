@@ -189,6 +189,51 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         func invalid(_ message: String) -> ModelFactoryError {
             .invalidConfiguration("qwen4_exp: \(message)")
         }
+        // A zero or negative size reaches a division or an array shape and stops the process.
+        let positive = [
+            ("hidden_size", args.hiddenSize), ("num_attention_heads", args.attentionHeads),
+            ("num_key_value_heads", args.kvHeads), ("head_dim", args.headDim),
+            ("vocab_size", args.vocabularySize), ("num_experts", args.numExperts),
+            ("linear_num_key_heads", args.linearNumKeyHeads),
+            ("linear_num_value_heads", args.linearNumValueHeads),
+            ("linear_conv_kernel_dim", args.linearConvKernelDim), ("hc_count", args.hcCount),
+            ("indexer_head_dim", args.indexerHeadDim),
+            ("ple_conv_kernel_size", args.pleConvKernelSize),
+        ]
+        for (name, value) in positive where value <= 0 {
+            throw invalid("\(name) must be positive, got \(value)")
+        }
+        let nonNegative = [
+            ("moe_intermediate_size", args.moeIntermediateSize),
+            ("shared_expert_intermediate_size", args.sharedExpertIntermediateSize),
+            ("linear_key_head_dim", args.linearKeyHeadDim),
+            ("linear_value_head_dim", args.linearValueHeadDim), ("hc_lowrank", args.hcLowrank),
+            ("indexer_n_heads", args.indexerHeads),
+        ]
+        for (name, value) in nonNegative where value < 0 {
+            throw invalid("\(name) must not be negative, got \(value)")
+        }
+        guard args.attentionHeads % args.kvHeads == 0 else {
+            throw invalid(
+                "num_attention_heads \(args.attentionHeads) is not a multiple of "
+                    + "num_key_value_heads \(args.kvHeads)")
+        }
+        guard args.linearNumValueHeads % args.linearNumKeyHeads == 0 else {
+            throw invalid(
+                "linear_num_value_heads \(args.linearNumValueHeads) is not a multiple of "
+                    + "linear_num_key_heads \(args.linearNumKeyHeads)")
+        }
+        guard (1 ... args.numExperts).contains(args.numExpertsPerTok) else {
+            throw invalid(
+                "num_experts_per_tok must be in 1...\(args.numExperts), got \(args.numExpertsPerTok)"
+            )
+        }
+        let rotaryDim = Int(Float(args.headDim) * args.partialRotaryFactor)
+        guard rotaryDim > 0, rotaryDim.isMultiple(of: 2) else {
+            throw invalid(
+                "head_dim times partial_rotary_factor must be a positive even number, got \(rotaryDim)"
+            )
+        }
         guard args.layerTypes.count == args.hiddenLayers else {
             throw invalid(
                 "layer_types has \(args.layerTypes.count) entries for \(args.hiddenLayers) layers")
