@@ -128,7 +128,10 @@ public struct GenerationComponents: Sendable {
     ///
     /// Suppression runs last so that no processor composed before it can
     /// reintroduce a masked id -- for multimodal placeholder tokens, emitting
-    /// one is never valid output.
+    /// one is never valid output. With a custom processor it also runs first,
+    /// so that processors that measure the distribution, such as top-n-sigma,
+    /// see only tokens that can be emitted. The built-in penalties change each
+    /// token on its own and need no first pass.
     public func logitProcessor(
         parameters: GenerateParameters, model: any LanguageModel
     ) -> LogitProcessor? {
@@ -137,6 +140,9 @@ public struct GenerationComponents: Sendable {
             return base
         }
         guard let base else { return suppressor }
-        return ChainedLogitProcessor(processors: [base, suppressor])
+        if logitProcessorFactory == nil {
+            return ChainedLogitProcessor(processors: [base, suppressor])
+        }
+        return ChainedLogitProcessor(processors: [suppressor, base, suppressor])
     }
 }
