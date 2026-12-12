@@ -126,6 +126,17 @@ final class LogitSamplersTests: XCTestCase {
         XCTAssertEqual(assigned.history.tokens, [1, 2, 3, 1, 2, 3])
     }
 
+    /// A step that sampled nothing adds no token; reading it used to trap in `process`.
+    func testAnEmptySampledTokenAddsNothingToTheHistory() throws {
+        var dry = try XCTUnwrap(
+            DRYProcessor(.init(multiplier: 0.5), contextSize: 100, breakerTokens: []))
+        dry.prompt(MLXArray([1, 2].map(Int32.init)))
+        dry.didSample(token: MLXArray([Int32]()))
+        dry.didSample(token: MLXArray([Int32(3)]))
+        _ = dry.process(logits: MLX.zeros([1, 6]))
+        XCTAssertEqual(dry.history.tokens, [1, 2, 3])
+    }
+
     /// Speculative decoding processes only copies; each copy reads the original's tokens once,
     /// so the tokens still to read stay bounded however long the generation runs.
     func testCopiesReadTheOriginalsSampledTokens() throws {

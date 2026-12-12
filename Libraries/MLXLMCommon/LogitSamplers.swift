@@ -277,7 +277,7 @@ public struct DRYProcessor: LogitProcessor {
 
         /// Reads back the sampled tokens and keeps the last `window` tokens.
         func read(window: Int) {
-            for token in unread {
+            for token in unread where token.size > 0 {
                 tokens.append(Int(token.asType(.int32).reshaped(-1)[0].item(Int32.self)))
             }
             unread = []
