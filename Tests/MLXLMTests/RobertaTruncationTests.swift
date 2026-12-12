@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import Testing
 
 @testable import MLXEmbedders
@@ -26,6 +27,29 @@ struct RobertaTruncationTests {
             """
         return BertModel(
             try JSONDecoder().decode(BertConfiguration.self, from: Data(json.utf8)))
+    }
+
+    @Test
+    func aBatchWithoutRowsLongerThanTheTableIsCutLikeAnyOther() throws {
+        let hidden = try makeModel()(
+            MLXArray.zeros([0, 12], dtype: .int32), positionIds: nil, tokenTypeIds: nil,
+            attentionMask: nil
+        ).hiddenStates!
+        #expect(hidden.shape == [0, 8, 32])
+    }
+
+    @Test
+    func aTableWithNoPositionAfterThePaddingTokenIsRefused() {
+        let json = """
+            {
+              "model_type": "roberta", "hidden_size": 32, "num_attention_heads": 4,
+              "intermediate_size": 64, "num_hidden_layers": 1, "type_vocab_size": 1,
+              "vocab_size": 50, "max_position_embeddings": 10, "pad_token_id": 9
+            }
+            """
+        #expect(throws: ModelFactoryError.self) {
+            try JSONDecoder().decode(BertConfiguration.self, from: Data(json.utf8))
+        }
     }
 
     @Test

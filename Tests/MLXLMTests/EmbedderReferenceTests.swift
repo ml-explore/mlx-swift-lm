@@ -72,6 +72,19 @@ struct EmbedderReferenceTests {
         #expect(values(pooled) == [0, 0])
     }
 
+    /// An encoder returns NaN for a row whose every position is masked.
+    @Test
+    func meanPoolingOfAMaskedRowIgnoresItsHiddenStates() {
+        let pooled = Pooling(strategy: .mean)(
+            output([.nan, .nan, 6, 8], width: 2),
+            mask: MLXArray([Int32(0), 1]).reshaped(1, 2))
+        #expect(values(pooled) == [6, 8])
+        let empty = Pooling(strategy: .mean)(
+            output([.nan, .nan, .nan, .nan], width: 2),
+            mask: MLXArray([Int32(0), 0]).reshaped(1, 2))
+        #expect(values(empty) == [0, 0])
+    }
+
     @Test
     func meanPoolingAcceptsABooleanMask() {
         let pooled = Pooling(strategy: .mean)(

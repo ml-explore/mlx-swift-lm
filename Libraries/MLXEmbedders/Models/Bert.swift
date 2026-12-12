@@ -1,6 +1,7 @@
 // Copyright © 2024 Apple Inc.
 
 import MLX
+import MLXLMCommon
 import MLXNN
 
 // MARK: - Bert Embedding
@@ -535,7 +536,9 @@ private func fittedPaddingAwareInputs(
     let isToken = inputs .!= padTokenID
     let kept = isToken .&& (MLX.cumsum(isToken.asType(.int32), axis: 1) .<= limit)
     let columns = MLXArray(Int32(1) ... Int32(inputs.dim(1)))
-    let usedWidth = (kept.asType(.int32) * columns).max().item(Int.self)
+    // A batch without rows has no maximum to take.
+    let usedWidth =
+        inputs.dim(0) > 0 ? (kept.asType(.int32) * columns).max().item(Int.self) : 0
     var inputs = inputs
     var attentionMask = attentionMask
     var readTokens: MLXArray?
@@ -863,6 +866,14 @@ public struct BertConfiguration: Decodable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .numLabels)
             ?? max((idToLabel.keys.max() ?? -1) + 1, 1)
         padTokenID = try container.decodeIfPresent(Int.self, forKey: .padTokenID) ?? 0
+        // Padding-aware positions start after the padding token's, so a table that ends there
+        // has no position left for a token.
+        let paddingAware = modelType == "roberta" || modelType == "xlm-roberta"
+        if paddingAware, maxPositionEmbeddings > 0, maxPositionEmbeddings - padTokenID - 1 <= 0 {
+            throw ModelFactoryError.invalidConfiguration(
+                "max_position_embeddings \(maxPositionEmbeddings) leaves no position after "
+                    + "pad_token_id \(padTokenID)")
+        }
 
         // Switch decoding logic based on model type
         if modelType == "distilbert" {

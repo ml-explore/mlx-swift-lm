@@ -198,7 +198,13 @@ open class Pooling: Module {
             // of dividing zero by zero.
             let weights = sum(mask, axis: -1, keepDims: true)
             let counts = which(weights .== 0, MLXArray(1).asType(weights.dtype), weights)
-            return sum(hiddenStates * mask.expandedDimensions(axes: [-1]), axis: 1) / counts
+            // An encoder returns NaN for a row it could attend to nothing in, and NaN times a
+            // zero weight is still NaN.
+            let rowWeights = mask.expandedDimensions(axes: [-1])
+            let weighted = which(
+                rowWeights .!= 0, hiddenStates * rowWeights,
+                MLXArray(0).asType(hiddenStates.dtype))
+            return sum(weighted, axis: 1) / counts
         case .max:
             // Padding must not win the maximum, even where every token is negative.
             let hiddenStates = inputs.hiddenStates!
