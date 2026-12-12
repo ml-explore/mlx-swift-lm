@@ -232,6 +232,43 @@ struct PEFTAdapterTests {
         #expect(!(model.model.layers[1].qProj is LoRALinear))
     }
 
+    /// A rank of zero gave an infinite scale, and a negative or oversized one stopped the process
+    /// when the layers were built.
+    @Test(arguments: ["0", "-1", "8", "1099511627776"])
+    func aRankTheWeightsDoNotHoldIsRejected(rank: String) throws {
+        let json = """
+            {"peft_type": "LORA", "r": \(rank), "lora_alpha": 8, "target_modules": ["q_proj"]}
+            """
+        let directory = try adapterDirectory(config: json)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    /// `Module.update` indexes the layers with the number in the key.
+    @Test
+    func aNegativeLayerIndexIsRejected() throws {
+        let directory = try adapterDirectory(config: config(), layers: [-1])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(throws: ModelAdapterError.self) {
+            try LoRAContainer.fromPEFT(directory: directory)
+        }
+    }
+
+    @Test
+    func aNegativeLayerLimitAdaptsNothing() throws {
+        let directory = try adapterDirectory(config: config(), layers: [0, 1])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = TwoLayerModel()
+
+        let adapter = try LoRAContainer.fromPEFT(directory: directory, numLayers: -1)
+        try adapter.load(into: model)
+
+        #expect(!(model.model.layers[0].qProj is LoRALinear))
+        #expect(!(model.model.layers[1].qProj is LoRALinear))
+    }
+
     @Test
     func layerLimitLoadsOnlyTheLastLayers() throws {
         let directory = try adapterDirectory(config: config(), layers: [0, 1])

@@ -154,6 +154,10 @@ extension LoRAContainer {
             throw ModelAdapterError.unsupportedAdapterType(
                 "PEFT LORA with use_dora=true")
         }
+        // A rank of zero divides the scale by zero, and a negative one is no matrix shape.
+        guard peft.r > 0 else {
+            throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with r=\(peft.r)")
+        }
         // One rank and scale apply to every adapted layer.
         if peft.rankPattern.values.contains(where: { $0 != peft.r })
             || peft.alphaPattern.values.contains(where: { $0 != peft.loraAlpha })
@@ -190,10 +194,11 @@ extension LoRAContainer {
         if peft.bias != "none", raw.keys.contains(where: { $0.hasSuffix(".bias") }) {
             throw ModelAdapterError.unsupportedAdapterType("PEFT LORA with bias=\(peft.bias)")
         }
-        let (renamed, keys) = try renamePEFTWeights(raw, targetModules: peft.targetModules)
+        let (renamed, keys) = try renamePEFTWeights(
+            raw, targetModules: peft.targetModules, rank: peft.r)
 
         let configuration = LoRAConfiguration(
-            numLayers: numLayers,
+            numLayers: max(numLayers, 0),
             fineTuneType: .lora,
             loraParameters: LoRAConfiguration.LoRAParameters(
                 rank: peft.r, scale: peft.scale, dropout: peft.loraDropout, keys: keys))
@@ -206,7 +211,7 @@ extension LoRAContainer {
     /// PEFT key → MLX key transformation, plus tensor transposition.
     /// Returns (renamed_weights, mlx_target_keys).
     private static func renamePEFTWeights(
-        _ raw: [String: MLXArray], targetModules: [String]
+        _ raw: [String: MLXArray], targetModules: [String], rank: Int
     ) throws -> ([String: MLXArray], [String]) {
         var renamed: [String: MLXArray] = [:]
         var seenTargetKeys = Set<String>()
@@ -242,7 +247,20 @@ extension LoRAContainer {
                 continue
             }
 
+            // The layers are built with the configured rank before the weights are checked
+            // against them, so a rank the file does not hold must not get that far.
+            guard tensor.ndim == 2, tensor.dim(mlxParam == ".lora_a" ? 0 : 1) == rank else {
+                throw ModelAdapterError.unsupportedAdapterType(
+                    "PEFT LORA weight \(key) of shape \(tensor.shape) for r=\(rank)")
+            }
             let modulePath = String(k.dropLast(suffix.count))
+            // `Module.update` indexes the layers with this number.
+            let parts = modulePath.split(separator: ".")
+            if zip(parts, parts.dropFirst()).contains(where: {
+                $0 == "layers" && (Int($1) ?? 0) < 0
+            }) {
+                throw ModelAdapterError.unsupportedAdapterType("PEFT LORA weight \(key)")
+            }
             // Track which path the LoRA layer needs to live at (e.g.
             // "encoder.layers.0.self_attn.o_proj"). LoRAContainer's
             // `keys` filter walks each `loraLayers` entry and matches against

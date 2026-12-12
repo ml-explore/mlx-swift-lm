@@ -141,7 +141,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
@@ -189,12 +189,13 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
         let loadable = adapterParameters(
-            parameters, excluding: lora.loraLayers.dropLast(configuration.numLayers), of: model)
+            parameters, excluding: lora.loraLayers.dropLast(max(configuration.numLayers, 0)),
+            of: model)
         let replaced = originals(of: adapters)
         apply(adapters, to: model)
 
@@ -230,7 +231,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         }
 
         try load(into: model)
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.fused() },
@@ -245,7 +246,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             return  // Don't throw an error because nothing was likely applied before
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.reverted() },
