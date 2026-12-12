@@ -91,6 +91,33 @@ struct GrammarInputLimitTests {
         }
     }
 
+    /// xgrammar's regex converter recurses once per group; 20,000 of them overflowed even the
+    /// compile thread's stack.
+    @Test(arguments: ["(", "(?:", "(a|"])
+    func deeplyNestedPatternThrows(group: String) throws {
+        let tokenizer = try makeTokenizer()
+        let depth = 20_000
+        let pattern =
+            String(repeating: group, count: depth) + "a" + String(repeating: ")", count: depth)
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(
+                tokenizer: tokenizer, jsonSchema: #"{"type":"string","pattern":"\#(pattern)"}"#)
+        }
+        // A pattern people write still compiles.
+        _ = try GrammarConstraint(
+            tokenizer: tokenizer, jsonSchema: #"{"type":"string","pattern":"((a|b)(c)){2,3}"}"#)
+    }
+
+    /// A bound of 2^32 + 1 wrapped to 1, so the pattern accepted a single "a".
+    @Test(arguments: ["a{4294967297}", "a{4294967296}", "a{1,4294967297}", "a{2147483648,}"])
+    func repetitionBoundThatWrapsThrows(pattern: String) throws {
+        let tokenizer = try makeTokenizer()
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(
+                tokenizer: tokenizer, jsonSchema: #"{"type":"string","pattern":"\#(pattern)"}"#)
+        }
+    }
+
     @Test
     func repetitionBoundBeyondInt32Throws() throws {
         let tokenizer = try makeTokenizer()
