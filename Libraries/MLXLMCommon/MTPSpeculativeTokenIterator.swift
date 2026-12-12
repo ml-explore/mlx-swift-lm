@@ -992,7 +992,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             lengths: mainCacheStorage.emittedLength(forLeaf:))
         {
             switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-            mainState = nil
         }
         let modelLogits = result.logits[0..., -1, 0...]
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
