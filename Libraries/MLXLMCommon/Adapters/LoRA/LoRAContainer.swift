@@ -141,7 +141,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
@@ -179,23 +179,44 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     /// training or evaluation mode. Models placed in a ``ModelContext`` are in
     /// evaluation mode by default.
     ///
+    /// Adapter weights for layers before the last `numLayers` are not loaded.
+    ///
     /// - Throws: ``ModelAdapterError/unsupportedLayer(key:type:)`` if a targeted layer is a
-    ///   `Linear` subclass the adapters cannot reproduce. The model is unchanged in that case.
+    ///   `Linear` subclass the adapters cannot reproduce, or an `UpdateError` if a weight has no
+    ///   place in the model or the wrong shape. The model is unchanged when this throws.
     public func load(into model: LanguageModel) throws {
         guard let lora = model as? LoRAModel else {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
+        let loadable = adapterParameters(
+            parameters, excluding: lora.loraLayers.dropLast(max(configuration.numLayers, 0)),
+            of: model)
+        let replaced = originals(of: adapters)
         apply(adapters, to: model)
 
-        try model.update(
-            parameters: parameters,
-            verify: .noUnusedKeys
-        )
+        do {
+            // `update` pairs array entries with zip, so weights for layers past the end of the
+            // model would be dropped without an error.
+            let held = Set(model.parameters().flattened().map(\.0))
+            let unplaced = loadable.flattened().map(\.0).filter { !held.contains($0) }
+            guard unplaced.isEmpty else {
+                throw UpdateError.unhandledKeys(
+                    path: [], modules: [String(describing: type(of: model))],
+                    keys: unplaced.sorted())
+            }
+            try model.update(
+                parameters: loadable,
+                verify: [.noUnusedKeys, .shapeMismatch]
+            )
+        } catch {
+            apply(replaced, to: model)
+            throw error
+        }
     }
 
     /// Permanently fuses the adapter weights into the model's base layers.
@@ -210,7 +231,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         }
 
         try load(into: model)
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.fused() },
@@ -225,7 +246,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             return  // Don't throw an error because nothing was likely applied before
         }
 
-        let layers = lora.loraLayers.suffix(configuration.numLayers)
+        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.reverted() },
@@ -277,6 +298,27 @@ private func replacements<T>(
         }
         return children.isEmpty ? nil : (layer, children)
     }
+}
+
+/// The children that `replacements` replace, to put back when loading fails.
+private func originals(of replacements: LayerReplacements) -> LayerReplacements {
+    replacements.map { layer, children in
+        let current = Dictionary(layer.namedModules(), uniquingKeysWith: { first, _ in first })
+        return (layer, children.compactMap { key, _ in current[key].map { (key, $0) } })
+    }
+}
+
+/// `parameters` without the weights under `layers`, which get no adapters.
+private func adapterParameters(
+    _ parameters: ModuleParameters, excluding layers: some Collection<Module>, of model: Module
+) -> ModuleParameters {
+    guard !layers.isEmpty else { return parameters }
+    let excluded = Set(layers.map(ObjectIdentifier.init))
+    let prefixes = model.namedModules().compactMap { path, module in
+        excluded.contains(ObjectIdentifier(module)) ? path + "." : nil
+    }
+    return .unflattened(
+        parameters.flattened().filter { key, _ in !prefixes.contains { key.hasPrefix($0) } })
 }
 
 /// Applies `replacements` to the model's layers.
