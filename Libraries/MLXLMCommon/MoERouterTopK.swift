@@ -148,7 +148,7 @@ func chainRouterTopK(
     _ gates: MLXArray, k: Int, normalize: Bool
 ) -> (indices: MLXArray, scores: MLXArray) {
     let kth = gates.dim(-1) - k
-    let inds = MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, (kth)...]
+    let inds = stopGradient(MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, (kth)...])
     var scores = MLX.takeAlong(gates, inds, axis: -1)
     if normalize {
         scores = scores / scores.sum(axis: -1, keepDims: true)
@@ -156,12 +156,13 @@ func chainRouterTopK(
     return (inds, scores)
 }
 
-/// Selects experts using the fused kernel for a single decode row and the
-/// reference chain for prefill, batched decode, or unsupported expert counts.
+/// Selects experts using the fused kernel for a single decode row when
+/// `useFusedKernel` is `true`, and the differentiable reference chain for
+/// training, prefill, batched decode, or unsupported expert counts.
 package func moeRouterTopK(
-    _ gates: MLXArray, k: Int, normalize: Bool
+    _ gates: MLXArray, k: Int, normalize: Bool, useFusedKernel: Bool = true
 ) -> (indices: MLXArray, scores: MLXArray) {
-    if supportsFusedRouterTopK(gates, k: k) {
+    if useFusedKernel && supportsFusedRouterTopK(gates, k: k) {
         return fusedRouterTopK(gates, k: k, normalize: normalize)
     }
     return chainRouterTopK(gates, k: k, normalize: normalize)

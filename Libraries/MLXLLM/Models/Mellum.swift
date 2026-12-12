@@ -109,7 +109,8 @@ final class MellumSparseMoeBlock: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let probabilities = MLX.softmax(gate(x), axis: -1, precise: true)
-        let (indices, scores) = moeRouterTopK(probabilities, k: topK, normalize: normTopkProb)
+        let (indices, scores) = moeRouterTopK(
+            probabilities, k: topK, normalize: normTopkProb, useFusedKernel: !training)
 
         let tokens = x.size / x.dim(-1)
         return switchMLP.callAndWeightedReduce(

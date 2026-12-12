@@ -288,6 +288,156 @@ final class Gemma4MoEFastPathTests: XCTestCase {
         }
     }
 
+    func testQuantizedGemma4MoELoRABackwardFlowsThroughDirectExpertReduction() throws {
+        MLXRandom.seed(53)
+
+        let model = Gemma4TextModel(try llmMoEConfig())
+        model.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+        quantize(model: model, groupSize: 32, bits: 4)
+        eval(model)
+
+        _ = try LoRAContainer.from(
+            model: model,
+            configuration: .init(
+                numLayers: 2,
+                loraParameters: .init(
+                    rank: 4, scale: 1.0, keys: ["self_attn.q_proj", "mlp.gate_proj"])))
+
+        // Initialize lora_b non-zero so gradients flow into both lora_a and lora_b
+        // on the first step across both layers (passing through layer 1's frozen MoE).
+        let updatedParams = model.trainableParameters().mapValues { value in
+            MLXRandom.normal(value.shape).asType(value.dtype) * 0.05
+        }
+        model.update(parameters: updatedParams)
+        model.train(true)
+        eval(model)
+
+        let seqLen = 16
+        let tokens = MLXArray((0 ..< seqLen).map { Int32($0 % 32) }).reshaped(1, seqLen)
+        let targets = MLXArray((1 ... seqLen).map { Int32($0 % 32) }).reshaped(1, seqLen)
+
+        // Confirm the frozen MoE layers actually take the weightedExpertUnsort path.
+        let probeX = MLXRandom.normal([seqLen, 64]).asType(.bfloat16)
+        let probeIdx = MLXArray((0 ..< seqLen * 8).map { UInt32($0 % 8) }).reshaped(seqLen, 8)
+        let probeW = MLXArray.ones([seqLen, 8]).asType(.bfloat16) / 8
+        let switchGLUs = model.modules().compactMap { $0 as? SwitchGLU }
+        XCTAssertEqual(switchGLUs.count, 2)
+        for switchGLU in switchGLUs {
+            XCTAssertTrue(
+                switchGLU.supportsDirectWeightedReduction(probeX, probeIdx, weights: probeW))
+        }
+
+        let lossAndGrad = valueAndGrad(model: model) {
+            (model: Gemma4TextModel, inputs: [MLXArray]) in
+            let logits = model(inputs[0], cache: nil).asType(.float32)
+            let loss = crossEntropy(logits: logits, targets: inputs[1], reduction: .mean)
+            return [loss]
+        }
+
+        // Verify both multi-token prefill (weightedExpertUnsort) and single-row [1, 1]
+        // (fusedRouterTopK, reachable from 2-token LoRA samples in tail batches).
+        for (inputSeq, targetSeq) in [
+            (tokens, targets),
+            (MLXArray([Int32(3)]).reshaped(1, 1), MLXArray([Int32(7)]).reshaped(1, 1)),
+        ] {
+            let (lossValues, gradients) = lossAndGrad(model, [inputSeq, targetSeq])
+            eval(lossValues, gradients)
+
+            let lossScalar = lossValues[0].item(Float.self)
+            XCTAssertTrue(lossScalar.isFinite, "LoRA loss must be finite, got \(lossScalar)")
+
+            let flatGrads = gradients.flattened()
+            XCTAssertEqual(flatGrads.count, 8, "expected lora_a/lora_b grads for 2 keys x 2 layers")
+            for (key, grad) in flatGrads {
+                let maxAbs = abs(grad.asType(.float32)).max().item(Float.self)
+                XCTAssertTrue(maxAbs.isFinite, "gradient for \(key) is not finite: \(maxAbs)")
+                // On a 1-token sequence, 1x1 self-attention softmax is identically 1.0,
+                // so q_proj has zero gradient by definition; all other adapters must be non-zero.
+                if inputSeq.dim(1) > 1 || !key.contains("self_attn.q_proj") {
+                    XCTAssertGreaterThan(maxAbs, 0, "gradient for \(key) vanished")
+                }
+            }
+        }
+    }
+
+    func testQuantizedVLMGemma4MoEBackwardMatchesLegacy() throws {
+        MLXRandom.seed(61)
+
+        let vlmCfg = try vlmMoEConfig()
+        let vlmRouter = Gemma4TextRouter(config: vlmCfg)
+        let vlmExperts = Gemma4TextExperts(config: vlmCfg)
+        vlmRouter.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+        vlmExperts.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
+        quantize(model: vlmRouter, groupSize: 32, bits: 4)
+        quantize(model: vlmExperts, groupSize: 32, bits: 4)
+        vlmRouter.freeze()
+        vlmExperts.freeze()
+        eval(vlmRouter, vlmExperts)
+
+        let rootSize = pow(Float(vlmCfg.hiddenSize), -0.5)
+        let topK = try XCTUnwrap(vlmCfg.topKExperts)
+
+        func legacyBlock(_ x: MLXArray) -> MLXArray {
+            let normed = MLXFast.rmsNorm(
+                x, weight: (vlmRouter.scale * rootSize).asType(x.dtype), eps: vlmCfg.rmsNormEps)
+            let scores = vlmRouter.proj(normed)
+            let idx = stopGradient(
+                MLX.argPartition(scores, kth: -topK, axis: -1)[
+                    .ellipsis, (-topK)...
+                ])
+            var weights = MLX.takeAlong(scores, idx, axis: -1)
+            weights = MLX.softmax(weights, axis: -1)
+            weights = weights * vlmRouter.perExpertScale[idx].asType(weights.dtype)
+            let batch = x.dim(0)
+            let length = x.dim(1)
+            let hidden = x.dim(2)
+            let flatX = x.reshaped(batch * length, hidden)
+            let flatIdx = idx.reshaped(batch * length, topK)
+            let flatW = weights.reshaped(batch * length, topK).asType(flatX.dtype)
+            return vlmExperts.switchGLU.callAndWeightedReduce(
+                flatX, flatIdx, weights: flatW, fuseSortedReduction: false
+            ).reshaped(batch, length, hidden)
+        }
+
+        // Prefill seqLen=16 hits weightedExpertUnsort even in eval mode; single-row seqLen=1
+        // in training mode bypasses fusedRouterTopK via useFusedKernel: !training.
+        for (length, isTraining) in [(16, false), (1, true)] {
+            vlmRouter.train(isTraining)
+            vlmExperts.train(isTraining)
+            let vlmInput = MLXRandom.normal([1, length, 64]).asType(.bfloat16)
+            let vlmProj = MLXRandom.normal([1, length, 64]).asType(.bfloat16)
+
+            // Confirm eligibility on actual router outputs rather than synthetic probes.
+            let (actualIdx, actualW) = vlmRouter(vlmInput)
+            let flatX = vlmInput.reshaped(length, 64)
+            let flatIdx = actualIdx.reshaped(length, topK)
+            let flatW = actualW.reshaped(length, topK).asType(.bfloat16)
+            XCTAssertEqual(
+                vlmExperts.switchGLU.supportsDirectWeightedReduction(
+                    flatX, flatIdx, weights: flatW),
+                length >= 8)
+
+            let (expectedLoss, expectedGrad) = valueAndGrad({ (inputs: [MLXArray]) in
+                [(legacyBlock(inputs[0]) * vlmProj).asType(.float32).sum()]
+            })([vlmInput])
+            let (actualLoss, actualGrad) = valueAndGrad({ (inputs: [MLXArray]) in
+                let (idx, weights) = vlmRouter(inputs[0])
+                let out = vlmExperts(inputs[0], topKIndices: idx, topKWeights: weights)
+                return [(out * vlmProj).asType(.float32).sum()]
+            })([vlmInput])
+            eval(expectedLoss, actualLoss, expectedGrad, actualGrad)
+
+            XCTAssertTrue(
+                allClose(actualLoss[0], expectedLoss[0], rtol: 0, atol: 0).item(Bool.self))
+            // Both router and 8-expert SwitchGLU branches accumulate bfloat16 gradients into
+            // inputs[0] (including GPU scatter_add), introducing small bfloat16 rounding noise.
+            XCTAssertTrue(
+                allClose(actualGrad[0], expectedGrad[0], rtol: 2e-2, atol: 1e-2).item(Bool.self))
+            let vlmMaxGrad = abs(actualGrad[0].asType(.float32)).max().item(Float.self)
+            XCTAssertTrue(vlmMaxGrad.isFinite && vlmMaxGrad > 0)
+        }
+    }
+
     /// Opt-in benchmark at exact Gemma 4 26B-A4B MoE dimensions
     /// (`hidden=2816, moe_intermediate=704, 128 experts, top_k=8`, 4-bit & 8-bit).
     func testGemma4_26B_A4B_MoEFastPathBenchmark() throws {
