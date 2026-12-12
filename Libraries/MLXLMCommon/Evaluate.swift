@@ -1963,6 +1963,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: state)
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         state = result.state
+        telemetry.recordPlainStep()
         let modelLogits = result.logits[0..., -1, 0...]
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
