@@ -366,6 +366,33 @@ final class ChatSessionCheckpointTests: XCTestCase {
         assertResumes(model, from: prefix, of: prompt)
     }
 
+    func testForkKeepsTheLongerPrefixUntilTheAppendsSaveAsMuchWork() async throws {
+        let instructions = String(repeating: "word ", count: 300)
+        let (session, model) = try makeSession(reply: "answer", instructions: instructions)
+        let document = String(repeating: "word ", count: 512)
+        let appendix = String(repeating: "word ", count: 300)
+        let first = try await respond(session, to: document)
+        let original = try await session.cacheStatus()
+        let prefix = try XCTUnwrap(original.checkpoint).tokens
+
+        let second = try await respond(session, to: appendix)
+        XCTAssertGreaterThanOrEqual(second.info.promptTokenCount, PrefillParameters.defaultStepSize)
+        let branch = await session.fork(history: [.user(document), .assistant(first.text)])
+        model.clearForwards()
+        let reply = try await respond(branch, to: "answer")
+        let prompt = try render([
+            ("system", instructions), ("user", document), ("assistant", first.text),
+            ("user", "answer"),
+        ])
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, prefix)
+        assertResumes(model, from: prefix, of: prompt)
+
+        let third = try await respond(session, to: appendix)
+        let extended = try await session.cacheStatus()
+        XCTAssertEqual(extended.checkpoint?.tokens, third.info.totalPromptTokenCount)
+        XCTAssertEqual(extended.checkpoint?.memory, original.checkpoint?.memory)
+    }
+
     func testDroppedReasoningResumesBeforeTheLastPromptToken() async throws {
         let (session, model) = try makeSession(reply: "<think>\nreason\n</think>\n\nanswer")
         let first = try await respond(session, to: firstQuestion)

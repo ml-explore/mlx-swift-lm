@@ -254,6 +254,15 @@ public final class ChatSession {
                     preamble: preamble.map(copy), turn: turn.map(copy), step: step.map(copy))
             }
 
+            /// Move the turn checkpoint only when a later fork saves at least as many
+            /// tokens as an earlier fork would have to replay from the preamble.
+            func shouldCheckpointAppend(_ count: Int, promptLength: Int) -> Bool {
+                guard count >= PrefillParameters.defaultStepSize else { return false }
+                guard let turn else { return true }
+                let replay = turn.tokens.count - (preamble?.tokens.count ?? 0)
+                return promptLength - turn.tokens.count >= replay
+            }
+
             /// The longest checkpoint that `tokens` starts with.
             func longest(prefixing tokens: [Int]) -> Checkpoint? {
                 all.filter { tokens.starts(with: $0.tokens) }.max {
@@ -1987,9 +1996,10 @@ public final class ChatSession {
                             if canCheckpoint, templateMessages.last?.role == .user,
                                 decision.reusesCachedPrefix, !decision.rewinds
                             {
-                                checkpointAfterPrefill =
-                                    input.text.cacheSequenceLength
-                                    >= PrefillParameters.defaultStepSize
+                                checkpointAfterPrefill = currentConversation.checkpoints
+                                    .shouldCheckpointAppend(
+                                        input.text.cacheSequenceLength,
+                                        promptLength: currentConversation.cachedTokens.count)
                             } else if canCheckpoint, let answering = templateMessages.last?.role,
                                 answering == .user || answering == .tool
                             {
