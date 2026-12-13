@@ -598,8 +598,6 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         let model = try makeModel()
         let probe = ProbeLinear(2048, 32)
         model.update(modules: ModuleChildren.unflattened([("projector.layers", probe as Module)]))
-        // Materialize the random weights first: built lazily inside the forward while other
-        // suites run, they came back NaN in some full-suite runs.
         eval(model)
 
         let lmInput = try await processor.prepare(input: UserInput(prompt: "document parsing."))
