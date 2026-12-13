@@ -1645,6 +1645,7 @@ public final class ChatSession {
                         // the role of the message whose reply follows that checkpoint.
                         var checkpointPosition: Int?
                         var checkpointAnswers = Chat.Message.Role.user
+                        var checkpointAfterPrefill = false
                         // Where it pauses after the instructions and the tools, in `input`.
                         var preambleCheckpointPosition: Int?
                         pendingMessages.removeAll()
@@ -1981,16 +1982,18 @@ public final class ChatSession {
                                 && draftKVCache == nil && input.text.mask == nil
                                 && kvCache.needsCheckpoint
 
-                            // A user turn keeps its checkpoint until a prompt rewrites the turn.
-                            // Every tool step moves the step checkpoint, because the next step
-                            // rewrites the call this one makes. Both sit before prefilled
-                            // reasoning and the final prompt token.
-                            if let answering = templateMessages.last?.role,
-                                answering == .tool
-                                    || (answering == .user
-                                        && (!decision.reusesCachedPrefix || decision.rewinds)),
-                                canCheckpoint
+                            // A fork past a long append can reuse the whole prompt. Take the
+                            // checkpoint after prefill so its chunk boundaries stay the same.
+                            if canCheckpoint, templateMessages.last?.role == .user,
+                                decision.reusesCachedPrefix, !decision.rewinds
                             {
+                                checkpointAfterPrefill =
+                                    input.text.cacheSequenceLength
+                                    >= PrefillParameters.defaultStepSize
+                            } else if canCheckpoint, let answering = templateMessages.last?.role,
+                                answering == .user || answering == .tool
+                            {
+                                // A rewrite can drop prefilled reasoning or change a tool call.
                                 let prefilledReasoning = modelConfiguration.reasoningConfig?
                                     .prefilledBlock(
                                         endingPrompt: promptTokenIds, tokenizer: tokenizer)
@@ -2097,6 +2100,14 @@ public final class ChatSession {
                                     .compactMap { $0 })
                             lmState = iterator.state
                             if let tokens = conversation?.cachedTokens {
+                                if checkpointAfterPrefill,
+                                    kvCache.processedTokenCount == tokens.count,
+                                    let cache = kvCache.checkpoint()
+                                {
+                                    let prefill = PrefillCheckpoint(cache: cache, state: lmState)
+                                    conversation?.checkpoints.record(
+                                        .init(tokens: tokens, prefill: prefill), answering: .user)
+                                }
                                 let preambleLength = preambleCheckpointPosition.map {
                                     cachedPromptTokenCount + $0
                                 }

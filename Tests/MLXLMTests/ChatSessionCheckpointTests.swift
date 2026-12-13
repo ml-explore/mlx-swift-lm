@@ -343,6 +343,29 @@ final class ChatSessionCheckpointTests: XCTestCase {
         assertResumes(model, from: prefix, of: prompt)
     }
 
+    func testForkResumesAfterALongUserMessageAppendedOnTheSecondTurn() async throws {
+        let (session, model) = try makeSession(reply: "answer")
+        let first = try await respond(session, to: firstQuestion)
+        let original = try await session.cacheStatus()
+        let document = String(repeating: "word ", count: PrefillParameters.defaultStepSize)
+        let second = try await respond(session, to: document)
+        XCTAssertGreaterThan(second.info.cachedPromptTokenCount, 0)
+        let shared = [("user", firstQuestion), ("assistant", first.text), ("user", document)]
+        let prefix = try render(shared).count
+        _ = try await respond(session, to: firstQuestion)
+        let extended = try await session.cacheStatus()
+        XCTAssertEqual(extended.checkpoint?.memory, original.checkpoint?.memory)
+
+        let branch = await session.fork(history: [
+            .user(firstQuestion), .assistant(first.text), .user(document), .assistant(second.text),
+        ])
+        model.clearForwards()
+        let reply = try await respond(branch, to: "answer")
+        let prompt = try render(shared + [("assistant", second.text), ("user", "answer")])
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, prefix)
+        assertResumes(model, from: prefix, of: prompt)
+    }
+
     func testDroppedReasoningResumesBeforeTheLastPromptToken() async throws {
         let (session, model) = try makeSession(reply: "<think>\nreason\n</think>\n\nanswer")
         let first = try await respond(session, to: firstQuestion)
