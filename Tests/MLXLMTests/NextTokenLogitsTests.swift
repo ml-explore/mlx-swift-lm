@@ -96,6 +96,60 @@ final class NextTokenLogitsTests: XCTestCase {
         }
     }
 
+    func testGemma4RunsTheLastTokenAloneWithTheSameLogitsAndCache() throws {
+        let configuration = Data(
+            """
+            {"model_type":"gemma4_text","hidden_size":64,"num_hidden_layers":4,
+             "intermediate_size":128,"num_attention_heads":2,"head_dim":32,"global_head_dim":32,
+             "num_key_value_heads":1,"num_kv_shared_layers":2,"hidden_size_per_layer_input":8,
+             "vocab_size":256,"vocab_size_per_layer_input":256,"sliding_window":8,
+             "layer_types":["sliding_attention","full_attention","sliding_attention",
+              "full_attention"]}
+            """.utf8)
+        let decoder = JSONDecoder()
+        MLXRandom.seed(17)
+        let models: [Module & LanguageModel] = [
+            Gemma4TextModel(try decoder.decode(Gemma4TextConfiguration.self, from: configuration)),
+            Gemma4Model(try decoder.decode(Gemma4Configuration.self, from: configuration)),
+        ]
+        func maxAbsDiff(_ a: MLXArray, _ b: MLXArray) -> Float {
+            abs(a - b).max().item(Float.self)
+        }
+        for model in models {
+            eval(model)
+            // Shorter than, equal to and longer than the sliding window, on an empty and a
+            // warm cache.
+            for prefix in [0, 6] {
+                for length in [5, 8, 13] {
+                    let message = "\(type(of: model)) prefix=\(prefix) length=\(length)"
+                    let expectedCache = try model.newCache(parameters: nil)
+                    let actualCache = try model.newCache(parameters: nil)
+                    for cache in [expectedCache, actualCache] where prefix > 0 {
+                        eval(model(input(prefix), cache: cache, state: nil).logits)
+                    }
+                    let text = input(length)
+                    let expected = model(text, cache: expectedCache, state: nil).logits
+                    let actual = model.nextTokenLogits(text, cache: actualCache, state: nil).logits
+                    XCTAssertEqual(actual.dim(1), 1, message)
+                    XCTAssertLessThanOrEqual(
+                        maxAbsDiff(actual[0..., -1, 0...], expected[0..., -1, 0...]),
+                        MatmulPrecision.splitTolerance, message)
+                    XCTAssertEqual(actualCache.map(\.offset), expectedCache.map(\.offset), message)
+                    // A longer prompt leaves the sliding cache in another layout, so compare
+                    // the next step through each cache.
+                    XCTAssertLessThanOrEqual(
+                        maxAbsDiff(
+                            model(input(1), cache: actualCache, state: nil).logits,
+                            model(input(1), cache: expectedCache, state: nil).logits),
+                        MatmulPrecision.splitTolerance, message)
+                }
+            }
+            // Without a cache every row is projected as before.
+            XCTAssertEqual(
+                model.nextTokenLogits(input(13), cache: nil, state: nil).logits.dim(1), 13)
+        }
+    }
+
     func testUnquantizedAndBatchedForwardsKeepAllRows() throws {
         for (tied, bits, batch) in [
             (true, nil, 1), (false, nil, 1), (true, Optional(2), 1), (true, Optional(4), 2),
