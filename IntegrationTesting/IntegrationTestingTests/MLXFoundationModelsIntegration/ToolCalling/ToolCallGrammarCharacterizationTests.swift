@@ -36,7 +36,7 @@ private struct CharacterizationFlashlightArguments {
 /// recording a token-level trace while pinning valid parsing as the stable
 /// invariant.
 ///
-/// Both Gemma-4 E2B and Qwen-3 are expected to terminate the guided grammar and
+/// Gemma-4 E2B, Qwen-3 and LFM3 are expected to terminate the guided grammar and
 /// hand the parser a valid developer tool call. Add rows when another model
 /// needs this same required-mode boundary coverage.
 extension ModelLoadingSuite {
@@ -58,6 +58,8 @@ extension ModelLoadingSuite.ToolCallGrammarCharacterizationTests {
         // each supported family.
         Case(modelID: TestFixtures.gemma4ModelID, expectsValidToolCall: true),
         Case(modelID: TestFixtures.qwen3ModelID, expectsValidToolCall: true),
+        // `.xmlFunction`: the grammar follows the model's own call format.
+        Case(modelID: "LiquidAI/LFM3-1.7B-MLX-4bit", expectsValidToolCall: true),
     ]
 
     private static let toolName = "set_flashlight"

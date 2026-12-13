@@ -6,6 +6,7 @@
 import Foundation
 import FoundationModels
 import MLX
+import MLXLMCommon
 
 /// Converts FoundationModels.GenerationSchema to a JSON string for xgrammar.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -216,12 +217,19 @@ enum SchemaConverter {
     /// per-tool json_schema and lets xgrammar compile the embedded
     /// schema the same way the plain `jsonSchema:` path does.
     ///
+    /// `.xmlFunction` models get their own call format instead; see
+    /// `encodeXMLFunctionToolCallingGrammar(tools:)`.
+    ///
     /// Requires a non-empty tool list.
     static func encodeToolCallingGrammar(
-        tools: [Transcript.ToolDefinition]
+        tools: [Transcript.ToolDefinition],
+        format: ToolCallFormat = .json
     ) throws -> String {
         guard !tools.isEmpty else {
             throw SchemaConversionError.noTools
+        }
+        if format == .xmlFunction {
+            return try encodeXMLFunctionToolCallingGrammar(tools: tools)
         }
 
         let encoder = JSONEncoder()
@@ -270,6 +278,92 @@ enum SchemaConverter {
             "Tool-calling structural-tag JSON (\(jsonString.utf8.count) bytes, \(tools.count) tools)"
         )
         return jsonString
+    }
+
+    /// Builds a structural tag for one or more calls in the `.xmlFunction` format
+    /// (LFM3, Qwen3-Coder, Nemotron), the way their chat templates render them:
+    /// ```
+    /// <tool_call>
+    /// <function=NAME>
+    /// <parameter=KEY>
+    /// VALUE
+    /// </parameter>
+    /// </function>
+    /// </tool_call>
+    /// ```
+    /// Calls are separated by a blank line. xgrammar's `qwen_xml_parameter` writes the
+    /// parameters from each tool's schema, with raw strings and JSON for other types.
+    private static func encodeXMLFunctionToolCallingGrammar(
+        tools: [Transcript.ToolDefinition]
+    ) throws -> String {
+        let encoder = JSONEncoder()
+        let toolTags: [[String: Any]] = try tools.map { tool in
+            let parameters = rawStringEnums(
+                in: try JSONSerialization.jsonObject(with: encoder.encode(tool.parameters)))
+            let properties = (parameters as? [String: Any])?["properties"] as? [String: Any]
+            // xgrammar cannot compile `qwen_xml_parameter` for an object with no properties.
+            guard let properties, !properties.isEmpty else {
+                return [
+                    "type": "tag",
+                    "begin": "<tool_call>\n<function=\(tool.name)>",
+                    "content": ["type": "const_string", "value": "\n"],
+                    "end": "</function>\n</tool_call>",
+                ]
+            }
+            return [
+                "type": "tag",
+                "begin": "<tool_call>\n<function=\(tool.name)>",
+                "content": [
+                    "type": "qwen_xml_parameter",
+                    "json_schema": parameters,
+                ],
+                "end": "\n</function>\n</tool_call>",
+            ]
+        }
+        let structuralTag: [String: Any] = [
+            "type": "structural_tag",
+            "format": [
+                "type": "tags_with_separator",
+                "tags": toolTags,
+                "separator": "\n\n",
+                "at_least_one": true,
+            ] as [String: Any],
+        ]
+        return try orderedJSONString(structuralTag)
+    }
+
+    /// xgrammar writes `enum` and `const` values as JSON, quotes included, while the XML
+    /// format writes string values raw. A top-level string enum becomes an anchored
+    /// `pattern`, which xgrammar writes without quotes.
+    private static func rawStringEnums(in parameters: Any) -> Any {
+        guard var root = parameters as? [String: Any],
+            var properties = root["properties"] as? [String: Any]
+        else { return parameters }
+        let defs = root["$defs"] as? [String: Any] ?? [:]
+        for (name, value) in properties {
+            guard var property = value as? [String: Any] else { continue }
+            var target = property
+            if let ref = property["$ref"] as? String, ref.hasPrefix("#/$defs/"),
+                let def = defs[String(ref.dropFirst("#/$defs/".count))] as? [String: Any]
+            {
+                target = def
+            }
+            let values = (target["enum"] as? [Any]) ?? target["const"].map { [$0] }
+            guard let strings = values as? [String], !strings.isEmpty else { continue }
+            for key in ["$ref", "enum", "const"] { property[key] = nil }
+            property["type"] = "string"
+            property["pattern"] = "^(" + strings.map(escapedRegex).joined(separator: "|") + ")$"
+            properties[name] = property
+        }
+        root["properties"] = properties
+        return root
+    }
+
+    private static func escapedRegex(_ literal: String) -> String {
+        literal.reduce(into: "") { result, character in
+            if "\\^$.|?*+()[]{}/".contains(character) { result.append("\\") }
+            result.append(character)
+        }
     }
 
     private static func toolCallingEnvelopeObject(

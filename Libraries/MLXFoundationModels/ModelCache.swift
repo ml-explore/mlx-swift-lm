@@ -28,11 +28,16 @@ enum ConstraintKind {
 /// pattern as `GrammarTokenizer`/`GrammarConstraint` in `XGrammarBridge.swift`.
 final class TokenizerBias: @unchecked Sendable {
     let closing: MLXArray
+    let xmlFunctionClosing: MLXArray
     let whitespace: MLXArray
     let whitespaceTokenIDs: Set<Int>
 
-    init(closing: MLXArray, whitespace: MLXArray, whitespaceTokenIDs: Set<Int>) {
+    init(
+        closing: MLXArray, xmlFunctionClosing: MLXArray, whitespace: MLXArray,
+        whitespaceTokenIDs: Set<Int>
+    ) {
         self.closing = closing
+        self.xmlFunctionClosing = xmlFunctionClosing
         self.whitespace = whitespace
         self.whitespaceTokenIDs = whitespaceTokenIDs
     }
@@ -202,11 +207,17 @@ actor ModelCache {
             tokenizer: tokenizer,
             eosTokenId: tokenizer.eosTokenId
         )
+        let xmlFunctionClosing = ClosingTokenBias.compute(
+            tokenizer: tokenizer,
+            eosTokenId: tokenizer.eosTokenId,
+            closers: ClosingTokenBias.xmlFunctionClosers
+        )
         let (whitespace, whitespaceTokenIDs) = WhitespaceTokenBias.compute(
             tokenizer: tokenizer
         )
         let bias = TokenizerBias(
             closing: closing,
+            xmlFunctionClosing: xmlFunctionClosing,
             whitespace: whitespace,
             whitespaceTokenIDs: whitespaceTokenIDs
         )

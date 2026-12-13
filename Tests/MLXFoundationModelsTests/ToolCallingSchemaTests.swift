@@ -6,6 +6,7 @@ import Testing
 import Foundation
 import MLXGuidedGeneration
 import FoundationModels
+import MLXLMCommon
 @testable import MLXFoundationModels
 
 /// Schemas for fake developer-defined tools used across these tests.
@@ -57,6 +58,26 @@ private struct Traveler {
 private struct PointerDocArgs {
     @Guide(description: "A JSON Pointer such as #/$defs/Foo to resolve.")
     var pointer: String
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct NoArgs {}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private enum TemperatureUnit: String {
+    case celsius
+    case fahrenheit
+}
+
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct UnitArgs {
+    @Guide(description: "City name.")
+    var location: String
+    @Guide(description: "Temperature unit.")
+    var unit: TemperatureUnit?
 }
 
 /// Arguments containing a nested `@Generable` type: `GenerationSchema`
@@ -398,7 +419,73 @@ struct ToolCallingSchemaTests {
         try assertToolTag(bareTags[0], for: weather)
     }
 
+    // MARK: - XML Function Grammar
+
+    @Test
+    func xmlFunctionGrammarAcceptsTemplateRenderedCalls() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let grammar = try SchemaConverter.encodeToolCallingGrammar(
+            tools: [
+                Transcript.ToolDefinition(
+                    name: "get_weather", description: "Get current weather",
+                    parameters: WeatherArgs.generationSchema),
+                Transcript.ToolDefinition(
+                    name: "add", description: "Add two numbers",
+                    parameters: AddArgs.generationSchema),
+                Transcript.ToolDefinition(
+                    name: "ping", description: "Ping", parameters: NoArgs.generationSchema),
+            ],
+            format: .xmlFunction)
+        let weather =
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\nTokyo, Japan\n</parameter>\n</function>\n</tool_call>"
+        let add =
+            "<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call>"
+        let ping = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+
+        #expect(try grammarAccepts(grammar, weather))
+        #expect(try grammarAccepts(grammar, ping))
+        #expect(try grammarAccepts(grammar, weather + "\n\n" + add))
+        #expect(
+            try !grammarAccepts(
+                grammar,
+                "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Tokyo\"}}\n</tool_call>"
+            ))
+        #expect(try !grammarAccepts(grammar, weather.replacingOccurrences(of: "get_", with: "")))
+        #expect(
+            try !grammarAccepts(grammar, add.replacingOccurrences(of: "\n1\n", with: "\none\n")))
+    }
+
+    @Test
+    func xmlFunctionGrammarWritesEnumValuesRaw() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let grammar = try SchemaConverter.encodeToolCallingGrammar(
+            tools: [
+                Transcript.ToolDefinition(
+                    name: "get_weather", description: "Get current weather",
+                    parameters: UnitArgs.generationSchema)
+            ],
+            format: .xmlFunction)
+        let call = { (unit: String) in
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\nTokyo\n</parameter>\n<parameter=unit>\n\(unit)\n</parameter>\n</function>\n</tool_call>"
+        }
+        #expect(try grammarAccepts(grammar, call("celsius")))
+        #expect(try !grammarAccepts(grammar, call("\"celsius\"")))
+        #expect(try !grammarAccepts(grammar, call("kelvin")))
+    }
+
     // MARK: - Helpers
+
+    /// Feeds `text` byte by byte, then EOS, through the grammar.
+    private func grammarAccepts(_ structuralTag: String, _ text: String) throws -> Bool {
+        let constraint = try GrammarConstraint(
+            tokenizer: makeByteTokenizer(), structuralTag: structuralTag)
+        var terminated = false
+        for byte in Array(text.utf8) + [255] {
+            guard let result = try? constraint.commitToken(Int32(byte)) else { return false }
+            terminated = result.isTerminated
+        }
+        return terminated
+    }
 
     private func parseAsDictionary(_ json: String) throws -> [String: Any] {
         let data = Data(json.utf8)
