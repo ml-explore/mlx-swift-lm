@@ -47,8 +47,15 @@ extension LLMModel {
                 total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
             ) { range in
                 let input = y[.newAxis, range]
-                let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
-                state = output.state
+                if let pipelined = self as? any PipelineParallelModel,
+                    pipelined.pipelineStage != nil
+                {
+                    state = pipelined.prefillStep(
+                        input, cache: cache.isEmpty ? nil : cache, state: state)
+                } else {
+                    let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
+                    state = output.state
+                }
                 asyncEval(cache)
             }
 

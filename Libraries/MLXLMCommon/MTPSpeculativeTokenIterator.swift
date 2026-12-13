@@ -232,6 +232,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             throw GenerateError.unsupportedSpeculativeDecoding(
                 String(describing: type(of: mainModel)))
         }
+        if (mainModel as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "Speculative decoding is not supported on a pipeline-parallel model.")
+        }
 
         guard blockSize >= 2 else {
             throw KVCacheError(

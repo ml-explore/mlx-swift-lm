@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXNN
+import MLXOptimizers
 import MLXScriptedLM
 import Testing
 
@@ -14,7 +15,7 @@ import Testing
 /// A small random model of a family that supports pipeline parallelism, saved as a sharded
 /// checkpoint: the embedding, layers 0-1, layers 2-3, and the norm and head in four files.
 enum PipelineFixture: String, CaseIterable, Sendable {
-    case llama, qwen2, qwen3, qwen3SlidingWindow, qwen3MoE
+    case llama, qwen2, qwen3, qwen3SlidingWindow, qwen3AsymmetricSlidingWindow, qwen3MoE
 
     static let layerCount = 4
     static let vocabularySize = 128
@@ -23,13 +24,13 @@ enum PipelineFixture: String, CaseIterable, Sendable {
         switch self {
         case .llama: "llama"
         case .qwen2: "qwen2"
-        case .qwen3, .qwen3SlidingWindow: "qwen3"
+        case .qwen3, .qwen3SlidingWindow, .qwen3AsymmetricSlidingWindow: "qwen3"
         case .qwen3MoE: "qwen3_moe"
         }
     }
 
     /// Llama ties its head to the embedding; the others have an `lm_head`.
-    func configuration(quantized: Bool) throws -> Data {
+    func configuration(quantized: Bool, vocabularySize: Int = Self.vocabularySize) throws -> Data {
         var values: [String: Any] = [
             "model_type": modelType,
             "hidden_size": 64,
@@ -38,7 +39,7 @@ enum PipelineFixture: String, CaseIterable, Sendable {
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
             "rms_norm_eps": 1e-6,
-            "vocab_size": Self.vocabularySize,
+            "vocab_size": vocabularySize,
             "tie_word_embeddings": self == .llama,
         ]
         switch self {
@@ -51,6 +52,15 @@ enum PipelineFixture: String, CaseIterable, Sendable {
             // stages of a split hold different mixes of the two kinds
             values["layer_types"] = [
                 "full_attention", "sliding_attention", "sliding_attention", "full_attention",
+            ]
+            values["sliding_window"] = 4
+            values["use_sliding_window"] = true
+        case .qwen3AsymmetricSlidingWindow:
+            values["head_dim"] = 32
+            // on a [2, 2] split, rank 1 holds only full-attention layers and rank 0 holds only
+            // sliding-window layers
+            values["layer_types"] = [
+                "full_attention", "full_attention", "sliding_attention", "sliding_attention",
             ]
             values["sliding_window"] = 4
             values["use_sliding_window"] = true
@@ -92,8 +102,10 @@ enum PipelineFixture: String, CaseIterable, Sendable {
     ///
     /// An unquantized Qwen3 MoE checkpoint keeps its experts unstacked, as the original
     /// checkpoints do, so loading must stack them.
-    func writeCheckpoint(quantized: Bool) async throws -> URL {
-        let configuration = try configuration(quantized: quantized)
+    func writeCheckpoint(
+        quantized: Bool, vocabularySize: Int = Self.vocabularySize
+    ) async throws -> URL {
+        let configuration = try configuration(quantized: quantized, vocabularySize: vocabularySize)
         let model = try await LLMTypeRegistry.shared.createModel(
             configuration: configuration, modelType: modelType)
         if quantized {
@@ -155,18 +167,46 @@ struct PipelineTokenizerLoader: TokenizerLoader {
 private final class Mailbox: PipelineTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var arrays = [Int: MLXArray]()
+    private var _receiveCount = 0
+    private var _sendCount = 0
+    private var _allGatherCount = 0
+
+    var receiveCount: Int { lock.withLock { _receiveCount } }
+    var sendCount: Int { lock.withLock { _sendCount } }
+    var allGatherCount: Int { lock.withLock { _allGatherCount } }
+
+    func resetCounts() {
+        lock.withLock {
+            _receiveCount = 0
+            _sendCount = 0
+            _allGatherCount = 0
+        }
+    }
 
     func receive(like x: MLXArray, from rank: Int) -> MLXArray {
-        lock.withLock { arrays.removeValue(forKey: rank - 1)! }
+        lock.withLock {
+            _receiveCount += 1
+            return arrays.removeValue(forKey: rank - 1)!
+        }
     }
 
     func send(_ x: MLXArray, to rank: Int) -> MLXArray {
-        lock.withLock { arrays[rank] = x }
+        lock.withLock {
+            _sendCount += 1
+            arrays[rank] = x
+        }
         return x
     }
 
     /// Only rank 0's result is used, and rank 0 runs last.
-    func allGather(_ x: MLXArray) -> MLXArray { x }
+    func allGather(_ x: MLXArray) -> MLXArray {
+        lock.withLock { _allGatherCount += 1 }
+        return x
+    }
+
+    func allMin(_ x: MLXArray) -> MLXArray { x }
+
+    func allMax(_ x: MLXArray) -> MLXArray { x }
 }
 
 func pipelinePrompt(_ count: Int) -> MLXArray {
@@ -187,9 +227,9 @@ private func loadStage(
     _ directory: URL, rank: Int, size: Int, split: [Int]? = nil,
     transport: (any PipelineTransport)? = nil
 ) async throws -> any PipelineParallelModel {
-    let context = try await LLMModelFactory.shared.load(
+    let context = try await LLMModelFactory.shared._load(
         configuration: .init(directory: directory), tokenizerLoader: PipelineTokenizerLoader(),
-        placement: PipelinePlacement(rank: rank, size: size, split: split, transport: transport))
+        pipeline: PipelineConfiguration(rank: rank, size: size, split: split, transport: transport))
     return try #require(context.model as? any PipelineParallelModel)
 }
 
@@ -282,6 +322,9 @@ private func loadStage(
         #expect(
             PipelineError.unsupportedModel("lfm2").localizedDescription
                 == "The model type 'lfm2' does not support pipeline parallelism.")
+        #expect(
+            PipelineError.unsupportedOperation("LoRA is unsupported.").localizedDescription
+                == "LoRA is unsupported.")
     }
 }
 
@@ -370,6 +413,63 @@ private func loadStage(
         }
     }
 
+    @Test(arguments: cases)
+    func prefillSkipsAllGatherAndMatchesWholeModel(
+        fixture: PipelineFixture, quantized: Bool
+    ) async throws {
+        let directory = try await fixture.writeCheckpoint(quantized: quantized)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let whole = try await loadWhole(directory)
+        let mailbox = Mailbox()
+        let rank0 = try await loadStage(directory, rank: 0, size: 2, transport: mailbox)
+        let rank1 = try await loadStage(directory, rank: 1, size: 2, transport: mailbox)
+
+        let wholeCache = try whole.newCache(parameters: nil)
+        let rank0Cache = try rank0.newCache(parameters: nil)
+        let rank1Cache = try rank1.newCache(parameters: nil)
+
+        // Prefill two chunks with prefillStep (no allGather), then sample one token via
+        // nextTokenLogits.
+        let chunk1 = LMInput.Text(tokens: pipelinePrompt(6)[.newAxis])
+        let chunk2 = LMInput.Text(tokens: pipelinePrompt(5)[.newAxis])
+        for chunk in [chunk1, chunk2] {
+            _ = whole(chunk, cache: wholeCache, state: nil)
+            _ = rank1.prefillStep(chunk, cache: rank1Cache, state: nil)
+            _ = rank0.prefillStep(chunk, cache: rank0Cache, state: nil)
+            eval(wholeCache, rank1Cache, rank0Cache)
+        }
+        #expect(mailbox.sendCount == 2)
+        #expect(mailbox.receiveCount == 2)
+        #expect(mailbox.allGatherCount == 0)
+
+        let next = LMInput.Text(tokens: pipelinePrompt(1)[.newAxis])
+        let expected = whole.nextTokenLogits(next, cache: wholeCache, state: nil).logits
+        _ = rank1.nextTokenLogits(next, cache: rank1Cache, state: nil)
+        let actual = rank0.nextTokenLogits(next, cache: rank0Cache, state: nil).logits
+        #expect(
+            pipelineMaxDifference(actual[0..., -1, 0...], expected[0..., -1, 0...]) <= 1e-5,
+            "\(fixture) quantized: \(quantized)")
+    }
+
+    @Test func estimatorProbesLocallyWithoutCommunicating() async throws {
+        let directory = try await PipelineFixture.qwen3AsymmetricSlidingWindow.writeCheckpoint(
+            quantized: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let mailbox = Mailbox()
+        let rank0 = try await loadStage(directory, rank: 0, size: 2, transport: mailbox)
+        let rank1 = try await loadStage(directory, rank: 1, size: 2, transport: mailbox)
+
+        let est0 = try rank0.estimator(parameters: nil)
+        let est1 = try rank1.estimator(parameters: nil)
+        #expect(mailbox.receiveCount == 0)
+        #expect(mailbox.sendCount == 0)
+        #expect(mailbox.allGatherCount == 0)
+        #expect(est0.cache.bytes(tokens: 16) > 0)
+        #expect(est1.cache.bytes(tokens: 16) > 0)
+    }
+
     @Test func unsupportedModelsAreRefused() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(component: "pipeline-unsupported-\(UUID().uuidString)")
@@ -385,6 +485,52 @@ private func loadStage(
 
         await #expect(throws: PipelineError.unsupportedModel("gemma")) {
             try await loadStage(directory, rank: 0, size: 2)
+        }
+    }
+
+    @Test func fallbackFactoryHandlesNilAndRefusesPipeline() async throws {
+        let factory = LegacyStubFactory()
+        let config = ResolvedModelConfiguration(directory: URL(filePath: "/tmp"))
+        let loaded = try await factory._load(
+            configuration: config, tokenizerLoader: PipelineTokenizerLoader(), pipeline: nil)
+        #expect(loaded == "legacy")
+        await #expect(throws: PipelineError.self) {
+            _ = try await factory._load(
+                configuration: config, tokenizerLoader: PipelineTokenizerLoader(),
+                pipeline: PipelineConfiguration(rank: 0, size: 2))
+        }
+    }
+
+    @Test func loraAndSpeculativeDecodingAreRefusedOnPipelinedModels() async throws {
+        let directory = try await PipelineFixture.llama.writeCheckpoint(quantized: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let whole = try await loadWhole(directory)
+        let stage = try await loadStage(directory, rank: 0, size: 2)
+        let adapter = try LoRAContainer.from(model: whole, configuration: .init(numLayers: 1))
+
+        #expect(throws: PipelineError.self) {
+            _ = try LoRAContainer.from(model: stage, configuration: .init(numLayers: 1))
+        }
+        #expect(throws: PipelineError.self) {
+            try adapter.load(into: stage)
+        }
+        #expect(throws: PipelineError.self) {
+            try adapter.fuse(with: stage)
+        }
+        #expect(throws: PipelineError.self) {
+            try LoRATrain.train(
+                model: stage, train: ["hello world"], validate: ["hello world"],
+                optimizer: Adam(learningRate: 1e-4),
+                tokenizer: PseudoWordTokenizer(vocabularySize: PipelineFixture.vocabularySize),
+                parameters: .init(batchSize: 1, iterations: 1)
+            ) { _ in .more }
+        }
+        #expect(throws: PipelineError.self) {
+            _ = try SpeculativeTokenIterator(
+                input: LMInput(tokens: pipelinePrompt(4)),
+                mainModel: stage, draftModel: whole,
+                parameters: .init(maxTokens: 4, temperature: 0), numDraftTokens: 2)
         }
     }
 
@@ -408,9 +554,9 @@ private func loadStage(
         ] {
             let downloader = CopyingDownloader(source: source)
             defer { try? FileManager.default.removeItem(at: downloader.destination) }
-            let placement = PipelinePlacement(rank: rank, size: 2)
+            let pipeline = PipelineConfiguration(rank: rank, size: 2)
             let resolved = try await LLMModelFactory.shared.resolve(
-                configuration: .init(id: "org/model"), placement: placement,
+                configuration: .init(id: "org/model"), pipeline: pipeline,
                 from: downloader, useLatest: false, progress: .init())
 
             let downloaded = try FileManager.default.contentsOfDirectory(
@@ -423,13 +569,27 @@ private func loadStage(
                         "model-00004-of-00004.safetensors",
                     ].sorted())
 
-            let context = try await LLMModelFactory.shared.load(
+            let context = try await LLMModelFactory.shared._load(
                 configuration: resolved, tokenizerLoader: PipelineTokenizerLoader(),
-                placement: placement)
+                progress: .init(), pipeline: pipeline)
             let stage = try #require(context.model as? any PipelineParallelModel)
             #expect(stage.pipelineStage?.layers == (rank == 0 ? 2 ..< 4 : 0 ..< 2))
         }
     }
+}
+
+/// A factory that implements only the legacy `_load(configuration:tokenizerLoader:)` method.
+private struct LegacyStubFactory: GenericModelFactory {
+    var modelRegistry: AbstractModelRegistry { AbstractModelRegistry(modelConfigurations: []) }
+
+    func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> String {
+        "legacy"
+    }
+
+    func _wrap(_ context: String) -> String { context }
 }
 
 /// Copies the files of `source` that match the requested patterns.

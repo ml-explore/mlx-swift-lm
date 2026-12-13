@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 extension LLMModelFactory {
 
@@ -36,13 +37,13 @@ extension LLMModelFactory {
         useLatest: Bool = false,
         progress: LoadProgressHandlers = .init()
     ) async throws -> sending ModelContext {
-        let placement = try PipelinePlacement(group: group, split: split)
+        let pipeline = try PipelineConfiguration(group: group, split: split)
         let resolved = try await resolve(
-            configuration: configuration, placement: placement, from: downloader,
+            configuration: configuration, pipeline: pipeline, from: downloader,
             useLatest: useLatest, progress: progress)
-        return try await load(
-            configuration: resolved, tokenizerLoader: tokenizerLoader, placement: placement,
-            progress: progress)
+        return try await _load(
+            configuration: resolved, tokenizerLoader: tokenizerLoader, progress: progress,
+            pipeline: pipeline)
     }
 
     /// Loads this process's part of a model whose layers are split across `group`, producing
@@ -75,9 +76,9 @@ extension LLMModelFactory {
         split: [Int]? = nil,
         progress: LoadProgressHandlers = .init()
     ) async throws -> sending ModelContext {
-        try await load(
+        try await _load(
             configuration: .init(directory: directory), tokenizerLoader: tokenizerLoader,
-            placement: try PipelinePlacement(group: group, split: split), progress: progress)
+            progress: progress, pipeline: try PipelineConfiguration(group: group, split: split))
     }
 
     /// Loads this process's part of a model whose layers are split across `group` from a
@@ -97,22 +98,9 @@ extension LLMModelFactory {
         return _wrap(context)
     }
 
-    func load(
-        configuration: ResolvedModelConfiguration, tokenizerLoader: any TokenizerLoader,
-        placement: PipelinePlacement, progress: LoadProgressHandlers = .init()
-    ) async throws -> sending ModelContext {
-        let context = try await PipelineLoadScope.$placement.withValue(placement) {
-            try await _load(
-                configuration: configuration, tokenizerLoader: tokenizerLoader,
-                progress: progress)
-        }
-        try placement.synchronize()
-        return context
-    }
-
     /// Downloads the configuration first, then only the weight files of this rank.
     func resolve(
-        configuration: ModelConfiguration, placement: PipelinePlacement,
+        configuration: ModelConfiguration, pipeline: PipelineConfiguration,
         from downloader: any Downloader, useLatest: Bool, progress: LoadProgressHandlers
     ) async throws -> ResolvedModelConfiguration {
         let progressHandler = progress.download ?? { _ in }
@@ -126,16 +114,16 @@ extension LLMModelFactory {
             configuration: configuration, from: downloader, matching: tokenizerDownloadPatterns,
             useLatest: useLatest, progressHandler: progressHandler)
         let weightFiles = try await self.weightFiles(
-            in: metadata.modelDirectory, placement: placement)
+            in: metadata.modelDirectory, pipeline: pipeline)
         return try await MLXLMCommon.resolve(
             configuration: configuration, from: downloader,
             matching: tokenizerDownloadPatterns + (weightFiles ?? modelDownloadPatterns),
             useLatest: useLatest, progressHandler: progressHandler)
     }
 
-    /// The weight files the part of the model in `placement` reads, or `nil` when the model
+    /// The weight files the part of the model in `pipeline` reads, or `nil` when the model
     /// directory has no weight index.
-    private func weightFiles(in modelDirectory: URL, placement: PipelinePlacement) async throws
+    private func weightFiles(in modelDirectory: URL, pipeline: PipelineConfiguration) async throws
         -> [String]?
     {
         let configurationData = try Data(
@@ -143,18 +131,18 @@ extension LLMModelFactory {
         let baseConfiguration = try JSONDecoder.json5().decode(
             BaseConfiguration.self, from: configurationData)
         let model = try await typeRegistry.createModel(
-            configuration: configurationData, modelType: baseConfiguration.modelType)
-        try applyPipeline(placement, to: model, modelType: baseConfiguration.modelType)
+            configuration: configurationData, modelType: baseConfiguration.modelType,
+            pipeline: pipeline)
         return try pipelineWeightFiles(
             in: modelDirectory, excludedNamespaces: model.excludedCheckpointNamespaces)
     }
+}
 
-    func applyPipeline(
-        _ placement: PipelinePlacement, to model: any LanguageModel, modelType: String
-    ) throws {
-        guard let model = model as? any PipelineParallelModel else {
-            throw PipelineError.unsupportedModel(modelType)
-        }
-        model.pipeline(try placement.stage(layerCount: model.pipelineLayerCount))
-    }
+/// Gathers only the rows `nextTokenVocabularyProjection` keeps, then normalizes and projects them.
+func pipelineNextTokenLogits(
+    _ hidden: MLXArray, pipeline: PipelineStage, norm: RMSNorm, head: Linear?, embedding: Embedding
+) -> MLXArray {
+    let rows = quantizedVocabularyProjectionInput(hidden, projection: head ?? embedding)
+    let gathered = norm(pipeline.gather(rows))
+    return head?(gathered) ?? embedding.asLinear(gathered)
 }

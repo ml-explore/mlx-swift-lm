@@ -1111,13 +1111,22 @@ extension LanguageModel {
             var state = state
             if remaining.cacheSequenceLength > 0 {
                 // Only the cache writes are evaluated; the logits are never read.
-                let output = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
-                    nextTokenLogits(
+                let nextState = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
+                    if let pipelined = self as? any PipelineParallelModel,
+                        pipelined.pipelineStage != nil
+                    {
+                        return pipelined.prefillStep(
+                            remaining[text: .newAxis],
+                            cache: cache.cache.isEmpty ? nil : cache.cache,
+                            state: state)
+                    }
+                    return nextTokenLogits(
                         remaining[text: .newAxis], cache: cache.cache.isEmpty ? nil : cache.cache,
-                        state: state)
+                        state: state
+                    ).state
                 }
                 cache.commitProcessedTokens(remaining.cacheSequenceLength)
-                state = output.state
+                state = nextState
             }
             parameters.progress?(input.text.tokens.size, input.text.tokens.size)
             return state
@@ -1263,7 +1272,15 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: model)
-        self.sampler = parameters.sampler()
+        var samplingParameters = parameters
+        if let stage = (model as? any PipelineParallelModel)?.pipelineStage,
+            stage.size > 1,
+            samplingParameters.temperature > 0,
+            samplingParameters.seed == nil
+        {
+            samplingParameters.seed = stage.broadcastSeed()
+        }
+        self.sampler = samplingParameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.logProbabilitySource = parameters.logProbabilitySource
         self.maxTokens = parameters.maxTokens
@@ -1680,6 +1697,12 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         numDraftTokens: Int,
         components: GenerationComponents = .init()
     ) throws {
+        if (mainModel as? any PipelineParallelModel)?.pipelineStage != nil
+            || (draftModel as? any PipelineParallelModel)?.pipelineStage != nil
+        {
+            throw PipelineError.unsupportedOperation(
+                "Speculative decoding is not supported on a pipeline-parallel model.")
+        }
         let kvCachePlan = mainCacheStorage.plan
         precondition(
             draftCacheStorage.plan == kvCachePlan,

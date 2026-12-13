@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXScriptedLM
 import XCTest
 
 @testable import MLXLLM
@@ -22,14 +23,15 @@ final class PipelineRingTests: XCTestCase {
     func testTwoRanksGenerateLikeTheWholeModel() async throws {
         try await RingHarness.run(
             ranks: 2, test: "PipelineRingTests/testTwoRanksGenerateLikeTheWholeModel"
-        ) { group, model, harness in
-            try await runRank(group: group, model: model, harness: harness)
+        ) { group, model, hybridModel, harness in
+            try await runRank(
+                group: group, model: model, hybridModel: hybridModel, harness: harness)
         }
     }
 
-    private func runRank(group: MLXDistributed.Group, model: URL, harness: RingHarness)
-        async throws
-    {
+    private func runRank(
+        group: MLXDistributed.Group, model: URL, hybridModel: URL, harness: RingHarness
+    ) async throws {
         let rank = try group.rank
         let whole = try await LLMModelFactory.shared.load(
             from: model, using: PipelineTokenizerLoader()
@@ -56,6 +58,46 @@ final class PipelineRingTests: XCTestCase {
             XCTAssertEqual(expected.count, 8, name)
             XCTAssertEqual(try generate(part, parameters), expected, "\(name) rank \(rank)")
         }
+
+        // Unseeded sampling shares rank 0's seed so both ranks sample identical tokens.
+        let unseededTokens = try generate(
+            part, .init(maxTokens: 8, temperature: 0.8, prefill: prefill, seed: nil))
+        XCTAssertEqual(unseededTokens.count, 8)
+        let gathered = MLXDistributed.allGather(
+            MLXArray(unseededTokens.map(Int32.init)).expandedDimensions(axis: 0), group: group)
+        eval(gathered)
+        XCTAssertEqual(
+            gathered[0].asArray(Int32.self), gathered[1].asArray(Int32.self),
+            "unseeded ranks diverged")
+
+        // Multi-turn ChatSession on an asymmetric hybrid model: rank 1 holds only
+        // full-attention layers (KVCacheSimple) while rank 0 holds only sliding-window
+        // layers (RotatingKVCache). Both ranks must stay in lockstep across turns and forks.
+        let chatTokenizer = Self.makeChatTokenizer()
+        let chatLoader = FixedTokenizerLoader(tokenizer: chatTokenizer)
+        let wholeContainer = try await LLMModelFactory.shared.loadContainer(
+            from: hybridModel, using: chatLoader)
+        let partContainer = try await LLMModelFactory.shared.loadContainer(
+            from: hybridModel, using: chatLoader, pipeline: group)
+        let chatParams = GenerateParameters(maxTokens: 6, temperature: 0, prefill: prefill)
+        let wholeSession = ChatSession(
+            wholeContainer, instructions: "Be concise.", generateParameters: chatParams)
+        let partSession = ChatSession(
+            partContainer, instructions: "Be concise.", generateParameters: chatParams)
+        for prompt in [
+            "Tell me about moons and stars.",
+            "Now tell me about planets and orbits.",
+        ] {
+            let expectedReply = try await wholeSession.respond(to: prompt)
+            let actualReply = try await partSession.respond(to: prompt)
+            XCTAssertEqual(actualReply, expectedReply, "ChatSession rank \(rank) prompt: \(prompt)")
+        }
+        // Forking from empty history rewinds to the preamble checkpoint across asymmetric caches.
+        let wholeFork = await wholeSession.fork(history: [])
+        let partFork = await partSession.fork(history: [])
+        let expectedFork = try await wholeFork.respond(to: "Start fresh with comets.")
+        let actualFork = try await partFork.respond(to: "Start fresh with comets.")
+        XCTAssertEqual(actualFork, expectedFork, "ChatSession fork rank \(rank)")
 
         // rewinding the prompt cache
         let wholeCache = try whole.newCache(parameters: nil)
@@ -90,6 +132,16 @@ final class PipelineRingTests: XCTestCase {
         }
     }
 
+    static func makeChatTokenizer() -> ScriptedTokenizer {
+        ScriptedTokenizer(
+            corpus: [
+                "Be concise.", "Tell me about moons and stars.",
+                "Now tell me about planets and orbits.", "Start fresh with comets.",
+            ],
+            template: MinimalChatTemplate(),
+            eos: .none)
+    }
+
     private func generate(_ model: any LanguageModel, _ parameters: GenerateParameters) throws
         -> [Int]
     {
@@ -103,6 +155,11 @@ final class PipelineRingTests: XCTestCase {
     }
 }
 
+private struct FixedTokenizerLoader: TokenizerLoader {
+    let tokenizer: any Tokenizer
+    func load(from directory: URL) async throws -> any Tokenizer { tokenizer }
+}
+
 // MARK: - Harness
 
 /// Runs a test in several processes that form a ring backend group.
@@ -113,6 +170,7 @@ final class RingHarness: @unchecked Sendable {
 
     private static let spawnedVariable = "MLX_TEST_DISTRIBUTED_RANK"
     private static let modelVariable = "MLX_TEST_DISTRIBUTED_MODEL"
+    private static let hybridModelVariable = "MLX_TEST_DISTRIBUTED_HYBRID_MODEL"
 
     private let spawned: [Process]
 
@@ -122,16 +180,20 @@ final class RingHarness: @unchecked Sendable {
 
     static func run(
         ranks: Int, test: String, timeout: TimeInterval = 300,
-        body: (MLXDistributed.Group, URL, RingHarness) async throws -> Void
+        body: (MLXDistributed.Group, URL, URL, RingHarness) async throws -> Void
     ) async throws {
         let environment = ProcessInfo.processInfo.environment
 
         // A lost peer fails the step instead of ending the process, as in Python.
         signal(SIGPIPE, SIG_IGN)
 
-        if environment[spawnedVariable] != nil, let model = environment[modelVariable] {
+        if environment[spawnedVariable] != nil,
+            let model = environment[modelVariable],
+            let hybridModel = environment[hybridModelVariable]
+        {
             let group = try MLXDistributed.initialize(backend: .ring, strict: true)
-            try await body(group, URL(filePath: model), RingHarness(spawned: []))
+            try await body(
+                group, URL(filePath: model), URL(filePath: hybridModel), RingHarness(spawned: []))
             return
         }
 
@@ -146,12 +208,16 @@ final class RingHarness: @unchecked Sendable {
         let ports = try reserveLoopbackPorts(count: ranks)
 
         let model = try await PipelineFixture.qwen3.writeCheckpoint(quantized: true)
+        let chatVocab = ((PipelineRingTests.makeChatTokenizer().vocabulary.size + 31) / 32) * 32
+        let hybridModel = try await PipelineFixture.qwen3AsymmetricSlidingWindow.writeCheckpoint(
+            quantized: true, vocabularySize: chatVocab)
         let hostfile = FileManager.default.temporaryDirectory
             .appending(component: "pipeline-ring-\(UUID().uuidString).json")
         try JSONSerialization.data(withJSONObject: ports.map { ["127.0.0.1:\($0)"] })
             .write(to: hostfile)
         defer {
             try? FileManager.default.removeItem(at: model)
+            try? FileManager.default.removeItem(at: hybridModel)
             try? FileManager.default.removeItem(at: hostfile)
         }
 
@@ -162,6 +228,7 @@ final class RingHarness: @unchecked Sendable {
         }
         rankEnvironment["MLX_HOSTFILE"] = hostfile.path
         rankEnvironment[modelVariable] = model.path
+        rankEnvironment[hybridModelVariable] = hybridModel.path
         let spawned = (1 ..< ranks).map { rank in
             let process = Process()
             process.executableURL = executable
@@ -192,7 +259,7 @@ final class RingHarness: @unchecked Sendable {
         }
         let group = try MLXDistributed.initialize(backend: .ring, strict: true)
         XCTAssertEqual(try group.size, ranks)
-        try await body(group, model, harness)
+        try await body(group, model, hybridModel, harness)
         harness.waitForOtherRanks()
     }
 

@@ -122,37 +122,50 @@ public class LlamaModelInner: Module {
 
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
-    @ModuleInfo var layers: [LlamaTransformerBlock]
+    let layers: [LlamaTransformerBlock]
     let norm: RMSNorm
+    let pipeline: PipelineStage?
 
-    var pipeline: PipelineStage?
-
-    init(_ args: LlamaConfiguration) {
+    init(_ args: LlamaConfiguration, pipeline: PipelineStage? = nil) {
         precondition(args.vocabularySize > 0)
+        if let pipeline {
+            precondition(
+                pipeline.layerCount == args.hiddenLayers,
+                "The stage splits \(pipeline.layerCount) layers; the model has \(args.hiddenLayers)."
+            )
+        }
 
         self._embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self._layers.wrappedValue = (0 ..< args.hiddenLayers).map { _ in
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
+        self.layers = (0 ..< layerCount).map { _ in
             LlamaTransformerBlock(args)
         }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.pipeline = pipeline
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, gather: true)
+    }
+
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
+    ) -> MLXArray {
         var h = embedTokens(inputs)
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
 
-        if let pipeline { h = pipeline.receive(like: h) }
+        if communicate, let pipeline { h = pipeline.receive(like: h) }
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
 
-        if let pipeline { h = pipeline.send(h) }
+        if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
 
-        return norm(h)
+        return gather ? norm(h) : h
     }
 }
 
@@ -161,7 +174,7 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
-    public private(set) var kvHeads: [Int]
+    public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart {
         .compressed(headDim: configuration.resolvedHeadDimensions)
     }
@@ -172,10 +185,15 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ args: LlamaConfiguration) {
+    public convenience init(_ args: LlamaConfiguration) {
+        self.init(args, pipeline: nil)
+    }
+
+    public init(_ args: LlamaConfiguration, pipeline: PipelineStage?) {
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
         self.vocabularySize = args.vocabularySize
-        self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.model = LlamaModelInner(args)
+        self.kvHeads = (0 ..< layerCount).map { _ in args.kvHeads }
+        self.model = LlamaModelInner(args, pipeline: pipeline)
         self.configuration = args
         if !args.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
@@ -194,7 +212,14 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        .init(
+        if let pipeline = model.pipeline {
+            let hidden = model.forward(input.tokens, cache: cache, gather: false)
+            return .init(
+                logits: pipelineNextTokenLogits(
+                    hidden, pipeline: pipeline, norm: model.norm, head: lmHead,
+                    embedding: model.embedTokens))
+        }
+        return .init(
             logits: nextTokenVocabularyProjection(
                 model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
@@ -365,21 +390,17 @@ public struct LlamaConfiguration: Codable, Sendable {
 // MARK: - Pipeline
 
 extension LlamaModel: PipelineParallelModel {
-    public var pipelineLayerCount: Int { configuration.hiddenLayers }
-
     public var pipelineStage: PipelineStage? { model.pipeline }
 
-    public func pipeline(_ stage: PipelineStage) {
-        precondition(model.pipeline == nil, "The model is already split.")
-        precondition(
-            stage.layerCount == pipelineLayerCount,
-            "The stage splits \(stage.layerCount) layers; the model has \(pipelineLayerCount).")
-        kvHeads = Array(kvHeads[stage.layers])
-        model.update(
-            modules: ModuleChildren(values: [
-                "layers": .array(model.layers[stage.layers].map { .value($0) })
-            ]))
-        model.pipeline = stage
+    public func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State? {
+        _ = model.forward(input.tokens, cache: cache, gather: false)
+        return nil
+    }
+
+    public func probeCache(_ input: LMInput.Text, cache: [KVCache]?) {
+        _ = model.forward(input.tokens, cache: cache, gather: false, communicate: false)
     }
 
     public var excludedCheckpointNamespaces: [String] {

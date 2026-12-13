@@ -18,8 +18,7 @@ import MLX
 ///   layers and sends the result to rank `r - 1`. Every rank then receives the output of
 ///   rank 0, so every rank computes the same logits.
 ///
-/// Every rank must run the same generation, with the same input, parameters and random seed,
-/// so that all ranks sample the same tokens.
+/// Every rank runs the same generation with the same input and parameters.
 public struct PipelineStage: Sendable {
     /// This process's rank in the group.
     public let rank: Int
@@ -89,7 +88,10 @@ public struct PipelineStage: Sendable {
     /// The input of this rank's layers: the hidden states from rank + 1, or `h` on the last
     /// rank, which runs the first layers.
     ///
-    /// The hidden states are received before this returns. See ``send(_:)``.
+    /// The hidden states are received and evaluated on the CPU before this returns so GPU
+    /// command buffers never wait on another process past the Metal timeout. Because of that
+    /// evaluation, `compile` and `grad` do not work across a pipelined forward pass.
+    /// See ``send(_:gather:)``.
     ///
     /// - Parameter h: the output of the token embedding, which gives the shape and type
     public func receive(like h: MLXArray) -> MLXArray {
@@ -97,17 +99,62 @@ public struct PipelineStage: Sendable {
         return received(transport.receive(like: h, from: rank + 1))
     }
 
-    /// Sends the output of this rank's layers to rank - 1 and returns the output of rank 0's
-    /// layers, which every rank receives.
+    /// Sends the output of this rank's layers to rank - 1, and when `gather` is true returns
+    /// rank 0's output on every rank.
     ///
-    /// This evaluates the layers of this forward pass and waits for the other ranks. A GPU
-    /// command buffer that waited for another process could run past the Metal timeout, so
-    /// what other ranks send is received before the GPU uses it.
-    public func send(_ h: MLXArray) -> MLXArray {
+    /// Pass `gather: false` when logits are discarded (such as prompt prefill chunks) or
+    /// before trimming hidden states and calling ``gather(_:)``.
+    public func send(_ h: MLXArray, gather: Bool = true) -> MLXArray {
         guard let transport, size > 1 else { return h }
         let h = rank > 0 ? transport.send(h, to: rank - 1) : h
+        guard gather else {
+            if rank > 0 { eval(h) }
+            return h
+        }
+        return self.gather(h)
+    }
+
+    /// Gathers rank 0's hidden states to every rank and evaluates the result on the CPU.
+    public func gather(_ h: MLXArray) -> MLXArray {
+        guard let transport, size > 1 else { return h }
         // rank 0's rows come first
         return received(transport.allGather(h)[0 ..< h.dim(0)])
+    }
+
+    /// Shares rank 0's random seed across all ranks when sampling with no explicit seed.
+    package func broadcastSeed() -> UInt64 {
+        let local = UInt64.random(in: .min ... .max)
+        guard let transport, size > 1 else { return local }
+        let parts = MLXArray([
+            Int32(bitPattern: UInt32(truncatingIfNeeded: local)),
+            Int32(bitPattern: UInt32(truncatingIfNeeded: local >> 32)),
+        ])
+        let gathered = received(transport.allGather(parts)).asArray(Int32.self)
+        let low = UInt64(UInt32(bitPattern: gathered[0]))
+        let high = UInt64(UInt32(bitPattern: gathered[1]))
+        return low | (high << 32)
+    }
+
+    /// Element-wise minimum of `values` across every rank.
+    package func allMin(_ values: [Int32]) -> [Int32] {
+        guard let transport, size > 1, !values.isEmpty else { return values }
+        return received(transport.allMin(MLXArray(values))).asArray(Int32.self)
+    }
+
+    /// Element-wise maximum of `values` across every rank.
+    package func allMax(_ values: [Int32]) -> [Int32] {
+        guard let transport, size > 1, !values.isEmpty else { return values }
+        return received(transport.allMax(MLXArray(values))).asArray(Int32.self)
+    }
+
+    /// True only when `value` is true on every rank.
+    package func allTrue(_ value: Bool) -> Bool {
+        allMin([value ? 1 : 0])[0] != 0
+    }
+
+    /// True when `value` is true on any rank.
+    package func allAny(_ value: Bool) -> Bool {
+        allMax([value ? 1 : 0])[0] != 0
     }
 
     private func received(_ x: MLXArray) -> MLXArray {
@@ -116,11 +163,13 @@ public struct PipelineStage: Sendable {
     }
 }
 
-/// How the stages of a pipeline pass hidden states.
+/// How the stages of a pipeline pass hidden states and small coordination scalars.
 protocol PipelineTransport: Sendable {
     func receive(like x: MLXArray, from rank: Int) -> MLXArray
     func send(_ x: MLXArray, to rank: Int) -> MLXArray
     func allGather(_ x: MLXArray) -> MLXArray
+    func allMin(_ x: MLXArray) -> MLXArray
+    func allMax(_ x: MLXArray) -> MLXArray
 }
 
 extension MLXDistributed.Group: PipelineTransport {
@@ -135,11 +184,19 @@ extension MLXDistributed.Group: PipelineTransport {
     func allGather(_ x: MLXArray) -> MLXArray {
         MLXDistributed.allGather(x, group: self)
     }
+
+    func allMin(_ x: MLXArray) -> MLXArray {
+        MLXDistributed.allMin(x, group: self)
+    }
+
+    func allMax(_ x: MLXArray) -> MLXArray {
+        MLXDistributed.allMax(x, group: self)
+    }
 }
 
 // MARK: - Errors
 
-/// An error splitting a model across the processes of a group.
+/// An error splitting or running a model across the processes of a group.
 public enum PipelineError: LocalizedError, Equatable {
     /// The model type does not support pipeline parallelism.
     case unsupportedModel(String)
@@ -147,11 +204,16 @@ public enum PipelineError: LocalizedError, Equatable {
     /// The layers cannot be split as requested.
     case invalidSplit(String)
 
+    /// The requested operation is not supported on a pipeline-parallel model.
+    case unsupportedOperation(String)
+
     public var errorDescription: String? {
         switch self {
         case .unsupportedModel(let modelType):
             "The model type '\(modelType)' does not support pipeline parallelism."
         case .invalidSplit(let message):
+            message
+        case .unsupportedOperation(let message):
             message
         }
     }
@@ -189,47 +251,75 @@ extension PipelineStage {
 
 // MARK: - Models
 
-/// A language model whose layers can be split across the processes of a distributed group.
+/// A language model that may hold one stage of a distributed pipeline.
 ///
-/// See ``PipelineStage``.
+/// Stages are injected at construction time (see ``ModelPipeliner``) so models are never
+/// mutated after loading.
 public protocol PipelineParallelModel: LanguageModel {
-    /// The number of layers that a pipeline splits.
-    var pipelineLayerCount: Int { get }
-
     /// This process's stage, or `nil` when the model runs whole.
     var pipelineStage: PipelineStage? { get }
 
-    /// Keeps only the layers of `stage`.
+    /// Populates `cache` for `input` without gathering hidden states or projecting logits.
+    func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State?
+
+    /// Populates `cache` shapes locally without communicating with other ranks.
     ///
-    /// Call it before loading the weights, so that only the weights of this stage are read.
-    func pipeline(_ stage: PipelineStage)
+    /// Used by ``LanguageModel/estimator(parameters:)`` so a single rank can measure its own
+    /// cache memory without stalling on peers.
+    func probeCache(_ input: LMInput.Text, cache: [KVCache]?)
 }
 
 extension PipelineParallelModel {
+    public func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State? {
+        callAsFunction(input, cache: cache, state: state).state
+    }
 
-    /// Splits the layers across `group`, like `model.model.pipeline(group, split)` in Python
-    /// mlx-lm.
-    ///
-    /// - Parameters:
-    ///   - group: the processes that share the model
-    ///   - split: the number of layers of each rank, in rank order. `nil` splits the layers
-    ///     evenly.
-    public func pipeline(group: MLXDistributed.Group, split: [Int]? = nil) throws {
-        pipeline(try PipelineStage(group: group, layerCount: pipelineLayerCount, split: split))
+    public func probeCache(_ input: LMInput.Text, cache: [KVCache]?) {
+        _ = callAsFunction(input, cache: cache, state: nil)
+    }
+}
+
+/// Builds one stage of a model for pipeline parallelism from its configuration.
+///
+/// Registering a pipeliner alongside a model's creator keeps pipeline construction separate
+/// from the model type, so the model is built directly with an immutable ``PipelineStage``
+/// during loading rather than mutated afterward.
+public struct ModelPipeliner<T>: Sendable {
+    private let create: @Sendable (Data, PipelineConfiguration) throws -> T
+
+    public init(create: @escaping @Sendable (Data, PipelineConfiguration) throws -> T) {
+        self.create = create
+    }
+
+    /// Decodes `configuration`, splits its layers according to `pipeline`, and returns this
+    /// rank's stage of the model.
+    public func createModel(configuration: Data, pipeline: PipelineConfiguration) throws -> T {
+        try create(configuration, pipeline)
     }
 }
 
 // MARK: - Loading
 
-/// How a model load splits the model across a group.
-package struct PipelinePlacement: Sendable {
-    let rank: Int
-    let size: Int
-    let split: [Int]?
+/// Configuration for loading a model split across the processes of a distributed group.
+public struct PipelineConfiguration: Sendable {
+    /// This process's rank in the group.
+    public let rank: Int
+
+    /// The number of processes in the group.
+    public let size: Int
+
+    /// The number of layers of each rank in rank order, or `nil` for an even split.
+    public let split: [Int]?
+
     let transport: (any PipelineTransport)?
     package let group: MLXDistributed.Group?
 
-    package init(group: MLXDistributed.Group, split: [Int]?) throws {
+    /// Creates a pipeline configuration from a distributed group and optional layer split.
+    public init(group: MLXDistributed.Group, split: [Int]? = nil) throws {
         self.rank = try group.rank
         self.size = try group.size
         self.split = split
@@ -245,7 +335,8 @@ package struct PipelinePlacement: Sendable {
         self.group = nil
     }
 
-    package func stage(layerCount: Int) throws -> PipelineStage {
+    /// Computes this rank's stage for a model with `layerCount` layers.
+    public func stage(layerCount: Int) throws -> PipelineStage {
         try PipelineStage(
             rank: rank, size: size, layerCount: layerCount, split: split, transport: transport)
     }
@@ -257,11 +348,6 @@ package struct PipelinePlacement: Sendable {
             try checkedEval(MLXDistributed.allSum(MLXArray(Int32(1)), group: group))
         }
     }
-}
-
-/// The pipeline placement of the model load running in this task.
-package enum PipelineLoadScope {
-    @TaskLocal package static var placement: PipelinePlacement?
 }
 
 /// The weight files of `modelDirectory` that hold tensors outside `excludedNamespaces`,

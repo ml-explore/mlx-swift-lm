@@ -137,6 +137,17 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ContextType
 
+    /// Load `configuration` with optional pipeline parallelism.
+    ///
+    /// Factories that support pipeline parallelism override this method. The default
+    /// delegates to ``_load(configuration:tokenizerLoader:)`` when `pipeline` is `nil`
+    /// and throws ``PipelineError/unsupportedModel(_:)`` otherwise.
+    func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader,
+        pipeline: PipelineConfiguration?
+    ) async throws -> ContextType
+
     /// Wrap a ``ContextType`` in a ``ContainerType``.
     ///
     /// The `ContainerType` is a `Sendable` container for managing the model contained
@@ -145,6 +156,18 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
 }
 
 extension GenericModelFactory {
+
+    /// Default fallback for factories that do not implement pipeline parallelism.
+    public func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader,
+        pipeline: PipelineConfiguration?
+    ) async throws -> ContextType {
+        if pipeline != nil {
+            throw PipelineError.unsupportedModel(configuration.name)
+        }
+        return try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+    }
 
     /// Resolve a model identifier, e.g. "mlx-community/Llama-3.2-3B-Instruct-4bit", into
     /// a ``ModelConfiguration``.

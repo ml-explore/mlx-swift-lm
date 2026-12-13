@@ -11,12 +11,14 @@ Pipeline parallelism splits a model's layers into contiguous ranges, one per pro
   layers. The last rank runs the first layers and rank 0 runs the last ones.
 - In each forward pass rank `r` receives the hidden states from rank `r + 1`, runs its layers
   and sends the result to rank `r - 1`. Every rank then receives the output of rank 0, so every
-  rank computes the same logits.
+  rank computes the same logits. Prompt prefill chunks skip the final gather because their logits
+  are discarded.
 - Each rank downloads and reads only the weight files that hold its layers, the embedding, the
   norm and the head.
 
-Llama and Mistral, Qwen2, Qwen3 and Qwen3 MoE models support it. Other models conform to
-`PipelineParallelModel` to add it.
+Llama and Mistral, Qwen2, Qwen3 and Qwen3 MoE models support it. To add another model family,
+register a `ModelPipeliner` on `ModelTypeRegistry` that constructs the model with an immutable
+`PipelineStage` and conform the model to `PipelineParallelModel`.
 
 ## Loading
 
@@ -47,9 +49,13 @@ let container = try await LLMModelFactory.shared.loadContainer(
 
 Every rank runs the same generation, with the same input and the same parameters. The ranks
 communicate in every forward pass, so a rank that stops early or skips a step stalls the
-others. The same holds for anything else that runs a forward pass, such as
-`estimator(parameters:)` on a loaded part. For sampling, set the same `GenerateParameters/seed` on every rank so that all ranks
-sample the same tokens:
+others. `estimator(parameters:)` probes only this rank's layers locally without communicating
+with peers.
+
+When `GenerateParameters/temperature` is greater than 0 and `GenerateParameters/seed` is `nil`,
+`TokenIterator` shares rank 0's random seed across the group at the start of generation so every
+rank samples with the same random stream. Pass an explicit `GenerateParameters/seed` for
+reproducible runs across separate requests:
 
 ```swift
 let parameters = GenerateParameters(maxTokens: 256, temperature: 0.7, seed: 42)
@@ -60,8 +66,28 @@ for await generation in try await container.generate(input: input, parameters: p
 }
 ```
 
+`ChatSession` coordinates cache trim limits, checkpointing, and rebuild fallbacks across ranks
+so hybrid models (for example, Qwen3 models where one rank holds sliding-window layers and
+another holds full-attention layers) stay in step across turns.
+
 An application that receives requests on one rank sends each request to the other ranks
 before they all generate.
+
+## Limitations
+
+- **Synchronous stage boundaries.** `PipelineStage/receive(like:)` and
+  `PipelineStage/send(_:gather:)` evaluate on the CPU so Metal command buffers never wait on a
+  peer past the GPU timeout. Because of that evaluation, `compile` and `grad` do not work across
+  a pipelined forward pass, and `TokenIterator`'s `asyncEval` only overlaps the final norm,
+  output head, and sampling with reading the previous token rather than overlapping across
+  stages.
+- **Custom samplers and heterogeneous GPUs.** If you pass a custom `LogitSampler` directly to
+  `TokenIterator`, it must be deterministic across ranks. Because every rank samples from its
+  own logits, GPUs of different generations can theoretically diverge on an exact floating-point
+  tie.
+- **Unsupported features.** LoRA adapters and training (`LoRAContainer`, `LoRATrain`) and
+  speculative decoding (`SpeculativeTokenIterator`, `MTPSpeculativeTokenIterator`) throw
+  `PipelineError/unsupportedOperation(_:)` on a pipelined model.
 
 ## Errors
 
