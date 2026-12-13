@@ -2040,8 +2040,8 @@ private final class VisionEncoder: Module {
 /// Resizes a `[B, H, W, C]` position grid as the authors' `F.interpolate(mode="bicubic",
 /// antialias=True)` does (`deepencoder.py`), in float32 like the reference.
 private func antialiasedBicubicResize(_ grid: MLXArray, height: Int, width: Int) -> MLXArray {
-    let rows = MediaProcessing.antialiasedBicubicWeights(input: grid.dim(1), output: height)
-    let columns = MediaProcessing.antialiasedBicubicWeights(input: grid.dim(2), output: width)
+    let rows = antialiasedBicubicWeights(inputSize: grid.dim(1), outputSize: height)
+    let columns = antialiasedBicubicWeights(inputSize: grid.dim(2), outputSize: width)
     let channelsFirst = grid.asType(.float32).transposed(0, 3, 1, 2)
     return matmul(matmul(rows, channelsFirst), columns.transposed())
         .transposed(0, 2, 3, 1).asType(grid.dtype)

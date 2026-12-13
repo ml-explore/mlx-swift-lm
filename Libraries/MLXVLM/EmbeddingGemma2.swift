@@ -96,17 +96,14 @@ package struct EmbeddingGemma2ImageProcessor: Sendable {
     /// `uint8` output. Each pass reads only the nonzero weights and casts pixels as it reads.
     static func resized(_ pixels: MLXArray, height: Int, width: Int) -> MLXArray {
         if Device.defaultDevice().deviceType == .cpu {
-            let rows = MediaProcessing.antialiasedBicubicWeights(
-                input: pixels.dim(2), output: height)
-            let columns = MediaProcessing.antialiasedBicubicWeights(
-                input: pixels.dim(3), output: width)
+            let rows = antialiasedBicubicWeights(inputSize: pixels.dim(2), outputSize: height)
+            let columns = antialiasedBicubicWeights(inputSize: pixels.dim(3), outputSize: width)
             let resized = matmul(matmul(rows, pixels.asType(.float32)), columns.transposed())
             return round(clip(resized * 255, min: 0, max: 255)) / 255
         }
         var pixels = pixels
         for (axis, length) in [(2, height), (3, width)] where pixels.dim(axis) != length {
-            let weights = MediaProcessing.antialiasedBicubicWeights(
-                input: pixels.dim(axis), output: length)
+            let weights = antialiasedBicubicWeights(inputSize: pixels.dim(axis), outputSize: length)
             let parameters = MLXArray([
                 Int32(pixels.dim(2)), Int32(pixels.dim(3)), Int32(length),
                 Int32(axis),
