@@ -111,30 +111,18 @@ public enum MediaProcessing {
     /// - Parameters:
     ///   - image: The image to resample
     ///   - size: The target size
-    ///   - clampToExtent: Repeat the edge pixels before scaling, so border taps do not sample
-    ///     transparent black, and crop at the scaled image origin. Off by default.
     /// - Returns: The resampled image
-    public static func resampleBicubic(
-        _ image: CIImage, to size: CGSize, clampToExtent: Bool = false
-    ) -> CIImage {
+    public static func resampleBicubic(_ image: CIImage, to size: CGSize) -> CIImage {
         // Create a bicubic scale filter
 
         let yScale = size.height / image.extent.height
         let xScale = size.width / image.extent.width
 
         let filter = CIFilter.bicubicScaleTransform()
-        filter.inputImage = clampToExtent ? image.clampedToExtent() : image
+        filter.inputImage = image
         filter.scale = Float(yScale)
         filter.aspectRatio = Float(xScale / yScale)
         let scaledImage = filter.outputImage!
-
-        if clampToExtent {
-            let target = CGRect(
-                x: image.extent.origin.x * xScale, y: image.extent.origin.y * yScale,
-                width: size.width, height: size.height)
-            return scaledImage.cropped(to: target)
-                .transformed(by: CGAffineTransform(translationX: -target.minX, y: -target.minY))
-        }
 
         // Create a rect with the exact dimensions we want
         let exactRect = CGRect(
@@ -670,13 +658,10 @@ extension CIImage {
         case lanczos
     }
 
-    /// `clampToExtent` applies to `.bicubic`; see ``MediaProcessing/resampleBicubic(_:to:clampToExtent:)``.
-    public func resampled(
-        to size: CGSize, method: ResamplingMethod = .bicubic, clampToExtent: Bool = false
-    ) -> CIImage {
+    public func resampled(to size: CGSize, method: ResamplingMethod = .bicubic) -> CIImage {
         switch method {
         case .bicubic:
-            return MediaProcessing.resampleBicubic(self, to: size, clampToExtent: clampToExtent)
+            return MediaProcessing.resampleBicubic(self, to: size)
         case .lanczos:
             return MediaProcessing.resampleLanczos(self, to: size)
         }

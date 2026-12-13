@@ -96,6 +96,43 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         XCTAssertGreaterThan(blue[1].item(Float.self), red[1].item(Float.self))
     }
 
+    /// Byte sums per channel of mlx-vlm 0.8.0's views of a 900x700 pattern, from Pillow:
+    /// `ImageOps.pad(image, (1024, 1024), color=(127, 127, 127))`, `dynamic_preprocess`'s six
+    /// tiles, and base mode's `ImageOps.pad(image.resize((640, 640)), ...)`.
+    func testViewsMatchPillowBytes() async throws {
+        let processor = try makeProcessor()
+        var bytes = [UInt8]()
+        for y in 0 ..< 700 {
+            for x in 0 ..< 900 {
+                for c in 0 ..< 3 { bytes.append(UInt8((x * 3 + y * 5 + c * 85) % 256)) }
+            }
+        }
+        let page = UserInput.Image.array(MLXArray(bytes, [700, 900, 3]))
+        func sums(_ views: MLXArray) -> [[Int]] {
+            let restored = round((views.asType(.float32) * 0.5 + 0.5) * 255).asType(.int32)
+            let flat = restored.sum(axes: [2, 3]).asArray(Int32.self).map(Int.init)
+            return stride(from: 0, to: flat.count, by: 3).map { Array(flat[$0 ..< $0 + 3]) }
+        }
+
+        let gundam = try await processor.internalPrepare(
+            input: UserInput(prompt: "Free OCR.", images: [page]))
+        XCTAssertEqual(gundam.imagesSpatialCrop.map { [$0.w, $0.h] }, [[3, 2]])
+        XCTAssertEqual(sums(gundam.pixelValues), [[133_597_542, 133_595_618, 133_537_215]])
+        XCTAssertEqual(
+            sums(gundam.localCrops),
+            [
+                [52_279_672, 52_226_212, 52_163_574], [52_159_059, 52_227_013, 52_282_235],
+                [52_289_658, 52_214_155, 52_174_318], [52_223_128, 52_286_151, 52_163_690],
+                [52_219_561, 52_171_160, 52_286_218], [52_234_753, 52_275_866, 52_155_469],
+            ])
+
+        let base = try await processor.internalPrepare(
+            input: UserInput(
+                prompt: "Free OCR.", images: [page],
+                additionalContext: DeepseekOCRProcessor.modeContext(.base)))
+        XCTAssertEqual(sums(base.pixelValues), [[52_234_331, 52_233_397, 52_204_267]])
+    }
+
     func testBaseModeIsSelectableAndUsesSingleViewTokenGrid() async throws {
         let processor = try makeProcessor()
         let input = UserInput(

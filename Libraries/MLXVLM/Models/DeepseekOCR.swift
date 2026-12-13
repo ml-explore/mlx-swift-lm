@@ -6,7 +6,6 @@
 //  and refactored into mlx-swift-lm's MLXVLM model interfaces.
 //
 
-import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
@@ -302,12 +301,6 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
     public var imageSeqLength: Int { _imageSeqLength ?? 576 }
     public var baseSize: Int { candidateResolutions.first?.width ?? size.longestEdge }
     public var localImageSize: Int { min(size.shortestEdge, 640) }
-    public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
-        (imageMean[0], imageMean[1], imageMean[2])
-    }
-    public var imageStdTuple: (CGFloat, CGFloat, CGFloat) {
-        (imageStd[0], imageStd[1], imageStd[2])
-    }
 
     enum CodingKeys: String, CodingKey {
         case imageMean = "image_mean"
@@ -641,65 +634,71 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         self.defaultMaxNumTiles = defaultMaxNumTiles
     }
 
-    private func preprocess(image: CIImage, side: Int, stretch: Bool = false) -> MLXArray {
-        // Match PIL ImageOps.pad(image, (side, side)): contain-resize then pad.
-        // With `stretch`, match Python's `image.resize((side, side))` first; the pad is then a no-op.
-        // Match PIL ImageOps.pad — no extra tone-curve convert (PIL keeps sRGB code values).
-        let srgb = image
-        let extent = srgb.extent.integral
-        let width = extent.width
-        let height = extent.height
-        let targetSide = CGFloat(side)
-        let contained: CGSize
-        let imRatio = width / height
-        if stretch {
-            contained = CGSize(width: targetSide, height: targetSide)
-        } else if imRatio > 1 {
-            let newHeight = (height / width * targetSide).rounded()
-            contained = CGSize(width: targetSide, height: newHeight)
-        } else if imRatio < 1 {
-            let newWidth = (width / height * targetSide).rounded()
-            contained = CGSize(width: newWidth, height: targetSide)
-        } else {
-            contained = CGSize(width: targetSide, height: targetSide)
+    /// PIL's `ImageOps.pad(image, (side, side), color=int(mean * 255))`: a bicubic resize that
+    /// keeps the aspect ratio, centred on the mean colour. With `stretch`, Python's
+    /// `image.resize((side, side))` runs first, so nothing is padded.
+    private func preprocess(image: RGB8Image, side: Int, stretch: Bool = false) -> MLXArray {
+        var size = (width: side, height: side)
+        if !stretch, image.width != image.height {
+            let ratio = Double(image.width) / Double(image.height)
+            if ratio > 1 {
+                size.height = pythonRound(Double(image.height) / Double(image.width) * Double(side))
+            } else if ratio < 1 {
+                size.width = pythonRound(Double(image.width) / Double(image.height) * Double(side))
+            }
         }
+        let resized = image.resizedPILBicubic(width: size.width, height: size.height)
+        guard size.width != side || size.height != side else { return normalized(resized) }
 
-        // Clamp before scale so bicubic edge taps don't sample empty (→ washed borders).
-        let resized = srgb.resampled(to: contained, clampToExtent: true)
-        // PIL ImageOps.pad uses color=tuple(int(mean*255) for mean in ...)
-        // i.e. 127/255 for mean 0.5 — not exact 0.5 (normalize residual ~-0.00392).
-        func pilMeanByte(_ mean: CGFloat) -> CGFloat {
-            CGFloat(Int(mean * 255)) / 255.0
+        let fill = config.imageMean.map { UInt8(Int($0 * 255)) }
+        var canvas = [UInt8](repeating: fill[0], count: side * side * 3)
+        if fill[1] != fill[0] || fill[2] != fill[0] {
+            canvas.withUnsafeMutableBufferPointer { out in
+                var i = 0
+                while i < out.count {
+                    out[i + 1] = fill[1]
+                    out[i + 2] = fill[2]
+                    i += 3
+                }
+            }
         }
-        // Core Image's default render emits linear light while Python/PIL keep
-        // sRGB code values. Compensate mid-gray: specify sRGB-encoded value so
-        // linear output equals the PIL byte-quantized mean.
-        func srgbEncode(_ linear: CGFloat) -> CGFloat {
-            if linear <= 0.0031308 { return linear * 12.92 }
-            return 1.055 * pow(linear, 1.0 / 2.4) - 0.055
+        let x = pythonRound(Double(side - size.width) * 0.5)
+        let y = pythonRound(Double(side - size.height) * 0.5)
+        for row in 0 ..< size.height {
+            let source = row * size.width * 3
+            let target = ((row + y) * side + x) * 3
+            canvas[target ..< target + size.width * 3] =
+                resized.bytes[source ..< source + size.width * 3]
         }
-        let padLinear = (
-            pilMeanByte(config.imageMean[0]),
-            pilMeanByte(config.imageMean[1]),
-            pilMeanByte(config.imageMean[2])
-        )
-        let padColor = CIColor(
-            red: srgbEncode(padLinear.0),
-            green: srgbEncode(padLinear.1),
-            blue: srgbEncode(padLinear.2))
-        let canvas = CIImage(color: padColor).cropped(
-            to: CGRect(x: 0, y: 0, width: targetSide, height: targetSide))
-        let dx = ((targetSide - contained.width) * 0.5).rounded() - resized.extent.origin.x
-        let dy = ((targetSide - contained.height) * 0.5).rounded() - resized.extent.origin.y
-        let placed = resized.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+        return normalized(RGB8Image(width: side, height: side, bytes: canvas))
+    }
 
-        // Normalize with the same byte-quantized mean PIL effectively uses in the
-        // pad region; content uses config mean (identical for 0.5 → still 0.5 after
-        // int path only affects pads). Match Python: mean/std from processor config.
-        return placed.composited(over: canvas)
-            .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
-            .asMLXArray()
-            .asType(.bfloat16)
+    /// mlx-vlm's `ImageTransform`: bytes / 255, then `(x - mean) / std` in float32, as
+    /// `[1, 3, H, W]` bfloat16.
+    private func normalized(_ image: RGB8Image) -> MLXArray {
+        let mean = MLXArray(config.imageMean.map { Float($0) }).reshaped(1, 3, 1, 1)
+        let std = MLXArray(config.imageStd.map { Float($0) }).reshaped(1, 3, 1, 1)
+        let pixels =
+            MLXArray(image.bytes, [1, image.height, image.width, 3])
+            .asType(.float32).transposed(0, 3, 1, 2) / 255
+        return ((pixels - mean) / std).asType(.bfloat16)
+    }
+
+    /// The upright RGB bytes mlx-vlm's `load_image` reads (`exif_transpose`, `convert("RGB")`),
+    /// scaled with PIL's bicubic to fit `resize` when the caller sets one.
+    private static func decode(_ media: UserInput.Image, fittingIn resize: CGSize?) throws
+        -> RGB8Image
+    {
+        let image = try RGB8Image(media)
+        guard let resize else { return image }
+        let upright = CGSize(width: image.width, height: image.height)
+        guard MediaProcessing.bestFitScale(upright, in: resize).isFinite else {
+            throw VLMError.processing("resize must be a positive size, not \(resize)")
+        }
+        let fit = MediaProcessing.bestFit(upright, in: resize)
+        let (width, height) = (max(1, Int(fit.width)), max(1, Int(fit.height)))
+        guard width != image.width || height != image.height else { return image }
+        return image.resizedPILBicubic(width: width, height: height)
     }
 
     private func imageTokenId() -> Int {
@@ -791,12 +790,12 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         return bestRatio
     }
 
-    private func dynamicPreprocess(image: CIImage, maxNum: Int = Self.deepseekMaxNumTiles) -> (
+    private func dynamicPreprocess(image: RGB8Image, maxNum: Int = Self.deepseekMaxNumTiles) -> (
         [MLXArray], Int, Int
     ) {
         let tileSize = config.localImageSize
-        let width = image.extent.width
-        let height = image.extent.height
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
         let aspectRatio = width / height
         let cappedMax = max(2, maxNum)
 
@@ -825,24 +824,13 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
         let targetWidth = tileSize * tilesWide
         let targetHeight = tileSize * tilesHigh
-        let resized = image.resampled(
-            to: .init(width: targetWidth, height: targetHeight), clampToExtent: true)
-
-        var processed = [MLXArray]()
-        for block in 0 ..< (tilesWide * tilesHigh) {
-            let x = (block % tilesWide) * tileSize
-            // Python crops rows from the top; Core Image puts y = 0 at the bottom.
-            let y = (tilesHigh - 1 - block / tilesWide) * tileSize
-            let cropRect = CGRect(x: x, y: y, width: tileSize, height: tileSize)
-            let crop =
-                resized
-                .cropped(to: cropRect)
-                .transformed(by: .init(translationX: -cropRect.minX, y: -cropRect.minY))
-            processed.append(
-                crop
-                    .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
-                    .asMLXArray()
-                    .asType(.bfloat16))
+        // Python's `image.resize((target_width, target_height))`, then crops row by row from the top.
+        let resized = image.resizedPILBicubic(width: targetWidth, height: targetHeight)
+        let processed = (0 ..< tilesWide * tilesHigh).map { block in
+            normalized(
+                resized.cropped(
+                    x: (block % tilesWide) * tileSize, y: (block / tilesWide) * tileSize,
+                    width: tileSize, height: tileSize))
         }
 
         return (processed, tilesWide, tilesHigh)
@@ -853,7 +841,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     }
 
     private func encodePage(
-        image: CIImage,
+        image: RGB8Image,
         mode: Mode,
         maxNumTiles: Int,
         basePadSide: Int
@@ -861,9 +849,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         switch mode {
         case .gundam:
             let pixelValues = preprocess(image: image, side: config.baseSize)
-            if image.extent.width <= CGFloat(config.localImageSize)
-                && image.extent.height <= CGFloat(config.localImageSize)
-            {
+            if image.width <= config.localImageSize && image.height <= config.localImageSize {
                 return (pixelValues, [], 1, 1)
             }
             let (crops, widthTiles, heightTiles) = dynamicPreprocess(
@@ -947,7 +933,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         var imagePromptTokens = [[Int]]()
 
         for media in input.images {
-            let image = MediaProcessing.apply(try media.asCIImage(), processing: input.processing)
+            let image = try Self.decode(media, fittingIn: input.processing.resize)
             let encoded = try encodePage(
                 image: image, mode: mode, maxNumTiles: maxNumTiles, basePadSide: basePadSide)
             pixelList.append(encoded.pixelValues)
@@ -2228,4 +2214,9 @@ private final class MultiModalProjector: Module {
     func callAsFunction(_ features: MLXArray) -> MLXArray {
         layers(features)
     }
+}
+
+/// Python's `round`, which rounds halves to even.
+private func pythonRound(_ x: Double) -> Int {
+    Int(x.rounded(.toNearestOrEven))
 }
