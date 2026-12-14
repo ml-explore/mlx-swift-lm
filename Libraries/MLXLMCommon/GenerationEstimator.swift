@@ -27,7 +27,7 @@ public struct GenerationEstimator: Sendable, Hashable {
     /// Combine the layers of a target model and its drafter to estimate both.
     public init(cache: Cache) {
         self.cache = cache
-        self.decode = Decode(layers: cache.layers)
+        self.decode = Decode(layers: cache.layers.filter { !$0.isAuxiliary })
     }
 }
 
@@ -39,7 +39,8 @@ extension GenerationEstimator {
     /// mixture-of-experts model reads only the experts it routes to, and a
     /// vision tower is not read while decoding text. The cache it attends to
     /// leaves out a rotating layer's rewind reserve, which is stored but not
-    /// read.
+    /// read, and auxiliary caches such as indexer keys, which a step reads only
+    /// in part.
     public struct Decode: Sendable, Hashable {
         /// The layers the step reads from.
         let layers: [Cache.Layer]
@@ -60,9 +61,9 @@ extension GenerationEstimator {
     /// The memory a cache will hold as the context grows.
     ///
     /// Sliding windows, recurrent state, the requested capacity and rewind reserve,
-    /// and the ``KVCacheConfiguration`` strategy and its compression start are
-    /// accounted for. Only the cache is estimated: the activations of a prefill step
-    /// and the model's weights are not.
+    /// the ``KVCacheConfiguration`` strategy and its compression start, and auxiliary
+    /// caches that grow with the context are accounted for. Only the cache is
+    /// estimated: the activations of a prefill step and the model's weights are not.
     ///
     /// A compressed cache stores tokens in full precision until it holds more than
     /// its compression start. Generation compresses it after a prefill or a decode
@@ -99,6 +100,9 @@ extension GenerationEstimator {
             /// The most tokens the layer retains, including any rewind reserve.
             /// `nil` when the layer is unbounded.
             public let capacity: Int?
+
+            /// Whether the layer is an ``AuxiliaryKVCache``, which ``Decode`` leaves out.
+            var isAuxiliary = false
 
             public init(
                 path: [Int],
@@ -310,7 +314,20 @@ extension GenerationEstimator.Cache {
             } else {
                 [[Int]: Measurement]()
             }
-        self.init(layers: leaves.map { $0.estimatedLayer(compressed: compressed[$0.path]) })
+        // Cache policy skips auxiliary caches, but the ones that grow hold memory per token.
+        let growing = KVCacheTree.leaves(in: cache, includingAuxiliary: true).compactMap {
+            leaf -> Layer? in
+            guard let growing = leaf.cache as? any GrowingAuxiliaryKVCache else { return nil }
+            let growth = growing.estimatedGrowth
+            var layer = Layer(
+                path: leaf.path, kind: CacheLayerKind(cache: leaf.cache), strategy: nil,
+                bytesPerToken: growth.bytesPerToken, fixedBytes: growth.fixedBytes,
+                capacity: nil)
+            layer.isAuxiliary = true
+            return layer
+        }
+        self.init(
+            layers: leaves.map { $0.estimatedLayer(compressed: compressed[$0.path]) } + growing)
     }
 
     struct Measurement {

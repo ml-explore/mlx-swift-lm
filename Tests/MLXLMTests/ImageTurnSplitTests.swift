@@ -54,6 +54,13 @@ import Testing
             imageTokenId: 10, tokensPerImage: 4, text: 11 ..< 100,
             image: { .init(pixels: MLXRandom.normal([1, 16, 16, 3])) }),
         Subject(
+            name: "GraniteDocling",
+            make: {
+                GraniteDocling(try decode(GraniteDoclingConfiguration.self, graniteDoclingJSON))
+            },
+            imageTokenId: 9, tokensPerImage: 4, text: 10 ..< 50,
+            image: { .init(pixels: MLXRandom.normal([1, 16, 16, 3])) }),
+        Subject(
             name: "Gemma3", make: { Gemma3(try decode(Gemma3Configuration.self, gemma3JSON)) },
             imageTokenId: Gemma3.imageTokenId, tokensPerImage: 4, text: 1 ..< 1000,
             image: { .init(pixels: MLXRandom.normal([1, 3, 16, 16]), frames: [THW(1, 16, 16)]) }),
@@ -261,6 +268,23 @@ private let idefics3JSON = """
         "vision_config": {
             "model_type": "siglip_vision_model", "hidden_size": 32, "num_hidden_layers": 1,
             "num_attention_heads": 2, "intermediate_size": 64, "patch_size": 4, "image_size": 16
+        }
+    }
+    """
+
+private let graniteDoclingJSON = """
+    {
+        "model_type": "granite_docling", "image_token_id": 9,
+        "text_config": {
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 3,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "vocab_size": 50,
+            "attention_multiplier": 0.125, "embedding_multiplier": 12, "logits_scaling": 4,
+            "residual_multiplier": 0.25
+        },
+        "vision_config": {
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 2,
+            "num_attention_heads": 2, "image_size": 16, "patch_size": 4,
+            "out_hidden_size": 16, "scale_factor": 2, "deepstack_visual_indexes": [0, 1]
         }
     }
     """

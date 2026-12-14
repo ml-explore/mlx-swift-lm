@@ -2,9 +2,10 @@
 //
 // Verifies `Qwen3VLProcessorConfiguration` decodes the new-style
 // `size.{longest_edge, shortest_edge}` pixel-area budget that recent Qwen3-VL
-// configs ship, in addition to the legacy `min_pixels`/`max_pixels`. Also
-// verifies the narrow Qwen3.5/3.6 fallback used when otherwise valid VLM
-// repositories omit processor metadata.
+// configs ship, in addition to the legacy `min_pixels`/`max_pixels`, and the
+// transformers 5 `processor_config.json` layout that nests the keys under
+// `image_processor`. Also verifies the narrow Qwen3.5/3.6 fallback used when
+// otherwise valid VLM repositories omit processor metadata.
 
 import Foundation
 import XCTest
@@ -68,6 +69,51 @@ final class Qwen3VLProcessorConfigTests: XCTestCase {
             ))
         XCTAssertEqual(cfg.minPixels, 100)
         XCTAssertEqual(cfg.maxPixels, 999)
+    }
+
+    /// numind/NuExtract3-mlx-4bits ships only a transformers 5 `processor_config.json`.
+    func testNestedProcessorConfigMatchesFlatPreprocessorConfig() throws {
+        let nested = try decode(
+            """
+            {
+                "image_processor": {
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_processor_type": "Qwen3VLImageProcessor",
+                    "image_std": [0.5, 0.5, 0.5],
+                    "max_pixels": 16777216,
+                    "merge_size": 2,
+                    "min_pixels": 65536,
+                    "patch_size": 16,
+                    "temporal_patch_size": 2
+                },
+                "processor_class": "Qwen3VLProcessor"
+            }
+            """)
+        let flat = try decode(
+            """
+            {
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_processor_type": "Qwen3VLImageProcessor",
+                "image_std": [0.5, 0.5, 0.5],
+                "max_pixels": 16777216,
+                "merge_size": 2,
+                "min_pixels": 65536,
+                "patch_size": 16,
+                "processor_class": "Qwen3VLProcessor",
+                "temporal_patch_size": 2
+            }
+            """)
+
+        for cfg in [nested, flat] {
+            XCTAssertEqual(cfg.imageMean, [0.5, 0.5, 0.5])
+            XCTAssertEqual(cfg.imageStd, [0.5, 0.5, 0.5])
+            XCTAssertEqual(cfg.minPixels, 65_536)
+            XCTAssertEqual(cfg.maxPixels, 16_777_216)
+            XCTAssertEqual(cfg.mergeSize, 2)
+            XCTAssertEqual(cfg.patchSize, 16)
+            XCTAssertEqual(cfg.temporalPatchSize, 2)
+            XCTAssertEqual(cfg.imageProcessorType, "Qwen3VLImageProcessor")
+        }
     }
 
     /// No budget at all falls back to the historical defaults.

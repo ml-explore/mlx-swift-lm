@@ -187,6 +187,36 @@ final class KVCacheCheckpointTests: XCTestCase {
         }
     }
 
+    func testRotatingCheckpointSurvivesSingleTokenAttendWrites() throws {
+        for attend in [false, true] {
+            // A requested capacity defers the checkpoint copy until a write evicts.
+            let entry = try KVCacheConfiguration.Capacity(maxTokens: 4, preservedPrefixTokens: 0)
+                .makeRotatingCache(rewindCapacity: 2)
+            let live = KVCacheStorage([entry], plan: .disabled)
+            let prefill = rows(0 ..< 3)
+            _ = entry.update(keys: prefill, values: prefill)
+            live.commitProcessedTokens(3)
+            let checkpoint = try XCTUnwrap(live.checkpoint())
+            let reference = entry.copy()
+            for position in 3 ..< 10 {
+                let row = rows(position ..< position + 1)
+                if attend {
+                    _ = entry.updateAndAttend(
+                        queries: row, keys: row, values: row, scale: 1, mask: .none)
+                } else {
+                    _ = entry.update(keys: row, values: row)
+                }
+                live.commitProcessedTokens(1)
+            }
+            XCTAssertTrue(live.restore(checkpoint), "attend: \(attend)")
+            let row = rows(3 ..< 4)
+            let actual = live.cache[0].update(keys: row, values: row)
+            let expected = reference.update(keys: row, values: row)
+            XCTAssertEqual(actual.0.asArray(Float.self), expected.0.asArray(Float.self))
+            XCTAssertEqual(actual.1.asArray(Float.self), expected.1.asArray(Float.self))
+        }
+    }
+
     private func requested(maxSize: Int) throws -> RotatingKVCache {
         try KVCacheConfiguration.Capacity(maxTokens: maxSize).makeRotatingCache()
     }

@@ -331,14 +331,25 @@ public struct Inkling2Processor: UserInputProcessor {
         MLXArray, THW
     ) {
         var image = MediaProcessing.apply(image, processing: processing)
+        // The resampler scales the extent's origin too and then crops at zero.
+        image = image.transformed(
+            by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         if let maxPixels = processing?.maxPixels {
             let area = image.extent.width * image.extent.height
             if area > CGFloat(maxPixels) {
                 let scale = (CGFloat(maxPixels) / area).squareRoot()
-                let size = CGSize(
-                    width: max(1, (image.extent.width * scale).rounded(.down)),
-                    height: max(1, (image.extent.height * scale).rounded(.down)))
-                image = MediaProcessing.resampleBicubic(image, to: size)
+                var width = max(1, (image.extent.width * scale).rounded(.down))
+                var height = max(1, (image.extent.height * scale).rounded(.down))
+                // Raising the short side to one pixel can leave the area over the limit.
+                if width * height > CGFloat(maxPixels) {
+                    if width >= height {
+                        width = max(1, (CGFloat(maxPixels) / height).rounded(.down))
+                    } else {
+                        height = max(1, (CGFloat(maxPixels) / width).rounded(.down))
+                    }
+                }
+                image = MediaProcessing.resampleBicubic(
+                    image, to: CGSize(width: width, height: height))
             }
         }
         image = MediaProcessing.inSRGBToneCurveSpace(image)
@@ -393,12 +404,21 @@ public struct Inkling2Processor: UserInputProcessor {
 
     public func prepare(input: UserInput) async throws -> LMInput {
         guard input.videos.isEmpty else { throw VLMError.singleMediaTypeAllowed }
+        guard input.audios.isEmpty else {
+            throw VLMError.processing("Inkling 2 does not accept audio")
+        }
 
         let messages = Qwen2VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
         var tokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
 
+        // Checked before any image is preprocessed.
+        let imageTokens = tokens.count { $0 == config.imageTokenId }
+        guard imageTokens == input.images.count else {
+            throw VLMError.processing(
+                "The prompt has \(imageTokens) image tokens for \(input.images.count) images")
+        }
         guard !input.images.isEmpty else {
             return LMInput(text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)))
         }
@@ -414,16 +434,9 @@ public struct Inkling2Processor: UserInputProcessor {
                 expanded.append(token)
                 continue
             }
-            guard imageIndex < processed.count else {
-                throw VLMError.processing("The prompt has more image tokens than images")
-            }
             let count = processed[imageIndex].1.product / merge
             expanded += Array(repeating: config.imageTokenId, count: count)
             imageIndex += 1
-        }
-        guard imageIndex == processed.count else {
-            throw VLMError.processing(
-                "The prompt has \(imageIndex) image tokens for \(processed.count) images")
         }
         tokens = expanded
 

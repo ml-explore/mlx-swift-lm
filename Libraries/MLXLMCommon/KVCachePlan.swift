@@ -361,18 +361,18 @@ package final class KVCacheStorage {
         fileprivate let leaves: [Leaf]
 
         package var retainedBytes: Int {
-            innerState().reduce(0) { $0 + $1.nbytes }
+            // A copied leaf keeps what the cache kept, rollback windows included.
+            leaves.flatMap { leaf -> [MLXArray] in
+                guard case .copy(let copy as any KVCacheRetainedArrays) = leaf.recovery else {
+                    return leaf.recovery.innerState()
+                }
+                return copy.retainedArrays
+            }
+            .reduce(0) { $0 + $1.nbytes }
         }
 
         package func innerState() -> [MLXArray] {
-            leaves.flatMap { leaf -> [MLXArray] in
-                switch leaf.recovery {
-                case .trim: []
-                case .copy(let copy): copy.innerState()
-                case .deferredCopy(let checkpoint): checkpoint.copy?.innerState() ?? []
-                case .varianceNormalized(let checkpoint): checkpoint.innerState()
-                }
-            }
+            leaves.flatMap { $0.recovery.innerState() }
         }
 
         fileprivate struct Leaf {
@@ -386,6 +386,15 @@ package final class KVCacheStorage {
             case copy(KVCache)
             case deferredCopy(RotatingKVCache.DeferredCheckpointCopy)
             case varianceNormalized(VarianceNormalizedKVCache.Checkpoint)
+
+            func innerState() -> [MLXArray] {
+                switch self {
+                case .trim: []
+                case .copy(let copy): copy.innerState()
+                case .deferredCopy(let checkpoint): checkpoint.copy?.innerState() ?? []
+                case .varianceNormalized(let checkpoint): checkpoint.innerState()
+                }
+            }
 
             func canRestore(_ leaf: KVCacheLeaf) -> Bool {
                 switch self {

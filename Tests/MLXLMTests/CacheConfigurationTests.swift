@@ -658,3 +658,37 @@ private struct LegacyCacheCalls {
     let status = try model.cacheStatus(parameters: parameters)
     #expect(status.capacityDisposition == .fullyApplied)
 }
+
+@Test func cacheStatusCountsConvolutionRollbackWindows() {
+    let cache = ConvolutionStatesCache(slots: 2, stateLength: 3, maximumRewind: 8)
+    let channels = 16
+    func states(_ rows: Int) -> [MLXArray] {
+        (0 ..< 2).map { _ in MLXArray.zeros([1, rows, channels]) }
+    }
+    let stateBytes = 2 * 3 * channels * 4
+
+    // A write the cache can rewind keeps each slot's window of state and inputs.
+    cache.commit(states: states(3), windows: states(3 + 8), count: 8)
+    #expect(KVCacheStatus(cache: [cache]).memoryBytes == stateBytes + 2 * (3 + 8) * channels * 4)
+
+    // A rewind keeps the window for the positions that are still rewindable.
+    cache.trim(2)
+    #expect(KVCacheStatus(cache: [cache]).memoryBytes == stateBytes + 2 * (3 + 8) * channels * 4)
+
+    // A write too wide to rewind drops the windows.
+    cache.commit(states: states(3), windows: states(3 + 9), count: 9)
+    #expect(KVCacheStatus(cache: [cache]).memoryBytes == stateBytes)
+}
+
+/// A checkpoint's copy shares the cache's windows, so it retains them too.
+@Test func checkpointRetainedBytesCountConvolutionRollbackWindows() throws {
+    let cache = ConvolutionStatesCache(slots: 2, stateLength: 3, maximumRewind: 8)
+    let channels = 16
+    func states(_ rows: Int) -> [MLXArray] {
+        (0 ..< 2).map { _ in MLXArray.zeros([1, rows, channels]) }
+    }
+    cache.commit(states: states(3), windows: states(3 + 8), count: 8)
+
+    let checkpoint = try #require(KVCacheStorage([cache], plan: .disabled).checkpoint())
+    #expect(checkpoint.retainedBytes == KVCacheStatus(cache: [cache]).memoryBytes)
+}

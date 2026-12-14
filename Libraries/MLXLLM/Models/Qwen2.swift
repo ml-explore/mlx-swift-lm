@@ -199,6 +199,14 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
         return out
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: nextTokenVocabularyProjection(
+                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var weights = weights
 
