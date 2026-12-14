@@ -231,6 +231,7 @@ public class UserInputTests: XCTestCase {
             ("Gemma4", { Gemma4MessageGenerator().generate(message: $0) }),
             ("FastVLM", { FastVLMMessageGenerator().generate(message: $0) }),
             ("GlmOcr", { GlmOcrMessageGenerator().generate(message: $0) }),
+            ("GraniteDocling", { GraniteDoclingMessageGenerator().generate(message: $0) }),
             ("Mistral3", { Mistral3MessageGenerator().generate(message: $0) }),
         ]
 

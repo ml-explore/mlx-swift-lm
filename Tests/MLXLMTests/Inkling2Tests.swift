@@ -5,6 +5,7 @@ import Foundation
 import MLX
 import MLXNN
 import Testing
+import XCTest
 
 @testable import MLXLMCommon
 @testable import MLXVLM
@@ -1621,5 +1622,48 @@ struct Inkling2ProcessorTests {
         #expect(row.dtype == .int32 && col.dtype == .int32)
         #expect(row.asArray(Int32.self) == rows)
         #expect(col.asArray(Int32.self) == cols)
+    }
+}
+
+// MARK: - Memory that grows with the input
+
+final class Inkling2PrefillMemoryTests: XCTestCase {
+
+    /// A text prefill embeds each chunk on its own, so it never holds the whole prompt's
+    /// embeddings. With bounded caches, a 4 times longer prompt then raises the peak by much
+    /// less than its extra embeddings.
+    func testTextPrefillHoldsTheEmbeddingsOfOneChunk() throws {
+        let model = try Inkling2ModelTests.makeModel()
+        func peakGrowth(_ length: Int) throws -> Int {
+            let tokens = MLXArray((0 ..< length).map { Int32(($0 * 5 + 1) % 48) })
+                .reshaped(1, -1)
+            let parameters = GenerateParameters(
+                kvCache: KVCacheConfiguration(capacity: try .init(maxTokens: 64)))
+            let cache = try model.newCache(parameters: parameters)
+            eval(tokens)
+            Memory.clearCache()
+            let baseline = Memory.activeMemory
+            Memory.peakMemory = 0
+            let result = try model.prepare(
+                LMInput(tokens: tokens), cache: cache, state: nil, prefill: .init(stepSize: 64))
+            guard case .logits(let output) = result else {
+                XCTFail("prepare did not return logits")
+                return 0
+            }
+            eval(output.logits)
+            return Memory.peakMemory - baseline
+        }
+        // The peak is global to the process, and tests running in parallel can raise it, so
+        // keep the lowest of a few runs.
+        func lowestPeakGrowth(_ length: Int) throws -> Int {
+            try (0 ..< 3).map { _ in try peakGrowth(length) }.min()!
+        }
+        let (short, long) = (4_096, 16_384)
+        let shortGrowth = try lowestPeakGrowth(short)
+        let longGrowth = try lowestPeakGrowth(long)
+        let extraEmbeddingBytes = (long - short) * 64 * MemoryLayout<Float>.size
+        XCTAssertLessThan(
+            longGrowth - shortGrowth, extraEmbeddingBytes / 2,
+            "peak grew by \(shortGrowth) bytes for \(short) tokens, \(longGrowth) for \(long)")
     }
 }

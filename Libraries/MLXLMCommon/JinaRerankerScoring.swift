@@ -103,6 +103,7 @@ extension ModelContainer {
                     input: input, documentCount: block.count,
                     stepSize: min(options.prefillStepSize, options.maxBatchTokens))
             }
+            try Task.checkCancellation()
             return jinaFusedScores(embeddings)
         }
     }

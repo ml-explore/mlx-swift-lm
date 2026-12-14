@@ -5,10 +5,9 @@
 // `src/libImaging/Resample.c`, and the pass order of `Image.resize`, from Pillow
 // (https://github.com/python-pillow/Pillow). Copyright © 1997-2011 by Secret Labs AB,
 // © 1995-2011 by Fredrik Lundh and contributors, © 2010 by Jeffrey 'Alex' Clark and
-// contributors. MIT-CMU; see NOTICE_MLXDecisions.md.
+// contributors. MIT-CMU; see NOTICE_MLXVLM.md.
 
 import Foundation
-import MLXVLM
 
 extension ResampleTaps {
     /// Pillow `precompute_coeffs` and `normalize_coeffs_8bpc` with the bicubic filter: weights
@@ -61,7 +60,7 @@ extension RGB8Image {
     /// PIL `Image.resize((width, height), Image.Resampling.BICUBIC)` on the RGB image
     /// `oriented(orientation)`, without `box` or `reducing_gap`. Large images run on the GPU
     /// with the same bytes, as `resized` does.
-    func resizedPILBicubic(
+    package func resizedPILBicubic(
         width newWidth: Int, height newHeight: Int, orientation: Int = 1
     ) -> RGB8Image {
         precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")

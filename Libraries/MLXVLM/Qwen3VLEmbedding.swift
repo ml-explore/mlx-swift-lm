@@ -123,6 +123,15 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
         return try await embedParts(inputs, instruction: instruction)
     }
 
+    /// Evicts the cached vision encoder while keeping the text model. The next image loads it
+    /// again.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        await container.evict(components)
+    }
+
     /// Returns one unit-length float32 vector, pooling the checkpoint's terminal token.
     public func embed(
         _ input: consuming sending Input, instruction: String = defaultInstruction

@@ -47,3 +47,11 @@ package func quantizedVocabularyProjectionInput(_ hidden: MLXArray, projection: 
     }
     return start > 0 ? hidden[0..., start..., 0...] : hidden
 }
+
+/// Project the rows the next token needs through a separate head or the tied input embedding.
+package func nextTokenVocabularyProjection(
+    _ hidden: MLXArray, head: Linear?, embedding: Embedding
+) -> MLXArray {
+    let rows = quantizedVocabularyProjectionInput(hidden, projection: head ?? embedding)
+    return head?(rows) ?? embedding.asLinear(rows)
+}

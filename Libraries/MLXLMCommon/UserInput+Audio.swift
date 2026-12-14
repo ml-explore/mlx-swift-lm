@@ -59,15 +59,28 @@ extension UserInput.Audio {
         }
 
         let source = file.processingFormat
-        let frames = AVAudioFrameCount(file.length)
-        guard frames > 0 else { return [] }
-        guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames) else {
+        guard file.length > 0 else { return [] }
+
+        // Read a second at a time: the whole file in its own format can take several
+        // times the memory of the converted samples. A shorter file needs no more.
+        let chunkFrames = AVAudioFrameCount(
+            min(file.length, AVAudioFramePosition(max(1, source.sampleRate.rounded(.up)))))
+        guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: chunkFrames) else {
             throw UserInputError.unableToLoad(url)
         }
-        try file.read(into: input)
+
+        let ratio = target.sampleRate / source.sampleRate
+        var result: [Float] = []
+        result.reserveCapacity(
+            Int((Double(file.length) * ratio).rounded(.up)) * Int(target.channelCount))
 
         if source.sampleRate == target.sampleRate, source.channelCount == 1, channels == 1 {
-            return samples(input)
+            while file.framePosition < file.length {
+                try file.read(into: input, frameCount: chunkFrames)
+                guard input.frameLength > 0 else { break }
+                appendSamples(of: input, to: &result)
+            }
+            return result
         }
 
         guard let converter = AVAudioConverter(from: source, to: target) else {
@@ -75,26 +88,34 @@ extension UserInput.Audio {
         }
         converter.downmix = true
 
-        let ratio = target.sampleRate / source.sampleRate
-        let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up)) + 1024
-        var result: [Float] = []
-        var consumed = false
+        let capacity = AVAudioFrameCount((Double(chunkFrames) * ratio).rounded(.up)) + 1024
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+            throw UserInputError.unableToLoad(url)
+        }
+        var readError: Error?
         while true {
-            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
-                throw UserInputError.unableToLoad(url)
-            }
             var error: NSError?
             let status = converter.convert(to: output, error: &error) { _, inputStatus in
-                if consumed {
+                do {
+                    if file.framePosition < file.length {
+                        try file.read(into: input, frameCount: chunkFrames)
+                    } else {
+                        input.frameLength = 0
+                    }
+                } catch {
+                    readError = error
+                    input.frameLength = 0
+                }
+                guard input.frameLength > 0 else {
                     inputStatus.pointee = .endOfStream
                     return nil
                 }
-                consumed = true
                 inputStatus.pointee = .haveData
                 return input
             }
+            if let readError { throw readError }
             if let error { throw error }
-            result.append(contentsOf: samples(output))
+            appendSamples(of: output, to: &result)
             switch status {
             case .haveData:
                 continue
@@ -108,11 +129,11 @@ extension UserInput.Audio {
         }
     }
 
-    /// Interleaved float samples of `buffer`.
-    private static func samples(_ buffer: AVAudioPCMBuffer) -> [Float] {
-        guard let data = buffer.floatChannelData else { return [] }
+    /// Appends the interleaved float samples of `buffer` to `result`.
+    private static func appendSamples(of buffer: AVAudioPCMBuffer, to result: inout [Float]) {
+        guard let data = buffer.floatChannelData else { return }
         let count = Int(buffer.frameLength) * Int(buffer.format.channelCount)
-        return Array(UnsafeBufferPointer(start: data[0], count: count))
+        result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: count))
     }
 
     private static func decodeWithAssetReader(

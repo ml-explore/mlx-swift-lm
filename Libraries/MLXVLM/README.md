@@ -73,6 +73,8 @@ The following models have been tried:
 - HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx
 - mlx-community/Muse-Glimmer-30B-4bit
 - mlx-community/Inkling-2-Mini-4bit
+- ibm-granite/granite-docling-v2-500m-mlx
+- ibm-granite/granite-docling-v2-2b-mlx
 
 Currently supported model types are:
 
@@ -86,6 +88,7 @@ Currently supported model types are:
 - muse_glimmer
 - inkling2, inkling2_loop
 - diffusion_gemma
+- granite_docling
 
 ## DiffusionGemma
 
@@ -136,6 +139,23 @@ one image token. Set `UserInput.Processing.maxPixels` to bound the image tokens.
 KV caches can be full precision or affine quantized (`kvBits`); TurboQuant and the
 variance-normalized caches are not supported. Rotating capacity can retain a tail,
 but not a pinned prefix.
+
+## Granite Docling
+
+Granite Docling V2 (`granite_docling`) loads through `VLMModelFactory` and converts page
+images to DocLang. Use the prompt `<doclang>` and keep special tokens when you decode,
+because the tags in the output are tokens. The processor splits each page into
+512-pixel tiles. `ChatSession` resizes images to fit 512 x 512 by default, so pass
+`processing: .init()` to keep the page's resolution.
+
+The 500M checkpoint has a fine connector path with four times as many image tokens for
+each tile, and a density router that predicts which pages need it. The processor writes
+the coarse layout unless `additionalContext` sets `GraniteDoclingProcessor.fineRouteKey`
+to `true`, or to a `[Bool]` with one value for each page. The route changes the prompt
+length, so to follow the router, prepare the input, call
+`GraniteDocling.predictFineRoutes(_:)`, and prepare the input again with the routes that
+it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
+the checkpoints is not used.
 
 See [llm-tool](../../Tools/llm-tool)
 

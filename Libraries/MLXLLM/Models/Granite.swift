@@ -200,6 +200,14 @@ public class GraniteModel: Module, LLMModel, KVCacheDimensionProvider {
         return out / logitsScaling
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let logits = nextTokenVocabularyProjection(
+            model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens)
+        return .init(logits: logits / logitsScaling)
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)

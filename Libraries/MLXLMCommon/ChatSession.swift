@@ -61,7 +61,7 @@ public struct SpeculativeDecodingConfig: Sendable {
 
     package enum Strategy: Sendable {
         case draftModel(DraftModelSource)
-        case mtp(MTPDrafterContainer, blockSize: Int)
+        case mtp(MTPDrafterContainer, blockSize: Int, sizing: MTPBlockSizing)
     }
 
     package let strategy: Strategy
@@ -130,18 +130,22 @@ public struct SpeculativeDecodingConfig: Sendable {
     ///
     /// - Parameters:
     ///   - mtpDrafter: drafter that proposes `blockSize - 1` tokens per verification cycle
-    ///   - blockSize: total number of tokens in each verification block
+    ///   - blockSize: total number of tokens in each verification block, or the largest block
+    ///     when `blockSizing` is ``MTPBlockSizing/adaptive``
+    ///   - blockSizing: whether every round verifies `blockSize` tokens, or the block expected
+    ///     to emit tokens fastest
     /// - Throws: ``SpeculativeDecodingConfigurationError/invalidMTPBlockSize(_:)``
     ///   when `blockSize` is smaller than 2.
     public init(
         mtpDrafter: MTPDrafterContainer,
-        blockSize: Int = 2
+        blockSize: Int = 2,
+        blockSizing: MTPBlockSizing = .fixed
     ) throws {
         guard blockSize >= 2 else {
             throw SpeculativeDecodingConfigurationError.invalidMTPBlockSize(blockSize)
         }
 
-        self.strategy = .mtp(mtpDrafter, blockSize: blockSize)
+        self.strategy = .mtp(mtpDrafter, blockSize: blockSize, sizing: blockSizing)
         self.numDraftTokens = blockSize - 1
         self.memoryPolicy = nil
     }
@@ -1664,7 +1668,7 @@ public final class ChatSession {
 
                         let mtpDrafter: (any MTPDrafterModel)?
                         if let speculativeDecoding,
-                            case .mtp(let drafterContainer, _) = speculativeDecoding.strategy
+                            case .mtp(let drafterContainer, _, _) = speculativeDecoding.strategy
                         {
                             mtpDrafter = await drafterContainer.perform { context in
                                 SendableBox(context.model)
@@ -2161,7 +2165,7 @@ public final class ChatSession {
                             }
                             generation = try defaultGeneration()
                         } else if let speculativeDecoding,
-                            case .mtp(_, let blockSize) = speculativeDecoding.strategy,
+                            case .mtp(_, let blockSize, let sizing) = speculativeDecoding.strategy,
                             let drafter = mtpDrafter
                         {
                             conversation?.allowsMTPRecovery = false
@@ -2175,6 +2179,7 @@ public final class ChatSession {
                                     mtpContinuation: mtpDrafterContinuation,
                                     parameters: generateParameters,
                                     blockSize: blockSize,
+                                    blockSizing: sizing,
                                     components: components
                                 )
 
