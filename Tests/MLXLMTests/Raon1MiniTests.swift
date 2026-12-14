@@ -102,6 +102,18 @@ struct Raon1MiniTests {
                 == ReasoningBudgetTransition(beforeEndDelimiter: "\n", afterEndDelimiter: "\n\n"))
     }
 
+    @Test("The registry estimates Raon caches with NVFP4 experts before loading weights")
+    func estimateQuantizedCache() async throws {
+        let configuration = Data(Self.json(quantized: true).utf8)
+        let estimate = try await withError {
+            try await LLMTypeRegistry.shared.estimator(
+                configuration: configuration, parameters: .init())
+        }
+
+        // The MLA layer stores a 64-wide latent and 64 shared channels in bfloat16.
+        #expect(estimate.cache.bytesPerToken == (64 + 64) * 2)
+    }
+
     @Test("Native discovery preserves checkpoint names and excludes inactive steering")
     func nativeEffortDiscovery() throws {
         var config = try Self.configuration()

@@ -434,7 +434,8 @@ final class Raon1ExpertProjection: Module, ParameterCountProviding {
         let (groupSize, bits, mode) = quantization.asTuple
         return gatherQuantizedMM(
             x, weight, scales: scales, rhsIndices: indices, transpose: true,
-            groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale,
+            groupSize: groupSize, bits: bits, mode: mode,
+            globalScale: globalScale?.asType(.float32),
             sortedIndices: sorted)
     }
 }
