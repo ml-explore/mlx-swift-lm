@@ -23,8 +23,8 @@ public struct LFM3OmniGenerationParameters: Sendable {
 
     public init(
         mode: LFM3OmniGenerationMode = .automatic, maxSteps: Int = 512,
-        textTemperature: Float = 0.7, audioTemperature: Float = 0.4, audioTopK: Int = 0,
-        textRepetitionPenalty: Float = 1.05, audioRepetitionPenalty: Float = 1.2,
+        textTemperature: Float = 0, audioTemperature: Float = 0.4, audioTopK: Int = 0,
+        textRepetitionPenalty: Float = 1.0, audioRepetitionPenalty: Float = 1.2,
         seed: UInt64? = nil
     ) {
         self.mode = mode

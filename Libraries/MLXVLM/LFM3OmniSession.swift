@@ -21,32 +21,42 @@ public struct LFM3OmniResponse: Sendable {
     public let stopReason: GenerateStopReason
 }
 
-/// Serializes access to an LFM3-Omni model and its LiquidCodec audio tokenizer.
-///
-/// Load a `ModelContext` with `VLMModelFactory`, then transfer it to this session.
-/// Ordinary text generation can also use the factory's `ModelContainer` directly.
+/// Text and speech generation sharing a container with `ChatSession`.
 public final class LFM3OmniSession: Sendable {
-    private struct State {
-        let context: ModelContext
-        let model: LFM3Omni
-        let codec: LiquidCodec
-    }
-    private let state: SerialAccessContainer<State>
+    private let container: ModelContainer
 
-    /// Takes ownership of the context and loads its speech component, including LiquidCodec.
-    public init(context: consuming ModelContext) throws {
+    /// Loads the speech component, including LiquidCodec, off the concurrency pool.
+    public init(_ container: ModelContainer) async throws {
+        try Task.checkCancellation()
+        try await container.perform { context in
+            let model = try Self.omniModel(context)
+            try await model.loadMediaComponents([.speech])
+            let codec = try model.speech().codec
+            let url = try context.configuration.modelDirectory
+                .appending(path: "audio_tokenizer/config.json")
+            let configuration: LiquidCodecConfiguration = try await withCheckedThrowingContinuation
+            { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(
+                        with: Result {
+                            try JSONDecoder().decode(
+                                LiquidCodecConfiguration.self, from: Data(contentsOf: url))
+                        })
+                }
+            }
+            try Task.checkCancellation()
+            guard configuration == codec.config else {
+                throw VLMError.processing("Unsupported LiquidCodec configuration for LFM3-Omni")
+            }
+        }
+        self.container = container
+    }
+
+    private static func omniModel(_ context: ModelContext) throws -> LFM3Omni {
         guard let model = context.model as? LFM3Omni else {
             throw VLMError.processing("LFM3OmniSession requires an LFM3-Omni model")
         }
-        let codec = try model.speech().codec
-        let configurationURL = try context.configuration.modelDirectory
-            .appending(path: "audio_tokenizer/config.json")
-        let configuration = try JSONDecoder().decode(
-            LiquidCodecConfiguration.self, from: Data(contentsOf: configurationURL))
-        guard configuration == codec.config else {
-            throw VLMError.processing("Unsupported LiquidCodec configuration for LFM3-Omni")
-        }
-        state = SerialAccessContainer(State(context: context, model: model, codec: codec))
+        return model
     }
 
     /// Encodes mono 24 kHz samples into speech-history codebook rows.
@@ -54,18 +64,23 @@ public final class LFM3OmniSession: Sendable {
         guard sampleRate == 24000 else {
             throw VLMError.processing("LiquidCodec requires 24 kHz audio")
         }
-        return try await state.read { state in
+        return try await container.perform { context in
             try Task.checkCancellation()
-            let codes = try state.codec.encode(MLXArray(samples).reshaped(1, -1))[0].transposed()
+            let model = try Self.omniModel(context)
+            try await model.loadMediaComponents([.speech])
+            try Task.checkCancellation()
+            let codec = try model.speech().codec
+            let codes = try codec.encode(MLXArray(samples).reshaped(1, -1))[0].transposed()
             return (0 ..< codes.dim(0)).map { codes[$0].asArray(Int.self) }
         }
     }
 
     /// Decodes speech-history rows, omitting terminal frames, into mono 24 kHz samples.
     public func decodeAudio(_ codes: [[Int]]) async throws -> [Float] {
-        try await state.read { state in
+        try await container.perform { context in
             try Task.checkCancellation()
-            let c = state.model.config
+            let model = try Self.omniModel(context)
+            let c = model.config
             guard
                 codes.allSatisfy({
                     $0.count == c.codebooks && $0.allSatisfy { (0 ..< c.codebookSize).contains($0) }
@@ -80,12 +95,15 @@ public final class LFM3OmniSession: Sendable {
             else {
                 throw VLMError.processing("A terminal Omni speech frame must end every codebook")
             }
+            try await model.loadMediaComponents([.speech])
+            try Task.checkCancellation()
+            let codec = try model.speech().codec
             var samples = [Float]()
             for frames in codes.split(whereSeparator: { $0.allSatisfy { $0 == c.audioEndCode } }) {
                 let array = MLXArray(frames.flatMap { $0 }).reshaped(frames.count, c.codebooks)
                     .transposed().expandedDimensions(axis: 0)
                 samples.append(
-                    contentsOf: try state.codec.decode(array).reshaped(-1).asArray(Float.self))
+                    contentsOf: try codec.decode(array).reshaped(-1).asArray(Float.self))
             }
             return samples
         }
@@ -102,10 +120,10 @@ public final class LFM3OmniSession: Sendable {
         generateParameters: GenerateParameters = .init(),
         onEvent: @escaping @Sendable (LFM3OmniEvent) -> Void = { _ in }
     ) async throws -> LFM3OmniResponse {
-        let input = SendableBox(input)
-        return try await state.read { state in
+        return try await container.perform(nonSendable: input) { context, input in
             try Task.checkCancellation()
-            let c = state.model.config
+            let model = try Self.omniModel(context)
+            let c = model.config
             guard audioOutputCodes.allSatisfy({ $0.count == c.codebooks }) else {
                 throw VLMError.processing("Omni speech history has an invalid codebook count")
             }
@@ -113,13 +131,19 @@ public final class LFM3OmniSession: Sendable {
                 audioOutputCodes.isEmpty
                 ? nil
                 : MLXArray(audioOutputCodes.flatMap { $0 }).reshaped(-1, c.codebooks)
-            let prepared = try await state.context.processor.prepare(input: input.consume())
-            var codecState = try state.codec.newStreamingState()
+            let prepared = try await context.processor.prepare(input: input)
+            var needed: Set<ModelComponent> = [.speech]
+            if prepared.image != nil || prepared.video != nil { needed.insert(.vision) }
+            if prepared.audio != nil { needed.insert(.audio) }
+            try await model.loadMediaComponents(needed)
+            try Task.checkCancellation()
+            let codec = try model.speech().codec
+            var codecState = try codec.newStreamingState()
             var text = ""
             var audio = [Float]()
-            var detokenizer = state.context.tokenizer.makeStreamingDetokenizer()
-            var stop = state.context.configuration.eosTokenIds
-            if let eos = state.context.tokenizer.eosTokenId { stop.insert(eos) }
+            var detokenizer = context.tokenizer.makeStreamingDetokenizer()
+            var stop = context.configuration.eosTokenIds
+            if let eos = context.tokenizer.eosTokenId { stop.insert(eos) }
             let markers = Set([c.audioStartToken, c.mixedStartToken, c.textEndToken]).union(stop)
             func emitAudio(_ values: MLXArray) {
                 let samples = values.reshaped(-1).asArray(Float.self)
@@ -128,12 +152,12 @@ public final class LFM3OmniSession: Sendable {
                     onEvent(.audio(samples))
                 }
             }
-            var cache = try state.model.newCache(parameters: generateParameters)
-            let result = try state.model.generateOmni(
+            var cache = try model.newCache(parameters: generateParameters)
+            let result = try model.generateOmni(
                 input: prepared, audioOutputCodes: history, cache: &cache,
                 parameters: parameters, generateParameters: generateParameters, stopTokens: stop,
                 suppressedTokens: Set(
-                    state.context.configuration.generationConfig?.suppressTokens?.values ?? [])
+                    context.configuration.generationConfig?.suppressTokens?.values ?? [])
             ) { event in
                 switch event {
                 case .token(let token):
@@ -146,17 +170,17 @@ public final class LFM3OmniSession: Sendable {
                     }
                 case .audio(let codes):
                     emitAudio(
-                        try state.codec.decode(
+                        try codec.decode(
                             codes.reshaped(1, -1, 1), state: codecState, finalize: false))
                 case .audioEnd:
                     emitAudio(
-                        try state.codec.decode(
+                        try codec.decode(
                             MLXArray.zeros([1, c.codebooks, 0], dtype: .int32), state: codecState))
-                    codecState = try state.codec.newStreamingState()
+                    codecState = try codec.newStreamingState()
                 }
             }
             emitAudio(
-                try state.codec.decode(
+                try codec.decode(
                     MLXArray.zeros([1, c.codebooks, 0], dtype: .int32), state: codecState))
             if let tail = detokenizer.finish(), !tail.isEmpty {
                 text += tail
@@ -164,8 +188,8 @@ public final class LFM3OmniSession: Sendable {
             }
             let codes = (0 ..< result.codes.dim(0)).map { result.codes[$0].asArray(Int.self) }
             return LFM3OmniResponse(
-                text: text, audio: audio, sampleRate: state.codec.config.sampleRate,
-                content: state.context.tokenizer.decode(
+                text: text, audio: audio, sampleRate: codec.config.sampleRate,
+                content: context.tokenizer.decode(
                     tokenIds: result.tokens.filter { !stop.contains($0) || $0 == c.textEndToken },
                     skipSpecialTokens: false),
                 audioCodes: codes, stopReason: result.stopReason)

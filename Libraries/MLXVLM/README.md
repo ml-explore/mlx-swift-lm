@@ -583,8 +583,9 @@ See [MLXLMCommon/README.md](../MLXLMCommon/README.md#using-a-model).
 `LiquidAI/LFM3-Omni-2B` accepts text, images, timestamped video and 16 kHz audio.
 It can produce text, 24 kHz speech, or interleaved text and speech. Text responses
 use `VLMModelFactory` and `ModelContainer` as usual, including tool-call handling.
-Speech responses use `LFM3OmniSession`, which owns the model. Its speech component
-includes the bundled LiquidCodec weights. The model does not support thinking mode.
+Speech responses use `LFM3OmniSession`, sharing the same `ModelContainer` as text.
+Its speech component includes the bundled LiquidCodec weights. The model does not
+support thinking mode.
 The session decodes speech with float32 codec weights and resets the codec at
 each end-of-audio marker. MLX's reduced-precision TF32 arithmetic can still cause
 differences between streaming and batched decoding; use `MLX_ENABLE_TF32=0` when
@@ -606,9 +607,10 @@ import MLXVLM
 import Tokenizers
 
 let loader: any TokenizerLoader = #huggingFaceTokenizerLoader()
-let context = try await VLMModelFactory.shared.load(
+let container = try await VLMModelFactory.shared.loadContainer(
     from: URL(fileURLWithPath: "/path/to/LFM3-Omni-2B"), using: loader)
-let session = try LFM3OmniSession(context: context)
+let chat = ChatSession(container)
+let session = try await LFM3OmniSession(container)
 let response = try await session.respond(
     to: UserInput(chat: [
         .system("Perform TTS in American English using a female voice."),
@@ -628,8 +630,13 @@ let response = try await session.respond(
 Use `.interleaved` with the system prompt `Respond with interleaved text and audio.`
 for voice chat. `.automatic` allows the model to choose the response modality;
 `.text` forces text output. `maxSteps` counts both text tokens and speech frames.
-The optional seed controls codebook reveal order and sampling. Cancellation
-throws `CancellationError`; each response has independent language and codec caches.
+Text defaults to greedy sampling with no repetition penalty, matching the checkpoint.
+Audio defaults to temperature `0.4` and repetition penalty `1.2`. The optional seed
+controls codebook reveal order and sampling. Cancellation throws `CancellationError`;
+each response has independent language and codec caches.
+The container serializes text and speech requests. Speech and media components load
+off the Swift concurrency pool; `await container.evict([.speech, .vision, .audio])`
+releases their cached modules, and their next use reloads them.
 Pass `generateParameters: GenerateParameters(...)` to `respond` to configure the
 KV cache and prefill, including `kvCache`, `kvBits`, `kvScheme`, `quantizedKVStart`,
 `maxKVSize` and `prefill`. Sampling and response length still use
@@ -702,8 +709,8 @@ loader, including checkpoint preparation, precision settings and validation.
 The memory report includes loaded components.
 
 Set `ModelConfiguration.excludedComponents` to exclude any of these components.
-Text generation needs none of them. Constructing `LFM3OmniSession` requires
-`.speech` and throws `OnDemandComponentError.unavailable(.speech)` when excluded.
+Text generation needs none of them. Creating an `LFM3OmniSession` loads `.speech`
+asynchronously and throws `OnDemandComponentError.unavailable(.speech)` when excluded.
 The bundled codec weights are read from `audio_tokenizer/model.safetensors`;
 load the complete checkpoint directory. The wrapper uses the released LFM3-Omni
 codec architecture, with float32 codec arithmetic. The session validates the

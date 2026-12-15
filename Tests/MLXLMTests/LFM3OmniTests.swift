@@ -7,6 +7,17 @@ import XCTest
 @testable import MLXVLM
 
 final class LFM3OmniTests: XCTestCase {
+    func testGenerationDefaultsMatchTheCheckpoint() {
+        let defaults = LFM3OmniGenerationParameters()
+        XCTAssertEqual(defaults.textTemperature, 0)
+        XCTAssertEqual(defaults.textRepetitionPenalty, 1)
+        XCTAssertEqual(defaults.audioTemperature, 0.4)
+        XCTAssertEqual(defaults.audioRepetitionPenalty, 1.2)
+        let custom = LFM3OmniGenerationParameters(textTemperature: 0.7, textRepetitionPenalty: 1.05)
+        XCTAssertEqual(custom.textTemperature, 0.7)
+        XCTAssertEqual(custom.textRepetitionPenalty, 1.05)
+    }
+
     private func audioConfig() throws -> LFM3OmniAudioConfiguration {
         try JSONDecoder().decode(
             LFM3OmniAudioConfiguration.self,

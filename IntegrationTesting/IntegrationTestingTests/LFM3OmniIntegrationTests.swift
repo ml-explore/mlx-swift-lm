@@ -120,7 +120,10 @@ final class LFM3OmniIntegrationTests: XCTestCase {
         _ = try model.prepare(
             prepared, cache: model.newCache(parameters: nil), state: nil, prefill: .init())
         XCTAssertTrue(try model.memory().components.isEmpty)
-        XCTAssertThrowsError(try LFM3OmniSession(context: context)) { error in
+        do {
+            _ = try await LFM3OmniSession(ModelContainer(context: context))
+            XCTFail("Expected excluded speech to be unavailable")
+        } catch {
             guard case OnDemandComponentError.unavailable(.speech) = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
@@ -171,7 +174,7 @@ final class LFM3OmniIntegrationTests: XCTestCase {
         }
         let context = try await VLMModelFactory.shared.load(
             from: checkpoint(), using: #huggingFaceTokenizerLoader())
-        let session = try LFM3OmniSession(context: context)
+        let session = try await LFM3OmniSession(ModelContainer(context: context))
         for bounded in [false, true] {
             let progress = Progress()
             let parameters = GenerateParameters(
@@ -199,12 +202,18 @@ final class LFM3OmniIntegrationTests: XCTestCase {
     }
 
     func testOfficialInterleavedSessionAndSpeechHistory() async throws {
-        let context = try await VLMModelFactory.shared.load(
+        let container = try await VLMModelFactory.shared.loadContainer(
             from: checkpoint(), using: #huggingFaceTokenizerLoader())
-        let model = try XCTUnwrap(context.model as? LFM3Omni)
-        XCTAssertTrue(try model.memory().components.isEmpty)
-        let session = try LFM3OmniSession(context: context)
-        let memory = try model.memory()
+        let identity = await container.perform { ObjectIdentifier($0.model) }
+        let before = try await container.memory()
+        XCTAssertTrue(before.components.isEmpty)
+        let chat = ChatSession(container, generateParameters: .init(maxTokens: 32, temperature: 0))
+        let text = try await chat.respond(to: "Say hello.")
+        XCTAssertTrue(text.lowercased().contains("hello"), text)
+        let session = try await LFM3OmniSession(container)
+        let afterIdentity = await container.perform { ObjectIdentifier($0.model) }
+        XCTAssertEqual(afterIdentity, identity)
+        let memory = try await container.memory()
         XCTAssertEqual(memory.components.map(\.kind), [.speech])
         XCTAssertGreaterThan(memory.components[0].bytes, 0)
         let response = try await session.respond(
@@ -229,7 +238,13 @@ final class LFM3OmniIntegrationTests: XCTestCase {
         )
         XCTAssertTrue(next.text.lowercased().contains("hello"))
         XCTAssertTrue(next.audio.isEmpty)
+        let evicted = await container.evict([.speech])
+        XCTAssertEqual(evicted, [.speech])
+        let afterEviction = try await container.memory()
+        XCTAssertTrue(afterEviction.components.isEmpty)
         let decoded = try await session.decodeAudio(response.audioCodes)
+        let afterReload = try await container.memory()
+        XCTAssertEqual(afterReload.components.map(\.kind), [.speech])
         XCTAssertEqual(decoded.count, response.audio.count)
         XCTAssertTrue(decoded.allSatisfy(\.isFinite))
         let residual = MLXArray(decoded) - MLXArray(response.audio)
@@ -272,7 +287,7 @@ final class LFM3OmniIntegrationTests: XCTestCase {
         }
         let context = try await VLMModelFactory.shared.load(
             from: checkpoint(), using: #huggingFaceTokenizerLoader())
-        let session = try LFM3OmniSession(context: context)
+        let session = try await LFM3OmniSession(ModelContainer(context: context))
         let response = try await session.respond(
             to: .init(chat: [
                 .system("Respond with interleaved text and audio."),
@@ -290,7 +305,7 @@ final class LFM3OmniIntegrationTests: XCTestCase {
     func testOfficialSpeechGeneration() async throws {
         let context = try await VLMModelFactory.shared.load(
             from: checkpoint(), using: #huggingFaceTokenizerLoader())
-        let session = try LFM3OmniSession(context: context)
+        let session = try await LFM3OmniSession(ModelContainer(context: context))
         let response = try await session.respond(
             to: .init(chat: [
                 .system("Perform TTS in American English using a female voice."),

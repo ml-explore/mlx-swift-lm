@@ -7,6 +7,40 @@ import XCTest
 @testable import MLXVLM
 
 final class LFM3OmniComponentTests: XCTestCase {
+    private struct MediaProcessor: UserInputProcessor {
+        func prepare(input: UserInput) throws -> LMInput {
+            LMInput(
+                text: .init(tokens: MLXArray([1, 10, 11, 12, 12, 2])),
+                image: .init(pixels: MLXArray.ones([4, 24]), frames: [THW(1, 2, 2)]),
+                video: .init(pixels: MLXArray.ones([4, 24]), frames: [THW(1, 2, 2)]),
+                audio: .init(features: MLXArray.ones([1, 16, 9]), mask: MLXArray.ones([1, 9])))
+        }
+    }
+
+    private final class LoadObserver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts: [ModelComponent: Int] = [:]
+        private var backgroundOnly = true
+
+        func record(_ component: ModelComponent) {
+            let outsideTask = withUnsafeCurrentTask { $0 == nil }
+            lock.withLock {
+                counts[component, default: 0] += 1
+                backgroundOnly = backgroundOnly && outsideTask
+            }
+        }
+
+        var snapshot: ([ModelComponent: Int], Bool) {
+            lock.withLock { (counts, backgroundOnly) }
+        }
+    }
+
+    private final class WeakCodec: @unchecked Sendable {
+        weak var value: LiquidCodec?
+
+        init(_ value: LiquidCodec) { self.value = value }
+    }
+
     private func model(headDim: Int = 8) throws -> LFM3Omni {
         let json = """
             {"text_config": {"model_type":"lfm3", "vocab_size":32,
@@ -94,6 +128,16 @@ final class LFM3OmniComponentTests: XCTestCase {
         try MLX.save(arrays: main, url: directory.appending(path: "model.safetensors"))
         try MLX.save(
             arrays: codec, url: directory.appending(path: "audio_tokenizer/model.safetensors"))
+        let c = try source.speech().codec.config
+        let configuration: [String: Any] = [
+            "encoder_dim": c.hiddenSize, "encoder_conv_dim": c.channels, "stft_n_fft": c.fftSize,
+            "stft_hop_length": c.hopSize, "stft_win_length": c.windowSize,
+            "stft_frame_stack": c.frameStack, "quantizer_dim": c.quantizerSize,
+            "fsq_levels": c.levels, "n_q": c.codebooks, "decoder_window": c.decoderWindow,
+            "sampling_rate": c.sampleRate,
+        ]
+        try JSONSerialization.data(withJSONObject: configuration)
+            .write(to: directory.appending(path: "audio_tokenizer/config.json"))
         return directory
     }
 
@@ -379,13 +423,13 @@ final class LFM3OmniComponentTests: XCTestCase {
         XCTAssertEqual(Set(try model.memory().components.map(\.kind)), [.vision, .audio, .speech])
     }
 
-    func testExcludedComponentsSupportTextAndRejectTheirInputs() throws {
+    func testExcludedComponentsSupportTextAndRejectTheirInputs() async throws {
         let directory = try checkpoint()
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = try model()
         try FileManager.default.removeItem(
             at: directory.appending(path: "audio_tokenizer/model.safetensors"))
-        try loadWeights(
+        try await loadWeights(
             modelDirectory: directory, model: model, excludedComponents: [.vision, .audio, .speech])
         XCTAssertNoThrow(try hidden(model))
         for component in [ModelComponent.vision, .audio, .speech] {
@@ -402,7 +446,10 @@ final class LFM3OmniComponentTests: XCTestCase {
         let context = ModelContext(
             configuration: .init(id: "test"), model: model,
             processor: processor, tokenizer: processor.tokenizer)
-        XCTAssertThrowsError(try LFM3OmniSession(context: context)) { error in
+        do {
+            _ = try await LFM3OmniSession(ModelContainer(context: context))
+            XCTFail("Expected excluded speech to be rejected")
+        } catch {
             guard case OnDemandComponentError.unavailable(.speech) = error else {
                 return XCTFail("Unexpected session error: \(error)")
             }
@@ -523,31 +570,81 @@ final class LFM3OmniComponentTests: XCTestCase {
         }
     }
 
-    func testSessionValidatesTheBundledCodecConfiguration() throws {
+    func testSessionLoadsComponentsInBackgroundAndReloadsEvictedCodec() async throws {
         let directory = try checkpoint()
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = try model()
-        try loadWeights(modelDirectory: directory, model: model)
-        let c = try model.speech().codec.config
-        var json: [String: Any] = [
-            "encoder_dim": c.hiddenSize, "encoder_conv_dim": c.channels, "stft_n_fft": c.fftSize,
-            "stft_hop_length": c.hopSize, "stft_win_length": c.windowSize,
-            "stft_frame_stack": c.frameStack, "quantizer_dim": c.quantizerSize,
-            "fsq_levels": c.levels, "n_q": c.codebooks, "decoder_window": c.decoderWindow,
-            "sampling_rate": c.sampleRate,
-        ]
-        let url = directory.appending(path: "audio_tokenizer/config.json")
-        try JSONSerialization.data(withJSONObject: json).write(to: url)
-        func context() -> ModelContext {
-            let processor = TestInputProcessor()
-            return ModelContext(
-                configuration: .init(directory: directory), model: model,
-                processor: processor, tokenizer: processor.tokenizer)
+        try await loadWeights(modelDirectory: directory, model: model)
+        let observer = LoadObserver()
+        for holder in model.onDemandComponents {
+            let component = holder.component
+            holder.setSource(
+                .init(
+                    urls: [
+                        directory.appending(path: "model.safetensors"),
+                        directory.appending(path: "audio_tokenizer/model.safetensors"),
+                    ],
+                    namespaces: model.modelComponents[component]!.flatMap(\.namespaces),
+                    perLayerQuantization: nil,
+                    prepare: { [weak model] checkpoint in
+                        observer.record(component)
+                        return try XCTUnwrap(model).prepareCheckpoint(checkpoint)
+                    }))
         }
-        XCTAssertNoThrow(try LFM3OmniSession(context: context()))
-        json["stft_hop_length"] = c.hopSize + 1
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: .init(directory: directory), model: model,
+                processor: MediaProcessor(), tokenizer: TestInputProcessor().tokenizer))
+        let session = try await LFM3OmniSession(container)
+        XCTAssertEqual(observer.snapshot.0, [.speech: 1])
+        let original = try await container.perform { context in
+            WeakCodec(try XCTUnwrap(context.model as? LFM3Omni).speech().codec)
+        }
+        XCTAssertNotNil(original.value)
+        let response = try await session.respond(
+            to: .init(prompt: "test"), parameters: .init(mode: .text, maxSteps: 1))
+        XCTAssertTrue(response.audio.isEmpty)
+        XCTAssertEqual(response.stopReason, .length)
+        XCTAssertEqual(observer.snapshot.0, [.speech: 1, .vision: 1, .audio: 1])
+        let evicted = await container.evict([.speech, .vision, .audio])
+        XCTAssertEqual(evicted, [.speech, .vision, .audio])
+        XCTAssertNil(original.value)
+        let codes = [[0, 0], [1, 1]]
+        let decoded = try await session.decodeAudio(codes)
+        XCTAssertFalse(decoded.isEmpty)
+        XCTAssertTrue(decoded.allSatisfy(\.isFinite))
+        XCTAssertEqual(observer.snapshot.0, [.speech: 2, .vision: 1, .audio: 1])
+        _ = await container.evict([.speech])
+        let encoded = try await session.encodeAudio(Array(repeating: 0, count: 32))
+        XCTAssertFalse(encoded.isEmpty)
+        XCTAssertEqual(observer.snapshot.0, [.speech: 3, .vision: 1, .audio: 1])
+        _ = await container.evict([.speech])
+        _ = try await session.respond(
+            to: .init(prompt: "test"), parameters: .init(mode: .text, maxSteps: 1))
+        XCTAssertEqual(observer.snapshot.0, [.speech: 4, .vision: 2, .audio: 2])
+        XCTAssertTrue(observer.snapshot.1, "Checkpoint preparation must run outside Swift tasks")
+    }
+
+    func testSessionValidatesTheBundledCodecConfiguration() async throws {
+        let directory = try checkpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model()
+        try await loadWeights(modelDirectory: directory, model: model)
+        let processor = TestInputProcessor()
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: .init(directory: directory), model: model,
+                processor: processor, tokenizer: processor.tokenizer))
+        _ = try await LFM3OmniSession(container)
+        let url = directory.appending(path: "audio_tokenizer/config.json")
+        var json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["stft_hop_length"] = try model.speech().codec.config.hopSize + 1
         try JSONSerialization.data(withJSONObject: json).write(to: url)
-        XCTAssertThrowsError(try LFM3OmniSession(context: context())) { error in
+        do {
+            _ = try await LFM3OmniSession(container)
+            XCTFail("Expected mismatched codec configuration to be rejected")
+        } catch {
             XCTAssertTrue(
                 error.localizedDescription.contains("Unsupported LiquidCodec configuration"))
         }
