@@ -198,4 +198,46 @@ struct ToolCallProcessorStreamingTests {
         #expect(result.calls == [Self.function])
         #expect(result.rejections.isEmpty)
     }
+
+    @Test(
+        "A frame that never closes is rejected beside the calls after it", arguments: [false, true])
+    func unclosedFrameBeforeValidCalls(ordered: Bool) {
+        let dialects: [(ToolCallFormat, String)] = [
+            (
+                .xmlFunction,
+                "<tool_call><function=weather><parameter=city>a</parameter>b</parameter></function></tool_call>"
+            ),
+            (.json, #"<tool_call>{"name":"weather","arguments":{"city":"Paris"}</tool_call>"#),
+        ]
+        for (format, broken) in dialects {
+            let valid = format == .json ? Self.json : Self.xml
+            let text = broken + "\n\n" + valid + "\nNext:\n" + valid
+            for tools in [nil, Self.tools] {
+                for chunks in [[text], text.map(String.init)] {
+                    let result = process(chunks, format: format, tools: tools, ordered: ordered)
+                    let label = "\(format), tools: \(tools != nil), chunks: \(chunks.count)"
+                    #expect(result.calls == [Self.function, Self.function], "\(label)")
+                    #expect(result.rejections.count == 1, "\(label)")
+                    #expect(result.text == "\nNext:\n", "\(label)")
+                    if ordered, let reason = result.rejections.first {
+                        #expect(
+                            result.events == [
+                                .rejected(reason), .call(Self.function), .response("\nNext:\n"),
+                                .call(Self.function),
+                            ], "\(label)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("An empty held frame is skipped at EOS", arguments: [false, true])
+    func emptyHeldFrame(ordered: Bool) {
+        let text = "<tool_call>\n" + #"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}"#
+        for tools in [nil, Self.tools] {
+            let result = process([text], format: .json, tools: tools, ordered: ordered)
+            #expect(result.calls == [Self.function])
+            #expect(result.rejections.isEmpty)
+        }
+    }
 }
