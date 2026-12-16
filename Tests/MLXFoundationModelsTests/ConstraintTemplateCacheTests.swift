@@ -247,6 +247,27 @@ extension FoundationModelsCacheTests {
             #expect(await cache.constraintCompilationCount == before)
         }
 
+        @Test("setMaxConstraintTemplates(_:) applies to the shared cache")
+        func publicSetterTrimsSharedCache() async throws {
+            guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+
+            await MLXLanguageModel.evictAll()
+            let id = "org/template-setter-\(UUID().uuidString)"
+            let restore = ModelCache.defaultMaxConstraintTemplates
+            do {
+                for i in 0 ..< 3 {
+                    _ = try await makeConstraint(modelID: id, source: Self.schema(i))
+                }
+                await MLXLanguageModel.setMaxConstraintTemplates(1)
+                #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == 1)
+            } catch {
+                // `defer` can't await, so restore the shared default on both paths.
+                await MLXLanguageModel.setMaxConstraintTemplates(restore)
+                throw error
+            }
+            await MLXLanguageModel.setMaxConstraintTemplates(restore)
+        }
+
         /// A distinct JSON schema per index: an integer with a different lower bound.
         private static func schema(_ index: Int) -> String {
             #"{ "type": "integer", "minimum": \#(index) }"#
