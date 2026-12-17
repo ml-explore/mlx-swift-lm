@@ -817,6 +817,8 @@ struct MTPAdaptiveBlockSizingTests {
         let telemetry = try #require(iter.speculativeDecodingTelemetry)
         #expect(telemetry.roundCount == 1)
         #expect(telemetry.draftTokenCount == 3)
+        #expect(telemetry.targetModelCallCount == 3)
+        #expect(telemetry.targetVerifiedTokenCount == 6)
         #expect(telemetry.emittedTokenCount == 7)
         #expect(cache.offset == 9)
     }
