@@ -30,6 +30,7 @@ public protocol SuppressedTokensProviding: AnyObject {
 /// Port of `SuppressTokensLogitsProcessor` from Hugging Face `transformers`,
 /// which is driven by `suppress_tokens` in `generation_config.json`.
 public struct SuppressTokensProcessor: LogitProcessor {
+    public var supportsDraftReplay: Bool { true }
 
     /// Suppressed vocabulary indices, sorted ascending. IDs at or beyond the
     /// logits vocabulary size are dropped at ``process(logits:)`` time, so a
