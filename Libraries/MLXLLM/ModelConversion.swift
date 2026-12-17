@@ -90,43 +90,11 @@ extension LLMModelFactory {
         options: ModelConversionOptions = .init(),
         progressHandler: @Sendable @escaping (ModelConversionProgress) -> Void = { _ in }
     ) async throws -> ModelConversionResult {
-        let modelDirectory = configuration.modelDirectory
-        let configurationURL = modelDirectory.appendingPathComponent("config.json")
-
-        let configData: Data
-        do {
-            configData = try Data(contentsOf: configurationURL)
-        } catch {
-            throw ModelFactoryError.configurationFileError(
-                configurationURL.lastPathComponent, configuration.name, error)
+        try await convertModel(
+            configuration: configuration, to: outputDirectory, options: options,
+            progressHandler: progressHandler
+        ) { configuration, modelType in
+            try await typeRegistry.createModel(configuration: configuration, modelType: modelType)
         }
-        if sourceConfigurationIsQuantized(configData) {
-            throw ModelConversionError.sourceAlreadyQuantized(modelDirectory)
-        }
-
-        let baseConfig: BaseConfiguration
-        do {
-            baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
-        } catch let error as DecodingError {
-            throw ModelFactoryError.configurationDecodingError(
-                configurationURL.lastPathComponent, configuration.name, error)
-        }
-
-        let model: LanguageModel
-        do {
-            model = try await typeRegistry.createModel(
-                configuration: configData, modelType: baseConfig.modelType)
-        } catch let error as DecodingError {
-            throw ModelFactoryError.configurationDecodingError(
-                configurationURL.lastPathComponent, configuration.name, error)
-        }
-
-        return try MLXLMCommon.convert(
-            modelDirectory: modelDirectory,
-            tokenizerDirectory: configuration.tokenizerDirectory,
-            model: model,
-            to: outputDirectory,
-            options: options,
-            progressHandler: progressHandler)
     }
 }
