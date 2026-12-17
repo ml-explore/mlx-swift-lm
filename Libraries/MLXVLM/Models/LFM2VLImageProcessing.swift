@@ -195,10 +195,8 @@ extension LFM2VLImageSettings: Codable {
                 value(.resample, Int.self)
                 ?? value(.resample, Double.self).flatMap(Int.init(exactly:))
             guard let filter = id.flatMap(ResampleFilter.init(rawValue:)) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .resample, in: container,
-                    debugDescription:
-                        "LFM2-VL resizes images with resample 2 (bilinear) or 3 (bicubic) only")
+                throw ModelFactoryError.invalidConfiguration(
+                    "LFM2-VL resizes images with resample 2 (bilinear) or 3 (bicubic) only")
             }
             resample = filter
         }

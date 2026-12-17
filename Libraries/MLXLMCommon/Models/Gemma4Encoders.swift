@@ -228,9 +228,8 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
             rmsNormEps.isFinite, rmsNormEps > 0, attentionLogitCap.isFinite, attentionLogitCap > 0,
             gradientClipping.isFinite, gradientClipping > 0, residualWeight.isFinite
         else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .hiddenSize, in: c,
-                debugDescription: "Unsupported Gemma 4 audio encoder layout.")
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported Gemma 4 audio encoder layout.")
         }
     }
 }
