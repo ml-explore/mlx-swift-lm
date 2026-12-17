@@ -166,20 +166,77 @@ struct BidirectionalAttentionTests {
         #expect((output .== fused).all().item(Bool.self))
     }
 
-    @Test("The CPU path, without zero padding, matches the full mask", arguments: [false, true])
-    func cpu(padded: Bool) {
+    @Test(
+        "On the CPU, window blocks match the full mask",
+        arguments: [DType.float32, .bfloat16], [32, 64])
+    func cpuBlocks(dtype: DType, headDim: Int) {
+        // A benchmark (12 heads, up to 1,000 tokens) measured 1.4e-2 in bfloat16 against float32,
+        // for the blocks and for MLX's full CPU path alike.
+        let tolerance: Float = dtype == .float32 ? 1e-5 : 2e-2
         // Nothing compiled runs here, so the CPU scope cannot leak into other tests.
         Device.withDefaultDevice(.cpu) {
-            let mask = padded ? paddingMask(length: 40) : nil
+            // Lengths on both sides of where blocks take over: 64, 68, 80 and 320 tokens.
+            let cases = [
+                (0, 1), (0, 63), (0, 64), (1, 5), (1, 67), (1, 68), (4, 6), (4, 40), (4, 79),
+                (4, 80), (4, 97), (64, 300), (64, 319), (64, 320), (64, 333), (64, 500),
+            ]
+            var seed: UInt64 = 4000
+            for (halfWindow, length) in cases {
+                for padded in [false, true] {
+                    seed += 3
+                    let mask = padded ? paddingMask(length: length) : nil
+                    // Built as the model builds them: a transposed view of [batch, length, heads, dim].
+                    let shape = [padded ? 4 : 2, length, 2, headDim]
+                    let qkv = (0 ..< 3).map {
+                        MLXRandom.normal(shape, key: MLXRandom.key(seed + UInt64($0)))
+                            .asType(dtype).transposed(0, 2, 1, 3)
+                    }
+                    let (q, k, v) = (qkv[0], qkv[1], qkv[2])
+                    let scale = 1 / Float(headDim).squareRoot()
+                    let blocks = blockedWindowAttention(
+                        queries: q, keys: k, values: v, scale: scale, halfWindow: halfWindow,
+                        keyMask: keyMask(mask))
+                    let output = bidirectionalAttention(
+                        queries: q, keys: k, values: v, scale: scale, halfWindow: halfWindow,
+                        keyMask: keyMask(mask))
+                    let expected = reference(
+                        q, k, v, scale: scale, halfWindow: halfWindow, paddingMask: mask)
+                    let label = "window \(halfWindow), length \(length), padded \(padded)"
+
+                    #expect(blocks.shape == q.shape && blocks.dtype == dtype, "\(label)")
+                    #expect(allFinite(blocks) && allFinite(output), "\(label)")
+                    #expect(
+                        relativeError(blocks, expected, paddingMask: mask) <= tolerance, "\(label)")
+                    #expect(
+                        relativeError(output, expected, paddingMask: mask) <= tolerance, "\(label)")
+                    if usesWindowBlocks(length: length, halfWindow: halfWindow) {
+                        #expect((output .== blocks).all().item(Bool.self), "\(label)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Blocks start at twice a block's key span")
+    func windowBlocksThreshold() {
+        for (length, halfWindow, blocks) in [
+            (67, 1, false), (68, 1, true), (79, 4, false), (80, 4, true), (319, 64, false),
+            (320, 64, true), (100, Int.max, false),
+        ] {
+            #expect(usesWindowBlocks(length: length, halfWindow: halfWindow) == blocks)
+        }
+    }
+
+    @Test("On the CPU, blocks detect a window one key narrower on each side")
+    func narrowerWindowInBlocks() {
+        Device.withDefaultDevice(.cpu) {
             let (q, k, v) = randomInputs(
-                batch: padded ? 4 : 1, length: 40, headDim: 32, seed: 2000, dtype: .float32)
+                batch: 1, length: 333, headDim: 32, seed: 5000, dtype: .float32)
             let scale = 1 / Float(32).squareRoot()
-            let output = bidirectionalAttention(
-                queries: q, keys: k, values: v, scale: scale, halfWindow: 4,
-                keyMask: keyMask(mask))
-            let expected = reference(q, k, v, scale: scale, halfWindow: 4, paddingMask: mask)
-            #expect(allFinite(output))
-            #expect(relativeError(output, expected, paddingMask: mask) <= 1e-5)
+            let narrower = blockedWindowAttention(
+                queries: q, keys: k, values: v, scale: scale, halfWindow: 63, keyMask: nil)
+            let expected = reference(q, k, v, scale: scale, halfWindow: 64, paddingMask: nil)
+            #expect(relativeError(narrower, expected, paddingMask: nil) > 1e-3)
         }
     }
 }
