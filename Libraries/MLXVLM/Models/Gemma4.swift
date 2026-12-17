@@ -2251,7 +2251,12 @@ extension Gemma4Unified: Gemma4BackboneProviding {
 // MARK: - Processor
 
 public struct Gemma4MessageGenerator: MessageGenerator {
-    public init() {}
+    /// Whether the messages carry their audio clips. Only the unified model hears audio.
+    private let includesAudio: Bool
+
+    public init(includesAudio: Bool = false) {
+        self.includesAudio = includesAudio
+    }
 
     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
         var dictionary: MLXLMCommon.Message
@@ -2263,7 +2268,10 @@ public struct Gemma4MessageGenerator: MessageGenerator {
         } else {
             dictionary = [
                 "role": message.role.rawValue,
-                "content": contentParts(for: message, layout: .imagesThenVideosThenText),
+                "content": contentParts(
+                    for: message,
+                    layout: includesAudio
+                        ? .imagesThenVideosThenAudiosThenText : .imagesThenVideosThenText),
             ]
         }
         addReasoning(to: &dictionary, for: message)
@@ -2645,6 +2653,8 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
     public let videoTokenId: Int?
     public let boiTokenId: Int
     public let eoiTokenId: Int?
+    public let boaTokenId: Int
+    public let eoaTokenId: Int
 
     private struct ImageProcessorConfiguration: Decodable, Sendable {
         let doResize: Bool?
@@ -2699,6 +2709,8 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
         case videoTokenId = "video_token_id"
         case boiTokenId = "boi_token_id"
         case eoiTokenId = "eoi_token_id"
+        case boaTokenId = "boa_token_id"
+        case eoaTokenId = "eoa_token_id"
     }
 
     public init(from decoder: any Swift.Decoder) throws {
@@ -2766,7 +2778,15 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
         videoTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.videoTokenId) ?? 258_884
         boiTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.boiTokenId) ?? 255_999
         eoiTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.eoiTokenId) ?? 258_882
+        boaTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.boaTokenId) ?? 256_000
+        eoaTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.eoaTokenId) ?? 258_883
     }
+
+    /// The sample rate the unified model hears audio at.
+    public static let audioSampleRate = 16_000
+
+    /// The raw waveform samples in one audio soft token: 640 at 40 ms.
+    public var audioSamplesPerToken: Int { Self.audioSampleRate * audioMsPerToken / 1000 }
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
         (imageMean[0], imageMean[1], imageMean[2])
@@ -2917,17 +2937,59 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         )
     }
 
+    /// Raw 16 kHz waveform frames, one per audio soft token, and the token count of each clip.
+    ///
+    /// There is no encoder: the model projects each frame of `audioSamplesPerToken` samples. The
+    /// last frame of a clip is zero-padded, as `Gemma4UnifiedAudioFeatureExtractor` pads it.
+    public func preprocess(audios: [UserInput.Audio]) async throws -> (
+        frames: MLXArray, tokenCounts: [Int]
+    ) {
+        var processing = UserInput.AudioProcessing()
+        processing.sampleRate = Double(Gemma4UnifiedProcessorConfiguration.audioSampleRate)
+        let frameLength = config.audioSamplesPerToken
+        var clips: [MLXArray] = []
+        var tokenCounts: [Int] = []
+        for audio in audios {
+            var samples = try await audio.asMLXArray(processing: processing).asType(.float32)
+            let padding = (frameLength - samples.dim(0) % frameLength) % frameLength
+            if padding > 0 {
+                samples = concatenated([samples, MLXArray.zeros([padding], type: Float.self)])
+            }
+            let count = samples.dim(0) / frameLength
+            guard count > 0 else { continue }
+            clips.append(samples.reshaped(count, frameLength))
+            tokenCounts.append(count)
+        }
+        guard !clips.isEmpty else {
+            throw VLMError.processing("The audio holds no samples.")
+        }
+        return (concatenated(clips, axis: 0), tokenCounts)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
-        let messages = Gemma4MessageGenerator().generate(
+        let messages = Gemma4MessageGenerator(includesAudio: !input.audios.isEmpty).generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
 
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
 
-        if input.images.isEmpty {
+        if input.images.isEmpty, input.audios.isEmpty {
             // No mask: one unpadded sequence needs none, and a mask stops prompt-cache reuse.
             return LMInput(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0))
+        }
+
+        var processedAudio: LMInput.ProcessedAudio?
+        if !input.audios.isEmpty {
+            let audioData = try await preprocess(audios: input.audios)
+            processedAudio = LMInput.ProcessedAudio(features: audioData.frames)
+            promptTokens = expandingAudioTokens(promptTokens, counts: audioData.tokenCounts)
+        }
+
+        if input.images.isEmpty {
+            return LMInput(
+                text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
+                audio: processedAudio)
         }
 
         var processedImage: LMInput.ProcessedImage?
@@ -2967,7 +3029,25 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        return LMInput(text: .init(tokens: promptArray), image: processedImage)
+        return LMInput(
+            text: .init(tokens: promptArray), image: processedImage, audio: processedAudio)
+    }
+
+    /// Each audio placeholder becomes its clip's soft tokens between the audio markers.
+    private func expandingAudioTokens(_ tokens: [Int], counts: [Int]) -> [Int] {
+        var clips = counts.makeIterator()
+        var expanded: [Int] = []
+        expanded.reserveCapacity(tokens.count + counts.reduce(0, +) + 2 * counts.count)
+        for token in tokens {
+            guard token == config.audioTokenId, let count = clips.next() else {
+                expanded.append(token)
+                continue
+            }
+            expanded.append(config.boaTokenId)
+            expanded.append(contentsOf: repeatElement(config.audioTokenId, count: count))
+            expanded.append(config.eoaTokenId)
+        }
+        return expanded
     }
 }
 
