@@ -43,9 +43,26 @@ let decider = try await DecisionModelFactory.shared.loadContainer(
 
 `decider.capabilities` lists the question kinds and media the loaded model accepts.
 
-With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads without its vision
-tower. `capabilities` still lists images, and a request with images throws
+d1-3B reads its vision tower with the first request that has images, so a text-only use never
+reads it. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads without its
+vision tower. `capabilities` still lists images, and a request with images throws
 `OnDemandComponentError.unavailable(.vision)`.
+
+## Checking A Checkpoint
+
+`supports(_:)` reads only `config.json` and routes it as `loadContainer(from:using:)` does:
+
+```swift
+if try DecisionModelFactory.shared.supports(directory) {
+    let decider = try await DecisionModelFactory.shared.loadContainer(
+        from: directory, using: tokenizerLoader)
+}
+```
+
+A checkpoint that is not a supported decision model returns `false`; a missing or malformed
+configuration throws. A `true` result does not promise that loading succeeds, because weights
+and the tokenizer are read later. `VLMModelFactory` also loads a d1-3B checkpoint, as a chat
+model, so ask this factory first when you sort model folders by kind.
 
 ## Asking Questions
 
@@ -205,6 +222,30 @@ a long state on the right. This happens without an error. d1-3B does not cut the
 
 Requests from several tasks run one at a time. Cancelling a task stops its request between
 batches and throws `CancellationError`.
+
+## Model Memory
+
+``DecisionContainer/memory()`` measures the MLX buffers behind the model's tensors. It counts
+a shared buffer once and lists each on-demand component that has loaded:
+
+```swift
+let memory = try await decider.memory()
+print(memory.model, memory.total)
+for component in memory.components {
+    print(component.kind.name, component.bytes)
+}
+```
+
+The 8-bit d1-3B holds 2.87 GB after loading. Its vision tower adds 0.85 GB with the first
+image and stays loaded. ``DecisionContainer/evict(_:)`` releases it, and the next request with
+images reads it again:
+
+```swift
+await decider.evict([.vision])
+```
+
+Eviction does not clear the MLX buffer cache, and the checkpoint files must stay readable for
+the reload. The buffers a request allocates while it runs are not part of `memory()`.
 
 ## Errors
 

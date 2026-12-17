@@ -13,7 +13,7 @@ full reference, with the precision notes.
 | Type | Purpose |
 |------|---------|
 | `DecisionModelFactory` | Loads a decision checkpoint (use `.shared`) |
-| `DecisionContainer` | Thread-safe model wrapper; validates and runs requests with `predict` |
+| `DecisionContainer` | Thread-safe model wrapper; validates and runs requests with `predict`; `memory()`, `evict(_:)` |
 | `DecisionQuestion` | `.choice`, `.score`, or `.bool` question |
 | `DecisionOption` | Choice option: label plus optional description |
 | `DecisionState` | `.text(String)` or `.json(DecisionJSON)`; a string literal is text |
@@ -60,6 +60,8 @@ let decider = try await DecisionModelFactory.shared.loadContainer(
 ```
 
 `loadContainer(from: directoryURL, using:)` loads a model directory that is already on disk.
+`try DecisionModelFactory.shared.supports(directoryURL)` reads only `config.json` and tells
+whether that directory holds a decision checkpoint the factory loads.
 
 ## Asking Questions
 
@@ -118,6 +120,11 @@ reference counts them.
   states slow.
 - Set `Memory.cacheLimit` (the example apps use 20 MB) in iOS apps and long-running macOS
   processes. Without a limit, MLX's buffer cache can hold gigabytes of freed memory.
+- `try await decider.memory()` returns a `ModelMemory`: the model's tensor buffers, plus each
+  on-demand component that has loaded. `DecisionContainer` is a `ModelMemoryReporting`.
+- d1-3B reads its vision tower with the first request that has images (0.85 GB on the 8-bit
+  checkpoint) and keeps it. `await decider.evict([.vision])` releases it; the next request
+  with images reads it again, so keep the checkpoint files in place.
 
 ## Errors and Concurrency
 

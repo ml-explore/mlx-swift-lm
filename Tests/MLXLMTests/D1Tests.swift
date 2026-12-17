@@ -4,12 +4,12 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import MLX
-import MLXLMCommon
 import MLXNN
 import Testing
 import UniformTypeIdentifiers
 
 @testable import MLXDecisions
+@testable import MLXLMCommon
 @testable import MLXVLM
 
 // Ports of `TestD1DecisionModel` in mlx-vlm `tests/test_extraction_models.py`.
@@ -1055,6 +1055,104 @@ struct D1Tests {
             #expect(model.imageSettings == expected)
             #expect(type(of: model.base) == LFM2VL.self)
         }
+    }
+
+    // MARK: Memory
+
+    @Test("The vision tower loads with the first image, counts as memory and can be evicted")
+    func visionTowerLoadsWithTheFirstImage() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let decider = try await DecisionModelFactory.shared.loadContainer(
+            from: directory, using: Loader())
+        let image = testPicture().userImage
+
+        let textOnly = try await decider.memory()
+        #expect(textOnly.model > 0)
+        #expect(textOnly.components.isEmpty)
+        _ = try await decider.predict(state: "A B", questions: ["route": route])
+        #expect(try await decider.memory() == textOnly)
+        #expect(await decider.evict([.vision]).isEmpty)
+
+        let first = try await decider.predict(
+            state: nil, questions: ["route": route], images: [image])
+        let withVision = try await decider.memory()
+        #expect(withVision.model == textOnly.model)
+        #expect(withVision.components.map(\.kind) == [.vision])
+        #expect(withVision.total > textOnly.total)
+
+        #expect(await decider.evict([.vision, .audio]) == [.vision])
+        #expect(try await decider.memory() == textOnly)
+        let reloaded = try await decider.predict(
+            state: nil, questions: ["route": route], images: [image])
+        #expect(reloaded.answers == first.answers)
+        // A reload can get buffers of another size from the allocator.
+        #expect(try await decider.memory().components.map(\.kind) == [.vision])
+    }
+
+    @Test("D1 declares the LFM2-VL components at its own module paths")
+    func componentsFollowTheModuleTree() throws {
+        let model = try tinyD1()
+        let modules = Set(model.namedModules().map(\.0))
+        let vision = try #require(model.modelComponents[.vision])
+        #expect(vision.map(\.name) == model.base.modelComponents[.vision]?.map(\.name))
+        #expect(vision.count == 2)
+        #expect(vision.allSatisfy { modules.contains($0.destination) })
+    }
+
+    @Test("The first image loads the vision tower off the Swift concurrency pool")
+    func visionTowerLoadsOffTheConcurrencyPool() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
+            resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/d1",
+            tokenizerLoader: Loader())
+        let holder = try #require(model.onDemandComponents.first)
+        let base = model.base
+        let gate = NSLock()
+        var queue = ""
+        holder.setSource(
+            .init(
+                urls: [directory.appending(component: "model.safetensors")],
+                namespaces: base.modelComponents[.vision]!.flatMap(\.namespaces),
+                perLayerQuantization: nil,
+                prepare: { checkpoint in
+                    gate.withLock { queue = String(cString: __dispatch_queue_get_label(nil)) }
+                    return try base.prepareCheckpoint(checkpoint)
+                }))
+
+        // An image that cannot be read fails before the tower is read.
+        await #expect(throws: DecisionError.self) {
+            try await container(model, tokenizer: tokenizer).predict(
+                state: nil, questions: ["route": route],
+                images: [.url(URL(fileURLWithPath: "/nonexistent/cat.png"))])
+        }
+        #expect(!holder.isLoaded)
+
+        _ = try await container(model, tokenizer: tokenizer).predict(
+            state: nil, questions: ["route": route], images: [testPicture().userImage])
+        #expect(holder.isLoaded)
+        #expect(
+            gate.withLock { queue.hasPrefix("com.apple.root.") && !queue.contains("cooperative") })
+    }
+
+    @Test("A model loaded without its vision tower answers text and rejects images")
+    func excludedVisionRejectsImages() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var resolved = ResolvedModelConfiguration(directory: directory)
+        resolved.excludedComponents = [.vision]
+        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
+            resolved: resolved, modelID: "test/d1", tokenizerLoader: Loader())
+        let decider = container(model, tokenizer: tokenizer)
+
+        _ = try await decider.predict(state: "A B", questions: ["route": route])
+        await #expect(throws: OnDemandComponentError.self) {
+            try await decider.predict(
+                state: nil, questions: ["route": route], images: [testPicture().userImage])
+        }
+        #expect(try await decider.memory().components.isEmpty)
+        #expect(await decider.evict([.vision]).isEmpty)
     }
 }
 

@@ -647,6 +647,19 @@ struct DecisionModelContainerTests {
         #expect(await log.calls.isEmpty)
     }
 
+    @Test func memoryMeasuresTheModelTheContainerWraps() async throws {
+        let model = TinyDecisionModel(log: ModelLog())
+        eval(model)
+        let expected = try model.memory()
+        let container = DecisionModelContainer(model: model, tokenizer: scalarTokenizer)
+            .decisionContainer(modelID: "test/tiny")
+        #expect(expected.model > 0)
+        #expect(try await container.memory() == expected)
+        let reporter: any ModelMemoryReporting = container
+        #expect(try await reporter.memory().total == expected.total)
+        #expect(await container.evict([.vision]).isEmpty)
+    }
+
     /// The default budget splits this request in two batches, where 65,536 reads it in one.
     /// In float32 the answers agree to rounding.
     @Test func theDefaultBudgetOnlyChangesTheBatches() async throws {
@@ -767,6 +780,53 @@ struct DecisionModelFactoryTests {
         #expect(actual.answers == expected.answers)
         #expect(actual.inputTokens == expected.inputTokens)
         #expect(actual.answers.map(\.name) == ["route", "urgency"])
+    }
+
+    @Test func supportsRoutesTheConfigurationAsLoadingDoes() async throws {
+        let cases: [(config: String, supported: Bool)] = [
+            (tinyConfigJSON(#""auto_map": {"AutoModel": "modeling_d1.D1Model"},"#), true),
+            (tinyConfigJSON(), false),
+            (#"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#, false),
+        ]
+        for (config, supported) in cases {
+            let directory = try temporaryModelDirectory(config: config)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            #expect(try DecisionModelFactory.shared.supports(directory) == supported, "\(config)")
+            let loader = RecordingTokenizerLoader()
+            do {
+                _ = try await DecisionModelFactory.shared.loadContainer(
+                    from: directory, using: loader)
+                Issue.record("A checkpoint without weights must not load")
+            } catch DecisionError.unsupportedModel {
+                #expect(!supported, "\(config)")
+            } catch {
+                // A supported configuration passes the gate, then fails on the missing weights.
+                #expect(supported, "\(config): \(error)")
+            }
+        }
+    }
+
+    @Test func supportsReportsAnUnreadableConfiguration() throws {
+        let missing = FileManager.default.temporaryDirectory
+            .appending(component: "decision-tests-missing-\(UUID().uuidString)")
+        #expect {
+            try DecisionModelFactory.shared.supports(missing)
+        } throws: { error in
+            if case ModelFactoryError.configurationFileError("config.json", _, _) = error {
+                return true
+            }
+            return false
+        }
+        let malformed = try temporaryModelDirectory(config: #"{"auto_map": {}}"#)
+        defer { try? FileManager.default.removeItem(at: malformed) }
+        #expect {
+            try DecisionModelFactory.shared.supports(malformed)
+        } throws: { error in
+            if case ModelFactoryError.configurationDecodingError("config.json", _, _) = error {
+                return true
+            }
+            return false
+        }
     }
 
     @Test func factoryReportsAMissingConfiguration() async throws {
