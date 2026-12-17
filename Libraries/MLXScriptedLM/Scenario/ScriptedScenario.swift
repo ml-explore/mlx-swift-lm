@@ -134,7 +134,21 @@ public struct ScriptedScenario<Model: LanguageModel> {
     /// Prompt endings come from running the processor on each ending message, with
     /// `processing`.
     ///
+    /// See ``init(transcript:template:margin:configuration:tools:specials:messageGenerator:processing:innerModel:)``
+    /// for the other parameters.
+    ///
     /// - Parameters:
+    ///   - transcript: the conversation to script.
+    ///   - template: the chat template; the generation prompt marks each assistant turn.
+    ///     Its tool call format renders the transcript's tool calls.
+    ///   - margin: how strongly the model favors the scripted token.
+    ///   - configuration: the context's model configuration. Its `eosTokenIds` and
+    ///     `extraEOSTokens` are blocked after a script, like the tokenizer's EOS. A `nil`
+    ///     `toolCallFormat` is set from the template.
+    ///   - tools: tool specs, by default ``Transcript/inferredTools`` when the transcript
+    ///     calls tools.
+    ///   - specials: extra atomic special tokens, such as `<think>` and `</think>`. Like the
+    ///     template's special tokens, they are blocked after a script.
     ///   - processing: the media processing for ``chatSession(instructions:generateParameters:)``
     ///     and prompt endings. `ChatSession` resizes images to 512x512 unless told otherwise,
     ///     which changes how many tokens an image takes.
@@ -142,9 +156,6 @@ public struct ScriptedScenario<Model: LanguageModel> {
     ///   - processor: makes the input processor, given the tokenizer.
     ///   - innerModel: makes the wrapped model, given the tokenizer, for example to read the
     ///     media token ids. Its vocabulary must hold `tokenizer.vocabulary.size` tokens.
-    ///
-    /// See ``init(transcript:template:margin:configuration:tools:specials:messageGenerator:processing:innerModel:)``
-    /// for the other parameters.
     public init(
         transcript: Transcript,
         template: any ScriptedChatTemplate,

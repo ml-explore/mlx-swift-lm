@@ -542,9 +542,15 @@ extension TurnScripts {
     /// ending message alone, with its media.
     ///
     /// - Parameters:
+    ///   - transcript: the transcript
+    ///   - tokenizer: the tokenizer
     ///   - processor: the context's input processor.
     ///   - messageGenerator: the generator `processor` uses, for the scripts.
     ///   - processing: the media processing `ChatSession` passes, such as a resize.
+    ///   - stopTokens: token ids that stop generation besides the
+    ///     tokenizer's EOS
+    ///   - blockedTokens: other token ids the model must not emit after a
+    ///     script, see ``TurnScripts/blockedTokens``
     public init(
         transcript: Transcript, tokenizer: ScriptedTokenizer, processor: any UserInputProcessor,
         messageGenerator: any MessageGenerator, processing: UserInput.Processing,
