@@ -195,7 +195,8 @@ private final class ModernBertEmbeddings: Module {
 
 // MARK: - Attention
 
-/// Bidirectional multi-head attention with RoPE; the base depends on the layer type.
+/// Bidirectional multi-head attention with RoPE; the RoPE base and the window depend on the
+/// layer type.
 private final class ModernBertAttention: Module {
     @ModuleInfo(key: "Wqkv") var wqkv: Linear
     @ModuleInfo(key: "Wo") var wo: Linear
@@ -203,10 +204,13 @@ private final class ModernBertAttention: Module {
     let rope: RoPE
     let heads: Int
     let scale: Float
+    /// Keys seen on either side of each query; nil on global layers.
+    let halfWindow: Int?
 
     init(_ c: ModernBertConfiguration, isGlobal: Bool) {
         heads = c.attentionHeads
         scale = pow(Float(c.headDim), -0.5)
+        halfWindow = isGlobal ? nil : c.localAttention / 2
         _wqkv.wrappedValue = Linear(c.hiddenSize, 3 * c.hiddenSize, bias: c.attentionBias)
         _wo.wrappedValue = Linear(c.hiddenSize, c.hiddenSize, bias: c.attentionBias)
         rope = RoPE(
@@ -215,16 +219,15 @@ private final class ModernBertAttention: Module {
         super.init()
     }
 
-    func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode
-    ) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, keyMask: MLXArray?) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
         // Wqkv packs q, k and v one after the other, each with its heads contiguous.
         let qkv = wqkv(x).split(parts: 3, axis: -1).map {
             $0.reshaped(B, L, heads, -1).transposed(0, 2, 1, 3)
         }
-        let output = MLXFast.scaledDotProductAttention(
-            queries: rope(qkv[0]), keys: rope(qkv[1]), values: qkv[2], scale: scale, mask: mask
+        let output = bidirectionalAttention(
+            queries: rope(qkv[0]), keys: rope(qkv[1]), values: qkv[2], scale: scale,
+            halfWindow: halfWindow, keyMask: keyMask
         )
         .transposed(0, 2, 1, 3)
         .reshaped(B, L, -1)
@@ -268,25 +271,20 @@ private final class ModernBertLayer: Module {
     @ModuleInfo(key: "mlp_norm") var mlpNorm: LayerNorm
     @ModuleInfo(key: "mlp") var mlp: ModernBertMLP
 
-    let isGlobal: Bool
-
     init(_ c: ModernBertConfiguration, index: Int) {
-        isGlobal = c.globalLayers[index]
         if index > 0 {
             _attnNorm.wrappedValue = LayerNorm(
                 dimensions: c.hiddenSize, eps: c.normEps, bias: c.normBias)
         }
-        _attn.wrappedValue = ModernBertAttention(c, isGlobal: isGlobal)
+        _attn.wrappedValue = ModernBertAttention(c, isGlobal: c.globalLayers[index])
         _mlpNorm.wrappedValue = LayerNorm(
             dimensions: c.hiddenSize, eps: c.normEps, bias: c.normBias)
         _mlp.wrappedValue = ModernBertMLP(c)
         super.init()
     }
 
-    func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode
-    ) -> MLXArray {
-        let h = x + attn(attnNorm.map { $0(x) } ?? x, mask: mask)
+    func callAsFunction(_ x: MLXArray, keyMask: MLXArray?) -> MLXArray {
+        let h = x + attn(attnNorm.map { $0(x) } ?? x, keyMask: keyMask)
         return h + mlp(mlpNorm(h))
     }
 }
@@ -368,13 +366,10 @@ public final class ModernBertModel: Module, EmbeddingModel {
 
         var h = embeddings(ids)
         onState(h)
-        let length = ids.dim(1)
-        let globalMask = createBidirectionalAttentionMask(
-            length: length, halfWindow: nil, paddingMask: mask)
-        let localMask = createBidirectionalAttentionMask(
-            length: length, halfWindow: configuration.localAttention / 2, paddingMask: mask)
+        // Hides padded keys on every layer; each layer applies its own window.
+        let keyMask = mask.map { $0.asType(.bool)[0..., .newAxis, .newAxis, 0...] }
         for layer in layers {
-            h = layer(h, mask: layer.isGlobal ? globalMask : localMask)
+            h = layer(h, keyMask: keyMask)
             onState(h)
         }
         return finalNorm(h)
