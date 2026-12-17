@@ -4,6 +4,23 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+/// How far above a row's maximum ``ScriptedLogitsModel`` puts the scripted token.
+public enum ScriptedMargin: Sendable, Equatable {
+    /// Large enough that samplers and penalties do not override the script.
+    case dominant
+    /// Small: the script wins under greedy decoding, but masks and penalties can beat it.
+    case plausible
+    case custom(Float)
+
+    public var value: Float {
+        switch self {
+        case .dominant: 1000
+        case .plausible: 1
+        case .custom(let value): value
+        }
+    }
+}
+
 /// A model that emits scripted tokens by boosting them in a wrapped model's logits.
 ///
 /// The wrapped model (usually small with random weights) does the real work: cache
@@ -22,28 +39,20 @@ import MLXLMCommon
 ///
 /// Reading the input tokens forces evaluation on every call. That is fine for tests but
 /// removes the iterator's overlap of compute and sampling.
-public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Sendable {
-
-    /// How far above a row's maximum the scripted token goes.
-    public enum Margin: Sendable, Equatable {
-        /// Large enough that samplers and penalties do not override the script.
-        case dominant
-        /// Small: the script wins under greedy decoding, but masks and penalties can beat it.
-        case plausible
-        case custom(Float)
-
-        public var value: Float {
-            switch self {
-            case .dominant: 1000
-            case .plausible: 1
-            case .custom(let value): value
-            }
-        }
-    }
-
+///
+/// It is generic in the wrapped model so that it has the same optional capabilities. For
+/// example `ScriptedLogitsModel<Qwen25VL>` is `PreparedInputSplitting` because `Qwen25VL`
+/// is, and `ChatSession` reuses the cache as it would for the real model. A capability is
+/// added only where forwarding it keeps the script.
+public final class ScriptedLogitsModel<Wrapped: LanguageModel>: ForwardingLanguageModel,
+    @unchecked Sendable
+{
     public let scripts: TurnScripts
-    public let margin: Margin
+    public let margin: ScriptedMargin
     public let callLog = ForwardCallLog()
+
+    /// The wrapped model, with its type.
+    public var model: Wrapped { wrapped as! Wrapped }
 
     /// - Parameters:
     ///   - wrapped: the model that computes the background logits. Its vocabulary must be
@@ -51,16 +60,11 @@ public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Send
     ///   - scripts: the tokens to emit on each assistant turn.
     ///   - margin: how strongly to boost the scripted token.
     public init(
-        wrapping wrapped: any LanguageModel, scripts: TurnScripts, margin: Margin = .dominant
+        wrapping wrapped: Wrapped, scripts: TurnScripts, margin: ScriptedMargin = .dominant
     ) {
         self.scripts = scripts
         self.margin = margin
         super.init(wrapping: wrapped)
-    }
-
-    /// The tokens recorded in `cache`, or `nil` if it has no ``TranscriptKVCache``.
-    public static func transcript(in cache: [KVCache]) -> [Int]? {
-        (cache.last as? TranscriptKVCache)?.tokens
     }
 
     public override func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -90,7 +94,7 @@ public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Send
             transcript?.append(Array(tokens.prefix(processed)))
             record(
                 .prepare, before: before, input: tokens, processed: processed,
-                cursors: [], mask: input.text.mask, state: state)
+                cursors: [], mask: input.text.mask, state: state, media: ForwardCall.Media(input))
             return result
 
         case .logits(let output):
@@ -98,7 +102,8 @@ public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Send
             let (logits, cursors) = boost(output.logits, history: before + tokens)
             record(
                 .prepare, before: before, input: tokens, processed: tokens.count,
-                cursors: cursors, mask: input.text.mask, state: state)
+                cursors: cursors, mask: input.text.mask, state: state,
+                media: ForwardCall.Media(input))
             return .logits(LMOutput(logits: logits, state: output.state))
         }
     }
@@ -199,7 +204,8 @@ public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Send
 
     private func record(
         _ kind: ForwardCall.Kind, before: [Int], input: [Int], processed: Int,
-        cursors: [TurnScripts.Cursor?], mask: MLXArray?, state: LMOutput.State?
+        cursors: [TurnScripts.Cursor?], mask: MLXArray?, state: LMOutput.State?,
+        media: ForwardCall.Media? = nil
     ) {
         var mismatch: ForwardCall.InputMismatch?
         if let actual = input.first, let previous = before.indices.last,
@@ -219,6 +225,7 @@ public final class ScriptedLogitsModel: ForwardingLanguageModel, @unchecked Send
                 cursor: cursors.last ?? nil,
                 inputMismatch: mismatch,
                 maskPresent: mask != nil,
-                hasInboundState: state != nil))
+                hasInboundState: state != nil,
+                media: media))
     }
 }

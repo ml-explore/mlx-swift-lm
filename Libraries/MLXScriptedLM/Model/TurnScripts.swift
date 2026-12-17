@@ -54,7 +54,8 @@ public struct TurnScripts: Sendable, Equatable {
     public let stopTokens: Set<Int>
 
     /// Other token ids the model must not emit after a script, such as tool call and
-    /// reasoning tags that a parser would act on.
+    /// reasoning tags that a parser would act on, and media placeholders that a processor
+    /// would count.
     public let blockedTokens: Set<Int>
 
     /// Tokens the model must not emit inside a turn where the script has no token: the stop

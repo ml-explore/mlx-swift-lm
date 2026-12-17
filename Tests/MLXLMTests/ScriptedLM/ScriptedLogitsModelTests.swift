@@ -6,11 +6,12 @@ import MLX
 import MLXLMCommon
 import MLXNN
 import MLXScriptedLM
+import MLXVLM
 import Testing
 
 /// A small random-weight Gemma3 for scripted tests. Its layers mix sliding-window and
 /// global attention.
-func scriptedTestInnerModel(vocabularySize: Int) -> any LanguageModel {
+func scriptedTestInnerModel(vocabularySize: Int) -> Gemma3TextModel {
     let config = Gemma3TextConfiguration.smallConfiguration(
         vocabularySize: vocabularySize)
     let model = Gemma3TextModel(config)
@@ -43,8 +44,8 @@ struct ScriptedLogitsModelTests {
         .assistant("doing well, thanks for asking."),
     ])
 
-    static func scenario(margin: ScriptedLogitsModel.Margin = .dominant) throws
-        -> ScriptedScenario
+    static func scenario(margin: ScriptedMargin = .dominant) throws
+        -> ScriptedScenario<Gemma3TextModel>
     {
         try ScriptedScenario(transcript: transcript, margin: margin) {
             scriptedTestInnerModel(vocabularySize: $0)
@@ -81,6 +82,19 @@ struct ScriptedLogitsModelTests {
         #expect(r3 == "")
     }
 
+    @Test func `the scripted model has the wrapped model's capabilities`() throws {
+        #expect(ScriptedLogitsModel<Qwen25VL>.self is PreparedInputSplitting.Type)
+        #expect(ScriptedLogitsModel<Qwen25VL>.self is ModelStateRewinding.Type)
+        #expect(!(ScriptedLogitsModel<Qwen2VL>.self is PreparedInputSplitting.Type))
+        #expect(ScriptedLogitsModel<Qwen2VL>.self is ModelStateRewinding.Type)
+        #expect(!(ScriptedLogitsModel<Gemma3TextModel>.self is PreparedInputSplitting.Type))
+        #expect(!(ScriptedLogitsModel<Gemma3TextModel>.self is ModelStateRewinding.Type))
+
+        // ChatSession sees the model as `any LanguageModel`.
+        let model: any LanguageModel = try Self.scenario().model
+        #expect(!(model is PreparedInputSplitting))
+    }
+
     @Test func testScripedKVCache() async throws {
         // the model produces a normal looking KVCache from
         // the inner model (a very small gemma3).  the
@@ -94,7 +108,7 @@ struct ScriptedLogitsModelTests {
 
     /// Generates from the first user turn with a token iterator.
     static func firstTurnTokens(
-        _ scenario: ScriptedScenario, parameters: GenerateParameters,
+        _ scenario: ScriptedScenario<Gemma3TextModel>, parameters: GenerateParameters,
         processor: LogitProcessor? = nil
     ) async throws -> [Int] {
         let input = try await scenario.context.processor.prepare(
@@ -158,7 +172,7 @@ struct ScriptedLogitsModelTests {
         let tokens = Array(IteratorSequence(iterator))
 
         // The iterator feeds each token to the model as it returns it.
-        #expect(ScriptedLogitsModel.transcript(in: cache) == prompt + tokens)
+        #expect(TranscriptKVCache.tokens(in: cache) == prompt + tokens)
     }
 
     @Test func `ChatSession follows the script across turns and reuses the cache`() async throws {
@@ -188,7 +202,9 @@ struct ScriptedLogitsModelTests {
 
     // MARK: - Dropped turns
 
-    static func session(_ transcript: Transcript) throws -> (ScriptedScenario, ChatSession) {
+    static func session(_ transcript: Transcript) throws -> (
+        ScriptedScenario<Gemma3TextModel>, ChatSession
+    ) {
         let scenario = try ScriptedScenario(transcript: transcript) {
             scriptedTestInnerModel(vocabularySize: $0)
         }

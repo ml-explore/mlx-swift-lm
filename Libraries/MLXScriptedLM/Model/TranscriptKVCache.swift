@@ -35,6 +35,11 @@ public final class TranscriptKVCache: BaseKVCache, AuxiliaryKVCache {
 
     public private(set) var tokens: [Int]
 
+    /// The tokens recorded in `cache`, or `nil` if its last entry is not a transcript.
+    public static func tokens(in cache: [KVCache]) -> [Int]? {
+        (cache.last as? TranscriptKVCache)?.tokens
+    }
+
     public init(tokens: [Int] = []) {
         _ = Self.registration
         self.tokens = tokens

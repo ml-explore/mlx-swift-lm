@@ -89,13 +89,19 @@ struct MinimalChatTemplateTests {
     }
 
     @Test func `content parts are concatenated`() throws {
-        let tokenizer = ScriptedTokenizer(corpus: [])
         let parts: [[String: any Sendable]] = [
             ["type": "text", "text": "a"], ["type": "image"], ["type": "text", "text": "b"],
         ]
-        let segments = try tokenizer.render(messages: [["role": "user", "content": parts]])
-
+        let textOnly = parts.filter { $0["type"] as? String == "text" }
+        let segments = try ScriptedTokenizer(corpus: []).render(
+            messages: [["role": "user", "content": textOnly]])
         #expect(segments.contains("ab"))
+
+        // Media parts render as the template's placeholders, in order.
+        let withMedia = try ScriptedTokenizer(
+            corpus: [], template: MinimalChatTemplate(media: .qwenVL)
+        ).render(messages: [["role": "user", "content": parts]])
+        #expect(withMedia.contains("a<|vision_start|><|image_pad|><|vision_end|>b"))
     }
 
     @Test func `unknown roles throw`() {

@@ -36,9 +36,29 @@ public struct Transcript: Sendable, Equatable, Codable {
 
     public enum Turn: Sendable, Equatable {
         case system(String)
-        case user(String)
+        case user(User)
         case assistant(Assistant)
         case tool(ToolResult)
+
+        /// A user turn with images, and optionally videos and audio.
+        public static func user(
+            _ text: String, images: [ScriptedImage], videos: [ScriptedVideo] = [],
+            audios: [ScriptedAudio] = []
+        ) -> Turn {
+            .user(User(text, images: images, videos: videos, audios: audios))
+        }
+
+        /// A user turn with videos, and optionally audio.
+        public static func user(
+            _ text: String, videos: [ScriptedVideo], audios: [ScriptedAudio] = []
+        ) -> Turn {
+            .user(User(text, videos: videos, audios: audios))
+        }
+
+        /// A user turn with audio.
+        public static func user(_ text: String, audios: [ScriptedAudio]) -> Turn {
+            .user(User(text, audios: audios))
+        }
 
         /// An assistant turn that calls tools, with optional text before the calls.
         public static func assistant(
@@ -65,6 +85,41 @@ public struct Transcript: Sendable, Equatable, Codable {
         /// script. Those are never a stop token or the turn marker, so the turn cannot end
         /// early. Stop strings can still match the decoded text.
         case none
+    }
+
+    /// What the user says, with synthetic media.
+    ///
+    /// Media is described, not stored: each spec makes the same `UserInput` media every
+    /// time, so the scenario and the test send identical input.
+    public struct User: Sendable, Equatable, ExpressibleByStringLiteral {
+        public var text: String
+        public var images: [ScriptedImage]
+        public var videos: [ScriptedVideo]
+        public var audios: [ScriptedAudio]
+
+        public init(
+            _ text: String, images: [ScriptedImage] = [], videos: [ScriptedVideo] = [],
+            audios: [ScriptedAudio] = []
+        ) {
+            self.text = text
+            self.images = images
+            self.videos = videos
+            self.audios = audios
+        }
+
+        public init(stringLiteral value: String) {
+            self.init(value)
+        }
+
+        public var hasMedia: Bool { !images.isEmpty || !videos.isEmpty || !audios.isEmpty }
+
+        /// The user message, with the media made.
+        public func chatMessage() throws -> Chat.Message {
+            .user(
+                text, images: try images.map { try $0.userInputImage() },
+                videos: try videos.map { try $0.userInputVideo() },
+                audios: try audios.map { try $0.userInputAudio() })
+        }
     }
 
     public struct Assistant: Sendable, Equatable, ExpressibleByStringLiteral {
@@ -192,10 +247,15 @@ public struct Transcript: Sendable, Equatable, Codable {
         }
     }
 
-    public var userMessages: [String] {
+    public var userTurns: [User] {
         turns.compactMap {
-            if case .user(let text) = $0 { text } else { nil }
+            if case .user(let user) = $0 { user } else { nil }
         }
+    }
+
+    /// The text of each user turn.
+    public var userMessages: [String] {
+        userTurns.map(\.text)
     }
 
     public var toolCalls: [ToolCall] {
@@ -208,7 +268,8 @@ public struct Transcript: Sendable, Equatable, Codable {
     public var corpus: [String] {
         turns.flatMap {
             switch $0 {
-            case .system(let text), .user(let text): [text]
+            case .system(let text): [text]
+            case .user(let user): [user.text]
             case .assistant(let assistant):
                 [assistant.text] + assistant.edits.compactMap(\.addedText)
             case .tool(let result): [result.content]
@@ -458,28 +519,11 @@ extension TurnScripts {
         let marker = try tokenizer.applyChatTemplate(
             messages: [], tools: nil, additionalContext: nil)
 
-        // ChatSession names each tool result after the call it answers.
-        var exchanges = try transcript.toolExchanges()[...]
-        var endings: [[Int]?] = []
-        var previous: Chat.Message?
-        for turn in transcript.turns {
-            switch turn {
-            case .assistant:
-                endings.append(
-                    try previous.map {
-                        try tokenizer.applyChatTemplate(
-                            messages: messageGenerator.generate(from: UserInput(chat: [$0])),
-                            tools: nil,
-                            additionalContext: nil)
-                    })
-                previous = nil
-            case .user(let text):
-                previous = .user(text)
-            case .tool(let result):
-                let name = exchanges.popFirst()?.call.function.name
-                previous = .tool(result.content, name: name)
-            case .system:
-                previous = nil
+        let endings = try transcript.promptEndingMessages().map {
+            try $0.map {
+                try tokenizer.applyChatTemplate(
+                    messages: messageGenerator.generate(from: UserInput(chat: [$0])),
+                    tools: nil, additionalContext: nil)
             }
         }
 
@@ -489,6 +533,69 @@ extension TurnScripts {
             turnMarker: marker, promptEndings: endings,
             endOfSequence: tokenizer.eosTokenId, stopTokens: stopTokens,
             blockedTokens: blockedTokens)
+    }
+
+    /// Initialize the TurnScripts with prompt endings from a real input processor.
+    ///
+    /// A processor can expand a message, such as an image placeholder into one token per
+    /// patch, so the template alone cannot predict the ending. This runs `processor` on each
+    /// ending message alone, with its media.
+    ///
+    /// - Parameters:
+    ///   - processor: the context's input processor.
+    ///   - messageGenerator: the generator `processor` uses, for the scripts.
+    ///   - processing: the media processing `ChatSession` passes, such as a resize.
+    public init(
+        transcript: Transcript, tokenizer: ScriptedTokenizer, processor: any UserInputProcessor,
+        messageGenerator: any MessageGenerator, processing: UserInput.Processing,
+        stopTokens: Set<Int> = [], blockedTokens: Set<Int> = []
+    ) async throws {
+        let marker = try tokenizer.applyChatTemplate(
+            messages: [], tools: nil, additionalContext: nil)
+
+        var endings: [[Int]?] = []
+        for message in try transcript.promptEndingMessages() {
+            guard let message else {
+                endings.append(nil)
+                continue
+            }
+            let input = try await processor.prepare(
+                input: UserInput(chat: [message], processing: processing))
+            endings.append(input.text.tokens.asArray(Int.self))
+        }
+
+        self.init(
+            scripts: try transcript.scripts(
+                tokenizer: tokenizer, messageGenerator: messageGenerator),
+            turnMarker: marker, promptEndings: endings,
+            endOfSequence: tokenizer.eosTokenId, stopTokens: stopTokens,
+            blockedTokens: blockedTokens)
+    }
+}
+
+extension Transcript {
+    /// For each assistant turn, the user or tool message that ends its prompt, or `nil`.
+    /// User messages carry their media. Tool results are named after the call they answer,
+    /// as `ChatSession` names them.
+    func promptEndingMessages() throws -> [Chat.Message?] {
+        var exchanges = try toolExchanges()[...]
+        var endings: [Chat.Message?] = []
+        var previous: Chat.Message?
+        for turn in turns {
+            switch turn {
+            case .assistant:
+                endings.append(previous)
+                previous = nil
+            case .user(let user):
+                previous = try user.chatMessage()
+            case .tool(let result):
+                let name = exchanges.popFirst()?.call.function.name
+                previous = .tool(result.content, name: name)
+            case .system:
+                previous = nil
+            }
+        }
+        return endings
     }
 }
 
@@ -510,7 +617,7 @@ extension Transcript.Turn: Codable {
         }
         switch key {
         case .system: self = .system(try container.decode(String.self, forKey: key))
-        case .user: self = .user(try container.decode(String.self, forKey: key))
+        case .user: self = .user(try container.decode(Transcript.User.self, forKey: key))
         case .assistant:
             self = .assistant(try container.decode(Transcript.Assistant.self, forKey: key))
         case .tool:
@@ -522,10 +629,45 @@ extension Transcript.Turn: Codable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case .system(let text): try container.encode(text, forKey: .system)
-        case .user(let text): try container.encode(text, forKey: .user)
+        case .user(let user): try container.encode(user, forKey: .user)
         case .assistant(let assistant): try container.encode(assistant, forKey: .assistant)
         case .tool(let result): try container.encode(result, forKey: .tool)
         }
+    }
+}
+
+extension Transcript.User: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case text, images, videos, audios
+    }
+
+    /// Decodes a plain string, or an object with `text` and optional `images`, `videos`,
+    /// and `audios`.
+    public init(from decoder: any Decoder) throws {
+        if let text = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(text)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            try container.decode(String.self, forKey: .text),
+            images: try container.decodeIfPresent([ScriptedImage].self, forKey: .images) ?? [],
+            videos: try container.decodeIfPresent([ScriptedVideo].self, forKey: .videos) ?? [],
+            audios: try container.decodeIfPresent([ScriptedAudio].self, forKey: .audios) ?? [])
+    }
+
+    /// Encodes a plain string when the turn has no media.
+    public func encode(to encoder: any Encoder) throws {
+        guard hasMedia else {
+            var container = encoder.singleValueContainer()
+            try container.encode(text)
+            return
+        }
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(text, forKey: .text)
+        if !images.isEmpty { try container.encode(images, forKey: .images) }
+        if !videos.isEmpty { try container.encode(videos, forKey: .videos) }
+        if !audios.isEmpty { try container.encode(audios, forKey: .audios) }
     }
 }
 
