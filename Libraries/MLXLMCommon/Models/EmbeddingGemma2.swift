@@ -685,7 +685,7 @@ private final class EmbeddingGemma2MLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(geluApproximate(gateProj(x)) * upProj(x))
+        downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -705,7 +705,7 @@ private final class EmbeddingGemma2PLEBlock: Module {
     }
 
     func callAsFunction(_ x: MLXArray, perLayerInput: MLXArray) -> MLXArray {
-        let gated = geluApproximate(perLayerInputGate(x)) * perLayerInput
+        let gated = geGLU(perLayerInputGate(x), perLayerInput)
         return x + postPerLayerInputNorm(perLayerProjection(gated))
     }
 }
