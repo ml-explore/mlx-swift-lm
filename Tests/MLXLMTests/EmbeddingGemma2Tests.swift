@@ -81,7 +81,7 @@ struct EmbeddingGemma2Tests {
             (#""sliding_window":2"#, #""sliding_window":0"#),
             (#""sliding_attention","full_attention""#, #""unknown","full_attention""#),
         ] {
-            #expect(throws: DecodingError.self) {
+            #expect(throws: ModelFactoryError.self) {
                 try Self.decode(Self.tinyConfig.replacingOccurrences(of: old, with: new))
             }
         }
@@ -91,7 +91,7 @@ struct EmbeddingGemma2Tests {
     func rejectsMalformedAudioEncoderBeforeConstruction() {
         let invalid = Self.tinyAudioConfig(futureContext: 0).replacingOccurrences(
             of: "[8,4]", with: "[]")
-        #expect(throws: DecodingError.self) {
+        #expect(throws: ModelFactoryError.self) {
             try JSONDecoder().decode(Gemma4AudioConfiguration.self, from: Data(invalid.utf8))
         }
     }
@@ -291,7 +291,7 @@ struct EmbeddingGemma2Tests {
     @Test
     func perLayerKeysMustBeLayerIndices() {
         let invalid = Self.tinyConfig.replacingOccurrences(of: #""03":"#, with: #""last":"#)
-        #expect(throws: DecodingError.self) { try Self.decode(invalid) }
+        #expect(throws: ModelFactoryError.self) { try Self.decode(invalid) }
     }
 
     @Test
@@ -299,7 +299,7 @@ struct EmbeddingGemma2Tests {
         for flag in ["use_clipped_linears", "standardize"] {
             let json = Self.tinyVisionConfig.replacingOccurrences(
                 of: #""\#(flag)":false"#, with: #""\#(flag)":true"#)
-            #expect(throws: DecodingError.self) { try Self.decode(json) }
+            #expect(throws: ModelFactoryError.self) { try Self.decode(json) }
         }
     }
 

@@ -211,7 +211,8 @@ enum Qwen3VLMoELanguage {
             _ x: MLXArray,
             mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
-            positionIds: MLXArray?
+            positionIds: MLXArray?,
+            ropeOffset: RoPEOffset? = nil
         ) -> MLXArray {
             let (batch, length) = (x.dim(0), x.dim(1))
 
@@ -227,20 +228,28 @@ enum Qwen3VLMoELanguage {
 
             values = values.reshaped(batch, length, kvHeads, headDim).transposed(0, 2, 1, 3)
 
-            var positionIds = positionIds
+            if let ropeOffset {
+                queries = applyRotaryPosition(
+                    rotaryEmbedding.sequential, to: queries, offset: ropeOffset)
+                keys = applyRotaryPosition(rotaryEmbedding.sequential, to: keys, offset: ropeOffset)
+            } else {
+                var positionIds = positionIds
 
-            if positionIds == nil {
-                let offset = cache?.offset ?? 0
-                var base = MLXArray(stride(from: offset, to: offset + length, by: 1)).asType(.int32)
-                base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
-                positionIds = base[.newAxis, 0..., 0...]
-                positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
+                if positionIds == nil {
+                    let offset = cache?.offset ?? 0
+                    var base = MLXArray(stride(from: offset, to: offset + length, by: 1)).asType(
+                        .int32)
+                    base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
+                    positionIds = base[.newAxis, 0..., 0...]
+                    positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
+                }
+
+                let (cosValues, sinValues) = rotaryEmbedding(
+                    positionIds: positionIds!, dtype: x.dtype)
+
+                (queries, keys) = Qwen3VLLanguage.applyMultimodalRotary(
+                    q: queries, k: keys, cos: cosValues, sin: sinValues)
             }
-
-            let (cosValues, sinValues) = rotaryEmbedding(positionIds: positionIds!, dtype: x.dtype)
-
-            (queries, keys) = Qwen3VLLanguage.applyMultimodalRotary(
-                q: queries, k: keys, cos: cosValues, sin: sinValues)
 
             let output = attentionWithCacheUpdate(
                 queries: queries,
@@ -341,10 +350,12 @@ enum Qwen3VLMoELanguage {
             _ x: MLXArray,
             mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
-            positionIds: MLXArray?
+            positionIds: MLXArray?,
+            ropeOffset: RoPEOffset? = nil
         ) -> MLXArray {
             var residual = attention(
-                inputLayerNorm(x), mask: mask, cache: cache, positionIds: positionIds)
+                inputLayerNorm(x), mask: mask, cache: cache, positionIds: positionIds,
+                ropeOffset: ropeOffset)
             let hidden = x + residual
             residual = (mlp as! UnaryLayer)(postAttentionLayerNorm(hidden))
             return hidden + residual
@@ -374,6 +385,7 @@ enum Qwen3VLMoELanguage {
             inputEmbeddings: MLXArray?,
             mask: MLXArray?,
             positionIds: MLXArray?,
+            ropeOffset: RoPEOffset? = nil,
             visualMask: MLXArray?,
             deepstackEmbeds: [MLXArray]?
         ) -> MLXArray {
@@ -396,7 +408,8 @@ enum Qwen3VLMoELanguage {
             for (index, layer) in layers.enumerated() {
                 let layerCache = cache?[index]
                 hidden = layer(
-                    hidden, mask: attentionMask, cache: layerCache, positionIds: positionIds)
+                    hidden, mask: attentionMask, cache: layerCache, positionIds: positionIds,
+                    ropeOffset: ropeOffset)
 
                 if let embeds = deepstackEmbeds, index < embeds.count, let visualMask {
                     hidden = applyDeepstack(
@@ -480,6 +493,7 @@ enum Qwen3VLMoELanguage {
             }
 
             var positionIds = providedPositionIds
+            var ropeOffset: RoPEOffset?
             let inputOrEmbeddings = inputIds ?? inputEmbeddings!
 
             if positionIds == nil && (mask == nil || mask?.ndim == 2) {
@@ -512,9 +526,15 @@ enum Qwen3VLMoELanguage {
                         positionIds = broadcast(positionIds!, to: [3, batch, seqLength])
                     }
                 } else if let cache, let ropeDeltas = state[qwen3VLMoERopeDeltasKey] {
-                    positionIds = QwenVL.decodePositionIds(
+                    // Decode positions have equal M-RoPE axes: plain RoPE at that offset.
+                    ropeOffset = QwenVL.decodeRopeOffset(
                         cache: cache.last, ropeDeltas: ropeDeltas,
-                        batch: inputOrEmbeddings.dim(0), length: inputOrEmbeddings.dim(1))
+                        batch: inputOrEmbeddings.dim(0))
+                    if ropeOffset == nil {
+                        positionIds = QwenVL.decodePositionIds(
+                            cache: cache.last, ropeDeltas: ropeDeltas,
+                            batch: inputOrEmbeddings.dim(0), length: inputOrEmbeddings.dim(1))
+                    }
                 }
             }
 
@@ -524,6 +544,7 @@ enum Qwen3VLMoELanguage {
                 inputEmbeddings: inputEmbeddings,
                 mask: nil,
                 positionIds: positionIds,
+                ropeOffset: ropeOffset,
                 visualMask: visualMask,
                 deepstackEmbeds: deepstackEmbeds)
 

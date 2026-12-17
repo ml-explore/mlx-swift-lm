@@ -33,6 +33,21 @@ func batchedGreedyMTPVerification(
     )
 }
 
+// Row i matters only if all earlier drafts matched. In that case the draft prefix
+// gives the processor exactly the history it would have seen decoding one row at a time.
+private func processDrafts(
+    _ logits: MLXArray, drafts: MLXArray, processor: any LogitProcessor
+) -> MLXArray {
+    var trial = processor.copy()
+    var rows = [MLXArray]()
+    for i in 0 ..< drafts.size {
+        rows.append(trial.process(logits: logits[i ..< (i + 1)]))
+        trial.didSample(token: drafts[i ..< (i + 1)])
+    }
+    rows.append(trial.process(logits: logits[drafts.size...]))
+    return concatenated(rows)
+}
+
 /// Generator of tokens using MTP (Multi-Token Prediction) speculative
 /// decoding.
 ///
@@ -738,16 +753,29 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         var accepted = 0
         let emittedFinalToken: MLXArray
-        // Other processors can depend on didSample updates between rows.
-        if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
+        if sampler is ArgMaxSampler, processor?.supportsDraftReplay ?? true {
             let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
-            let logits =
-                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
-                ?? modelLogits
+            // Match the token dtype that ArgMaxSampler passes to didSample.
+            let drafts = flatDraftTokens.asType(.uint32)
+            let replay = processor != nil && !(processor is SuppressTokensProcessor)
+            let logits: MLXArray
+            if replay, let processor {
+                logits = processDrafts(modelLogits, drafts: drafts, processor: processor)
+            } else {
+                logits =
+                    processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                    ?? modelLogits
+            }
             let result = batchedGreedyMTPVerification(
-                logits: logits, draftTokens: flatDraftTokens)
+                logits: logits, draftTokens: drafts)
             pendingTokens.append(contentsOf: result.tokens)
             accepted = result.accepted
+            if replay {
+                for i in 0 ..< accepted {
+                    processor?.didSample(token: drafts[i ..< (i + 1)])
+                }
+                processor?.didSample(token: result.finalToken)
+            }
             recordLogProbabilities(
                 of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
                 processed: [logits[0 ..< (accepted + 1)]])
@@ -1001,6 +1029,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        telemetry.recordPlainStep()
         // A drafting round may follow, so its snapshot must fit the cache as after any commit.
         if !reconcileSharedKVState(
             &mainState, discarding: 0,
