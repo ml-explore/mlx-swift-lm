@@ -116,6 +116,25 @@ extension FoundationModelsCacheTests {
             #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: otherID) == limit)
         }
 
+        /// A request that started before the stop set changed can still compile
+        /// with the old grammar tokenizer. Its grammar must not serve later requests.
+        @Test("a cached grammar is not reused with other stop tokens")
+        func cachedGrammarKeepsItsStopTokens() async throws {
+            guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+
+            let modelID = "org/grammar-stop-key-\(UUID().uuidString)"
+            let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: Self.tokenizer)
+            for (stopTokenIds, expected) in [([3], [2, 3]), ([3, 5], [2, 3, 5]), ([3], [2, 3])] {
+                let grammarTokenizer = try GrammarTokenizer(
+                    vocab: vocabulary.vocab, vocabType: vocabulary.vocabType, eosTokenId: 2,
+                    stopTokenIds: stopTokenIds)
+                let constraint = try await MLXLanguageModel.makeConstraint(
+                    modelID: modelID, kind: .json, source: #"{"type":"string"}"#,
+                    tokenizer: grammarTokenizer, hostTokenizer: Self.tokenizer, fastForward: false)
+                #expect(constraint.stopTokenIDs == expected)
+            }
+        }
+
         /// A constraint for a distinct JSON schema per index.
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
         private static func makeConstraint(

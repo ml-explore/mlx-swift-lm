@@ -460,8 +460,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         // single contiguous, serialized block.
         //
         // We deliberately do NOT pre-build a constraint template here:
-        // makeConstraint is keyed on modelID:kind:fastForward:source, where
-        // `source` is the per-request schema/tool grammar that prewarm doesn't
+        // makeConstraint is keyed on modelID:kind:fastForward:stopTokens:source,
+        // where `source` is the per-request schema/tool grammar that prewarm doesn't
         // possess — a pre-built constraint would land under a key no real
         // respond() reads.
         let tokenizer = await container.tokenizer
