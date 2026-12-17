@@ -93,7 +93,7 @@ public protocol KVCache: Evaluatable {
 
     /// Maximum number of newest positions that can be removed with an exact rewind.
     ///
-    /// Unlike ``isTrimmable``, this can describe a bounded rewind into retained history.
+    /// Unlike ``/MLXLMCommon/KVCache/isTrimmable``, this can describe a bounded rewind into retained history.
     var maxTrimCount: Int { get }
 
     /// Predict whether this cache can still be trimmed after appending `positions`.
