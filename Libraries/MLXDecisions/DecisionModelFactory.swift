@@ -81,6 +81,19 @@ public final class DecisionModelFactory: Sendable {
             resolved: resolved, modelID: resolved.name, using: tokenizerLoader)
     }
 
+    /// Whether `directory` holds a decision checkpoint this factory loads.
+    ///
+    /// Reads only `config.json` and routes it as `loadContainer(from:using:)` does. A `true`
+    /// result does not promise that loading succeeds: weights and the tokenizer are read
+    /// later.
+    ///
+    /// - Parameter directory: Directory containing the model configuration.
+    /// - Returns: `false` when the configuration names no supported decision model.
+    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed.
+    public func supports(_ directory: URL) throws -> Bool {
+        try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
+    }
+
     private func loadContainer(
         resolved: ResolvedModelConfiguration,
         modelID: String,

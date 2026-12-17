@@ -7,7 +7,7 @@ import MLXLMCommon
 ///
 /// A decision reads the state, its media and each question, and returns option probabilities
 /// without generating tokens. Requests from several tasks run one at a time.
-public final class DecisionContainer: Sendable {
+public final class DecisionContainer: ModelMemoryReporting {
     /// Returns option probabilities for a validated request: one list per question, in request
     /// and option order. A JSON `null` state arrives as `nil`, a JSON string state as text.
     typealias PredictOperation =
@@ -21,15 +21,39 @@ public final class DecisionContainer: Sendable {
     public let capabilities: DecisionCapabilities
 
     private let predictOperation: PredictOperation
+    private let model: DecisionModelContainer?
 
+    /// Pass the container that owns the model as `model` to support ``memory()`` and
+    /// ``evict(_:)``.
     init(
         modelID: String,
         capabilities: DecisionCapabilities,
+        model: DecisionModelContainer? = nil,
         predictOperation: @escaping PredictOperation
     ) {
         self.modelID = modelID
         self.capabilities = capabilities
+        self.model = model
         self.predictOperation = predictOperation
+    }
+
+    /// Measure the model's tensor buffers, including on-demand components that have loaded.
+    ///
+    /// A vision tower that loads with the first image counts from then on. The buffers a
+    /// request allocates while it runs are not included.
+    public func memory() async throws -> ModelMemory {
+        try await model?.memory() ?? ModelMemory(model: 0)
+    }
+
+    /// Evict cached on-demand components. Their next use loads them again.
+    ///
+    /// d1-3B reads its vision tower for the first request with images and keeps it. Evict
+    /// `.vision` to give that memory back when only text requests follow.
+    ///
+    /// - Returns: The components whose cached modules were evicted.
+    @discardableResult
+    public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        await model?.evict(components) ?? []
     }
 
     /// Validate `request`, run the model and build typed answers.
@@ -202,7 +226,7 @@ protocol DecisionModel: BaseLanguageModel {
 }
 
 /// Serial access to a decision model and its tokenizer.
-final class DecisionModelContainer: Sendable {
+final class DecisionModelContainer: ModelMemoryReporting {
     private let context: SerialAccessContainer<(model: any DecisionModel, tokenizer: any Tokenizer)>
 
     /// The questions and media the model accepts.
@@ -227,9 +251,21 @@ final class DecisionModelContainer: Sendable {
         }
     }
 
+    func memory() async throws -> ModelMemory {
+        try await context.read { try $0.model.memory() }
+    }
+
+    /// Evict cached on-demand components, with serialized access to the model.
+    func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
+        await context.read { context in
+            (context.model as? any ModelComponentsProviding)?.evict(components) ?? []
+        }
+    }
+
     /// Wrap this container in a ``DecisionContainer``.
     func decisionContainer(modelID: String) -> DecisionContainer {
-        DecisionContainer(modelID: modelID, capabilities: capabilities) { request, options in
+        DecisionContainer(modelID: modelID, capabilities: capabilities, model: self) {
+            request, options in
             try await self.probabilities(request, options: options)
         }
     }
