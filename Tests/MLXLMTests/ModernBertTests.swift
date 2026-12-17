@@ -63,6 +63,12 @@ private let tinyConfig = """
     "num_hidden_layers": 4, "num_attention_heads": 2
     """
 
+/// Bound for float32 results computed two ways (MLX or transformers). TF32 matmuls (neural
+/// accelerators) need more; 5e-3 is a guess, not measured. See MatmulPrecision.
+private let float32Tolerance = MatmulPrecision.tolerance(float32: Float(1e-5), reduced: 5e-3)
+
+// No CPU scope here: compiled `silu` traced in one stays on the CPU for later tests on the same
+// thread, and bit-exact tests such as CancelledPrefillTests then fail.
 struct ModernBertTests {
 
     @Test(
@@ -79,33 +85,31 @@ struct ModernBertTests {
             + (0 ..< model.configuration.hiddenLayers).map { String(format: "layer.%02d", $0) }
             + ["final"]
 
-        try Device.withDefaultDevice(.cpu) {
-            for test in ["long", "short", "batch"] {
-                let ids = try #require(expected["\(test).input_ids"])
-                let mask = try #require(expected["\(test).attention_mask"])
-                let cls = try #require(expected["\(test).cls"])
-                // Padded positions are not compared: each side fills them its own way. Real
-                // tokens never see padded keys.
-                let real = mask.asType(.float32)[.ellipsis, .newAxis]
-                // "long" and "short" have no padding, so they also run without a mask.
-                let runs: [(String, MLXArray?)] =
-                    test == "batch" ? [("mask", mask)] : [("mask", mask), ("no mask", nil)]
+        for test in ["long", "short", "batch"] {
+            let ids = try #require(expected["\(test).input_ids"])
+            let mask = try #require(expected["\(test).attention_mask"])
+            let cls = try #require(expected["\(test).cls"])
+            // Padded positions are not compared: each side fills them its own way. Real
+            // tokens never see padded keys.
+            let real = mask.asType(.float32)[.ellipsis, .newAxis]
+            // "long" and "short" have no padding, so they also run without a mask.
+            let runs: [(String, MLXArray?)] =
+                test == "batch" ? [("mask", mask)] : [("mask", mask), ("no mask", nil)]
 
-                for (label, attentionMask) in runs {
-                    let states = model.layerStates(ids, attentionMask: attentionMask)
-                    #expect(states.count == names.count)
-                    for (state, stateName) in zip(states, names) {
-                        let reference = try #require(expected["\(test).\(stateName)"])
-                        #expect(
-                            relNorm(state * real, reference * real) <= 1e-5,
-                            "\(test), \(label): \(stateName)")
-                    }
-
-                    let output = model(
-                        ids, positionIds: nil, tokenTypeIds: nil, attentionMask: attentionMask)
-                    let pooled = context.pooling(output, normalize: true)
-                    #expect(relNorm(pooled, cls) <= 1e-5, "\(test), \(label): cls")
+            for (label, attentionMask) in runs {
+                let states = model.layerStates(ids, attentionMask: attentionMask)
+                #expect(states.count == names.count)
+                for (state, stateName) in zip(states, names) {
+                    let reference = try #require(expected["\(test).\(stateName)"])
+                    #expect(
+                        relNorm(state * real, reference * real) <= float32Tolerance,
+                        "\(test), \(label): \(stateName)")
                 }
+
+                let output = model(
+                    ids, positionIds: nil, tokenTypeIds: nil, attentionMask: attentionMask)
+                let pooled = context.pooling(output, normalize: true)
+                #expect(relNorm(pooled, cls) <= float32Tolerance, "\(test), \(label): cls")
             }
         }
     }
@@ -173,15 +177,13 @@ struct ModernBertTests {
         let ids = try #require(expected["batch.input_ids"])
         let mask = try #require(expected["batch.attention_mask"])
 
-        try Device.withDefaultDevice(.cpu) {
-            let batch = try #require(model(ids, attentionMask: mask).hiddenStates)
-            for row in 0 ..< ids.dim(0) {
-                let length = mask[row].asType(.int32).sum().item(Int.self)
-                let single = try #require(model(ids[row, ..<length]).hiddenStates)
-                #expect(
-                    relNorm(batch[row, ..<length], single[0]) <= 1e-5,
-                    "row \(row), length \(length)")
-            }
+        let batch = try #require(model(ids, attentionMask: mask).hiddenStates)
+        for row in 0 ..< ids.dim(0) {
+            let length = mask[row].asType(.int32).sum().item(Int.self)
+            let single = try #require(model(ids[row, ..<length]).hiddenStates)
+            #expect(
+                relNorm(batch[row, ..<length], single[0]) <= float32Tolerance,
+                "row \(row), length \(length)")
         }
     }
 
@@ -206,15 +208,13 @@ struct ModernBertTests {
             // Layer 0 is global, layer 1 is the first local layer.
             #expect(model.configuration.globalLayers == [true, false, false, true])
 
-            try Device.withDefaultDevice(.cpu) {
-                let states = model.layerStates(try #require(expected["long.input_ids"]))
-                let embedding = try #require(expected["long.emb"])
-                let global = try #require(expected["long.layer.00"])
-                let local = try #require(expected["long.layer.01"])
-                #expect(relNorm(states[0], embedding) <= 1e-5)
-                #expect(relNorm(states[1], global) <= 1e-5)
-                #expect(relNorm(states[2], local) > 1e-3)
-            }
+            let states = model.layerStates(try #require(expected["long.input_ids"]))
+            let embedding = try #require(expected["long.emb"])
+            let global = try #require(expected["long.layer.00"])
+            let local = try #require(expected["long.layer.01"])
+            #expect(relNorm(states[0], embedding) <= float32Tolerance)
+            #expect(relNorm(states[1], global) <= float32Tolerance)
+            #expect(relNorm(states[2], local) > max(1e-3, 2 * float32Tolerance))
         }
     }
 
@@ -248,13 +248,9 @@ struct ModernBertTests {
         let ids = MLXArray((0 ..< 24).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
 
         try await withTemporaryDirectory { directory in
-            let reference = try Device.withDefaultDevice(.cpu) {
-                try #require(model(ids).hiddenStates)
-            }
+            let reference = try #require(model(ids).hiddenStates)
             quantize(model: model, groupSize: 32, bits: bits)
-            let quantized = try Device.withDefaultDevice(.cpu) {
-                try #require(model(ids).hiddenStates)
-            }
+            let quantized = try #require(model(ids).hiddenStates)
 
             var quantizedConfig = config
             quantizedConfig["quantization"] = ["group_size": 32, "bits": bits]
@@ -269,11 +265,9 @@ struct ModernBertTests {
                 loaded.leafModules().flattened().contains { $0.1 is QuantizedLinear },
                 "no quantized layer after loading")
 
-            try Device.withDefaultDevice(.cpu) {
-                let output = try #require(loaded(ids).hiddenStates)
-                #expect(relNorm(output, quantized) <= 1e-6)
-                #expect(cosine(output[0, 0], reference[0, 0]) >= minimumCosine)
-            }
+            let output = try #require(loaded(ids).hiddenStates)
+            #expect(relNorm(output, quantized) <= 1e-6)
+            #expect(cosine(output[0, 0], reference[0, 0]) >= minimumCosine)
         }
     }
 }
