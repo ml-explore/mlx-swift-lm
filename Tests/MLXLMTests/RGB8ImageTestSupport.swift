@@ -34,7 +34,7 @@ extension RGB8Image {
     /// channels first; see `RGB8Image(array:)`.
     var userImage: UserInput.Image {
         precondition(height != 1 && height != 3, "ambiguous array layout")
-        return .array(MLXArray(bytes, [height, width, 3]))
+        return .array(MLXArray(bytes, [height, width, 3]).materialized())
     }
 }
 

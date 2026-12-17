@@ -83,12 +83,17 @@ struct ScriptedLogitsModelTests {
     }
 
     @Test func `the scripted model has the wrapped model's capabilities`() throws {
-        #expect(ScriptedLogitsModel<Qwen25VL>.self is PreparedInputSplitting.Type)
-        #expect(ScriptedLogitsModel<Qwen25VL>.self is ModelStateRewinding.Type)
-        #expect(!(ScriptedLogitsModel<Qwen2VL>.self is PreparedInputSplitting.Type))
-        #expect(ScriptedLogitsModel<Qwen2VL>.self is ModelStateRewinding.Type)
-        #expect(!(ScriptedLogitsModel<Gemma3TextModel>.self is PreparedInputSplitting.Type))
-        #expect(!(ScriptedLogitsModel<Gemma3TextModel>.self is ModelStateRewinding.Type))
+        // Erase the static types so the casts are checked at runtime.
+        let qwen25VL: Any.Type = ScriptedLogitsModel<Qwen25VL>.self
+        let qwen2VL: Any.Type = ScriptedLogitsModel<Qwen2VL>.self
+        let gemma3Text: Any.Type = ScriptedLogitsModel<Gemma3TextModel>.self
+
+        #expect(qwen25VL is PreparedInputSplitting.Type)
+        #expect(qwen25VL is ModelStateRewinding.Type)
+        #expect(qwen2VL is PreparedInputSplitting.Type)
+        #expect(qwen2VL is ModelStateRewinding.Type)
+        #expect(!(gemma3Text is PreparedInputSplitting.Type))
+        #expect(!(gemma3Text is ModelStateRewinding.Type))
 
         // ChatSession sees the model as `any LanguageModel`.
         let model: any LanguageModel = try Self.scenario().model

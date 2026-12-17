@@ -76,7 +76,7 @@ struct ScriptedAudioTests {
 
         #expect(
             try await session.respond(toUserTurn: scenario.transcript.userTurns[0]) == "A tone.")
-        let samples = try #require(Self.prepares(scenario).first?.media?.audio?.features?.first)
+        let samples = try #require(Self.prepares(scenario).first?.media?.audio?.features.first)
         #expect(abs(samples - Int(sampleRate / 4)) <= 2)
     }
 

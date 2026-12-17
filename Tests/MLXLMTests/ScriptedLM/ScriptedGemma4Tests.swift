@@ -29,8 +29,10 @@ struct ScriptedGemma4Tests {
     }
 
     @Test func `the scripted model has Gemma 4's capabilities`() {
-        #expect(ScriptedLogitsModel<Gemma4>.self is PreparedInputSplitting.Type)
-        #expect(!(ScriptedLogitsModel<Gemma4>.self is ModelStateRewinding.Type))
+        // Erase the static type so the casts are checked at runtime.
+        let type: Any.Type = ScriptedLogitsModel<Gemma4>.self
+        #expect(type is PreparedInputSplitting.Type)
+        #expect(!(type is ModelStateRewinding.Type))
     }
 
     @Test func `an image turn then a text turn follow the script`() async throws {
