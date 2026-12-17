@@ -82,6 +82,50 @@ extension FoundationModelsCacheTests {
             }
         }
 
+        /// Dropping a model's compiled grammars also drops them from the LRU order,
+        /// so other models can still fill the cache up to its limit.
+        @Test("changed stop tokens leave the template cache its full size")
+        func changedStopsKeepTheTemplateLimit() async throws {
+            guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+
+            await MLXLanguageModel.evictAll()
+            let modelID = "org/grammar-lru-\(UUID().uuidString)"
+            let otherID = "org/grammar-lru-other-\(UUID().uuidString)"
+            let limit = ModelCache.defaultMaxConstraintTemplates
+            var configuration = ModelConfiguration(id: modelID)
+            configuration.eosTokenIds = [3]
+            var otherConfiguration = ModelConfiguration(id: otherID)
+            otherConfiguration.eosTokenIds = [3]
+
+            let other = try await MLXLanguageModel.makeGrammarTokenizer(
+                modelID: otherID, tokenizer: Self.tokenizer, configuration: otherConfiguration)
+            for index in 0 ..< limit - 1 {
+                _ = try await Self.makeConstraint(modelID: otherID, tokenizer: other, index: index)
+            }
+            let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
+                modelID: modelID, tokenizer: Self.tokenizer, configuration: configuration)
+            _ = try await Self.makeConstraint(
+                modelID: modelID, tokenizer: grammarTokenizer, index: 0)
+
+            configuration.eosTokenIds = [3, 5]
+            _ = try await MLXLanguageModel.makeGrammarTokenizer(
+                modelID: modelID, tokenizer: Self.tokenizer, configuration: configuration)
+            #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: modelID) == 0)
+
+            _ = try await Self.makeConstraint(modelID: otherID, tokenizer: other, index: limit - 1)
+            #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: otherID) == limit)
+        }
+
+        /// A constraint for a distinct JSON schema per index.
+        @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+        private static func makeConstraint(
+            modelID: String, tokenizer: GrammarTokenizer, index: Int
+        ) async throws -> GrammarConstraint {
+            try await MLXLanguageModel.makeConstraint(
+                modelID: modelID, kind: .json, source: #"{"type":"integer","minimum":\#(index)}"#,
+                tokenizer: tokenizer, hostTokenizer: Self.tokenizer, fastForward: false)
+        }
+
         private static let tokenizer = StopTokenizer(
             tokens: ["a", "b", "<eos>", "<end_of_turn>", "<unk>", "<end>"],
             eosToken: "<eos>", unknownToken: "<unk>")

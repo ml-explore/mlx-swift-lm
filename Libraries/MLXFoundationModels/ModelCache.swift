@@ -182,6 +182,7 @@ actor ModelCache {
                 return cached
             }
             constraintTemplates = constraintTemplates.filter { !$0.key.hasPrefix("\(modelID):") }
+            constraintTemplateOrder.removeAll { $0.hasPrefix("\(modelID):") }
         }
         let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
         let grammarTokenizer = try GrammarTokenizer(
