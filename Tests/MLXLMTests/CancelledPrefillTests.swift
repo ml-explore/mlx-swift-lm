@@ -74,7 +74,8 @@ struct CancelledPrefillTests {
         let reference = try await lastTurnStates(cancelling: false)
         #expect(cancelled.count == reference.count)
         for (cancelled, reference) in zip(cancelled, reference) {
-            #expect(all(cancelled .== reference).item(Bool.self))
+            // A thread that first ran silu on the CPU keeps running it there, a few ULPs off.
+            #expect(allClose(cancelled, reference, rtol: 1e-5, atol: 1e-5).item(Bool.self))
         }
     }
 }
