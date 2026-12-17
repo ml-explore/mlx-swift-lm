@@ -59,6 +59,9 @@ public struct ToolCallRecoveryEvent: Hashable, Sendable {
         /// Markerless `name[ARGS]{...}` rehearsal syntax (promoted only under
         /// ``ToolCallRecoveryPolicy/permissive``).
         case declaredArgs = "declared_args"
+        /// A DeepSeek-V4 `<｜DSML｜invoke ...>...</｜DSML｜invoke>` without its
+        /// `<｜DSML｜tool_calls>` opener (recovered only for ``ToolCallFormat/deepseekV4``).
+        case dsmlInvoke = "dsml_invoke"
     }
 
     /// The repair applied to make the call executable.
@@ -69,6 +72,9 @@ public struct ToolCallRecoveryEvent: Hashable, Sendable {
         /// The outer closing marker was missing at end of stream and the
         /// structurally complete payload was committed (permissive policy).
         case missingOuterClose = "missing_outer_close"
+        /// The call was the selected format's own syntax with its outer opening
+        /// marker missing, and the complete call was committed.
+        case missingOuterOpen = "missing_outer_open"
     }
 
     /// The recovered function name.

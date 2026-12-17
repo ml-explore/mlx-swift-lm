@@ -37,6 +37,7 @@ mlx-swift-lm supports function calling / tool use with multiple model-specific f
 | `.gemma4` | Gemma4 | `<\|tool_call>call:name{key:<\|"\|>value<\|"\|>}<tool_call\|>` |
 | `.kimiK2` | Kimi K2 | `functions.name:0<\|tool_call_argument_begin\|>{...}` |
 | `.minimaxM2` | MiniMax M2 | `<invoke name="f"><parameter name="k">v</parameter></invoke>` |
+| `.deepseekV4` | DeepSeek-V4 | `<｜DSML｜tool_calls><｜DSML｜invoke name="f"><｜DSML｜parameter name="k" string="true">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>` |
 | `.miniCPM5` | MiniCPM5 | `<function name="f"><param name="k">v</param></function>` |
 | `.atem` | Muse Glimmer (Onyx ATEM) | `<atem:function_calls><atem:invoke name="f">...</atem:invoke></atem:function_calls>` |
 | `.inkling` | Inkling 2 | Message frames, not a JSON dialect: thinking, text and tool calls each arrive in a `<\|message_model\|>` frame, e.g. `<\|message_model\|>f<\|content_invoke_tool_json\|>{"name":"f","args":{...}}<\|end_message\|>` |

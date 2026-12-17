@@ -48,6 +48,47 @@ struct ReasoningConfigTests {
         #expect(ctx?["enable_thinking"] == nil)
     }
 
+    /// DeepSeek-V4's `thinking_mode` is a string, not a Bool.
+    @Test func templateValuePassesTheStringForEachState() throws {
+        let strategy = ReasoningPromptStrategy.templateValue(
+            key: "thinking_mode", onValue: "thinking", offValue: "chat", defaultOn: false)
+        #expect(
+            try strategy.additionalContext(forThinkingEnabled: true)?["thinking_mode"] as? String
+                == "thinking")
+        #expect(
+            try strategy.additionalContext(forThinkingEnabled: false)?["thinking_mode"] as? String
+                == "chat")
+        #expect(
+            try strategy.additionalContext(forThinkingEnabled: nil)?["thinking_mode"] as? String
+                == "chat")
+        let defaultsOn = ReasoningPromptStrategy.templateValue(
+            key: "thinking_mode", onValue: "thinking", offValue: "chat", defaultOn: true)
+        #expect(
+            try defaultsOn.additionalContext(forThinkingEnabled: nil)?["thinking_mode"] as? String
+                == "thinking")
+    }
+
+    @Test func toggleDefaultIsSetOnlyForToggleableStrategies() {
+        #expect(
+            ReasoningPromptStrategy.templateFlag(key: "enable_thinking", defaultOn: true)
+                .toggleDefault == true)
+        #expect(ReasoningConfig.deepseekV4.promptStrategy.toggleDefault == false)
+        #expect(ReasoningPromptStrategy.alwaysOn.toggleDefault == nil)
+        #expect(ReasoningPromptStrategy.none.toggleDefault == nil)
+    }
+
+    @Test func deepseekV4Protocol() {
+        let config = ReasoningConfig.deepseekV4
+        #expect(config.startDelimiter == "<think>")
+        #expect(config.endDelimiter == "</think>")
+        #expect(config.implicitEndDelimiters == ["<｜DSML｜tool_calls>"])
+        #expect(config.budgetTransition == .immediate)
+        #expect(
+            config.promptStrategy
+                == .templateValue(
+                    key: "thinking_mode", onValue: "thinking", offValue: "chat", defaultOn: false))
+    }
+
     @Test func alwaysOnIgnoresEnabledLevels() throws {
         let on = try ReasoningPromptStrategy.alwaysOn.additionalContext(forThinkingEnabled: true)
         let unspecified = try ReasoningPromptStrategy.alwaysOn.additionalContext(

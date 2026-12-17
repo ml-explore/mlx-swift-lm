@@ -36,6 +36,13 @@ public protocol ToolCallParser: Sendable {
     /// - Returns: A `ToolCall` if parsing succeeds, `nil` otherwise
     func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall?
 
+    /// Parse every call in one complete frame (`startTag` through `endTag`).
+    ///
+    /// Most dialects frame one call, and the default returns what
+    /// ``parse(content:tools:)`` does. A dialect whose frame holds several
+    /// calls, such as DeepSeek-V4's DSML block, returns all of them.
+    func parseFrame(content: String, tools: [[String: any Sendable]]?) -> [ToolCall]
+
     /// Parse remaining buffered content at end-of-sequence.
     ///
     /// Called when generation ends to extract any tool calls still in the buffer.
@@ -47,6 +54,10 @@ public protocol ToolCallParser: Sendable {
 extension ToolCallParser {
     public var supportsBareJSON: Bool { false }
     public var supportsMarkerlessNamedJSON: Bool { false }
+
+    public func parseFrame(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        parse(content: content, tools: tools).map { [$0] } ?? []
+    }
 
     public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         if let startTag {
@@ -117,6 +128,10 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `<invoke name="f"><parameter name="k">v</parameter></invoke>`
     case minimaxM2 = "minimax_m2"
 
+    /// DeepSeek-V4's DSML format: one block holds one or more invoke elements.
+    /// Example: `<｜DSML｜tool_calls>\n<｜DSML｜invoke name="f">\n<｜DSML｜parameter name="k" string="true">v</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>`
+    case deepseekV4 = "deepseek_v4"
+
     /// MiniCPM5 format with function/param tags, no outer wrapper.
     /// Example: `<function name="f"><param name="k">v</param></function>`
     case miniCPM5 = "minicpm5"
@@ -177,6 +192,8 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return KimiK2ToolCallParser()
         case .minimaxM2:
             return MiniMaxM2ToolCallParser()
+        case .deepseekV4:
+            return DeepSeekV4ToolCallParser()
         case .miniCPM5:
             return MiniCPM5ToolCallParser()
         case .atem:
@@ -248,7 +265,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 toolCallPolicy: toolCallPolicy)
 
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral, .llama3:
+            .deepseekV4, .miniCPM5, .mistral, .llama3:
             return nil
         }
     }
@@ -270,7 +287,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .atem:
             return OnyxToolRestartRule(tokenizer: tokenizer).map { [$0] } ?? []
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral, .llama3, .inkling:
+            .deepseekV4, .miniCPM5, .mistral, .llama3, .inkling:
             return []
         }
     }
@@ -291,7 +308,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 }
             }
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral, .llama3:
+            .deepseekV4, .miniCPM5, .mistral, .llama3:
             0
         }
     }

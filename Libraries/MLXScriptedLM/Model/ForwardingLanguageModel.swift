@@ -145,6 +145,8 @@ open class ForwardingLanguageModel: Module, LanguageModel, LoRAModel, Suppressed
 
     open var reasoningConfig: ReasoningConfig? { wrapped.reasoningConfig }
 
+    open var chatTemplate: String? { wrapped.chatTemplate }
+
     // MARK: - LoRAModel
 
     open var loraLayers: [Module] { (wrapped as? LoRAModel)?.loraLayers ?? [] }
