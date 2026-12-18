@@ -620,3 +620,17 @@ An image or video request then throws `OnDemandComponentError.unavailable(.visio
 Use `componentLoading: .immediate` to load vision together with the language model,
 including when converting a checkpoint. The model memory report includes the
 vision component after it loads.
+
+## Mistral 5 Nano
+
+Use `VLMModelFactory` with the MLX Community NemoChonk Nano oQ3e or oQ4e
+checkpoint (`model_type: mistral_large5`), including text-only prompts. Use
+`LLMModelFactory` with an already converted text checkpoint (`model_type:
+nemochonk`). The processor expands each image in place. Each image runs
+through Pixtral separately, so its patches need no cross-image attention mask.
+For checkpoints with a compatible prediction head, pass the result of
+`nemoChonkDrafter(for:)` to `MTPSpeculativeTokenIterator` with the same model
+as the target and `blockSize: 2`. This proposes one token per round and uses
+the target's prefill chunking settings. Discard the drafter when replacing the
+target checkpoint. The helper returns `nil` for checkpoints without the head. The original consolidated
+Mistral files and Flash use different layouts.

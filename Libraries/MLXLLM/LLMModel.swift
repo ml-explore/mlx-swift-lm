@@ -13,6 +13,15 @@ public protocol LLMModel: LanguageModel, LoRAModel {
     func messageGenerator(tokenizer: Tokenizer) -> MessageGenerator
 }
 
+/// Lets a model reject media before the text processor removes it.
+protocol LLMInputMediaPolicyProviding {
+    var requiresTextOnlyInput: Bool { get }
+}
+
+struct TextOnlyLLMInputError: LocalizedError {
+    var errorDescription: String? { "This model accepts text input only." }
+}
+
 extension LLMModel {
 
     /// Default prepare step for ``LLMModel``.

@@ -155,6 +155,7 @@ public enum LLMTypeRegistry {
             "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
             "nemotron_labs_diffusion": create(
                 NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
+            "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
             "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
         ],
         pipeliners: [
@@ -731,17 +732,24 @@ private struct LLMUserInputProcessor: UserInputProcessor {
     let tokenizer: Tokenizer
     let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
+    let requiresTextOnlyInput: Bool
 
     internal init(
         tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator
+        messageGenerator: MessageGenerator, requiresTextOnlyInput: Bool
     ) {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.messageGenerator = messageGenerator
+        self.requiresTextOnlyInput = requiresTextOnlyInput
     }
 
     func prepare(input: UserInput) throws -> LMInput {
+        if requiresTextOnlyInput
+            && (!input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty)
+        {
+            throw TextOnlyLLMInputError()
+        }
         let messages = messageGenerator.generate(from: input)
         do {
             let promptTokens = try tokenizer.applyChatTemplate(
@@ -941,7 +949,9 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator)
+            messageGenerator: messageGenerator,
+            requiresTextOnlyInput: (model as? any LLMInputMediaPolicyProviding)?
+                .requiresTextOnlyInput ?? false)
 
         try pipeline?.synchronize()
 

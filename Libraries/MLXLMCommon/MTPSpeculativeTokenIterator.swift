@@ -571,6 +571,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
                 sampler: drafterSampler)
+            try Task.checkCancellation()
             drafterState = currentDrafterState
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
