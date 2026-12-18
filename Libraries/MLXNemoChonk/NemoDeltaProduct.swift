@@ -85,63 +85,73 @@ private let deltaDecodeKernel = MLXFast.metalKernel(
         const int lane = thread_index_in_simdgroup;
         const int group = simdgroup_index_in_threadgroup;
         constexpr int channels = H * (4 * 128 + 3 * 64);
-        threadgroup float mixed[704];
-        threadgroup float factors[4];
-        threadgroup float gated[64];
-        if (tid == 0) {
-            float a = float(DecayT(float(decay[h]) + float(bias[h])));
-            float dt = float(DecayT(max(a, 0.f) + log1p(exp(-abs(a)))));
-            factors[0] = float(T(max(params[1], exp(-exp(float(aLog[h])) * dt))));
-            for (int r = 0; r < 3; ++r) {
-                factors[1 + r] = float(T(1.f / (1.f + exp(-float(beta[r * H + h])))));
+        threadgroup float mixed[Steps][704];
+        threadgroup float factors[Steps][4];
+        threadgroup float gated[Steps][64];
+        for (int t = 0; t < Steps; ++t) {
+            if (tid == 0) {
+                float a = float(DecayT(float(decay[t * H + h]) + float(bias[h])));
+                float dt = float(DecayT(max(a, 0.f) + log1p(exp(-abs(a)))));
+                factors[t][0] = float(T(max(params[1], exp(-exp(float(aLog[h])) * dt))));
+                for (int r = 0; r < 3; ++r) {
+                    factors[t][1 + r] = float(T(1.f / (1.f + exp(-float(beta[(t * 3 + r) * H + h])))));
+                }
+            }
+            // Q, then three K and three V vectors in reflection-major order.
+            for (int i = tid; i < 704; i += 256) {
+                int channel = i < 512 ? (i / 128 * H + h) * 128 + i % 128
+                                      : H * 512 + ((i - 512) / 64 * H + h) * 64 + i % 64;
+                float z = 0;
+                for (int j = 0; j < 4; ++j)
+                    z += float(input[(t + j) * channels + channel]) * float(conv[channel * 4 + j]);
+                z = float(T(z));
+                mixed[t][i] = float(T(z * float(T(1.f / (1.f + exp(-z))))));
             }
         }
-        // Q, then three K and three V vectors in reflection-major order.
-        for (int i = tid; i < 704; i += 256) {
-            int channel = i < 512 ? (i / 128 * H + h) * 128 + i % 128
-                                  : H * 512 + ((i - 512) / 64 * H + h) * 64 + i % 64;
-            float z = 0;
-            for (int j = 0; j < 4; ++j)
-                z += float(input[j * channels + channel]) * float(conv[channel * 4 + j]);
-            z = float(T(z));
-            mixed[i] = float(T(z * float(T(1.f / (1.f + exp(-z))))));
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (group < 4) {
-            int base = group * 128 + lane * 4;
-            float sum = 0;
-            for (int i = 0; i < 4; ++i) sum += mixed[base + i] * mixed[base + i];
-            float inv = rsqrt((simd_sum(sum) + 1e-6f) / 128.f);
-            float scale = group == 0 ? 1.f / 128.f : rsqrt(128.f);
-            for (int i = 0; i < 4; ++i)
-                mixed[base + i] = float(T(float(T(mixed[base + i] * inv)) * scale));
+        for (int t = 0; t < Steps; ++t) {
+            if (group < 4) {
+                int base = group * 128 + lane * 4;
+                float sum = 0;
+                for (int i = 0; i < 4; ++i) sum += mixed[t][base + i] * mixed[t][base + i];
+                float inv = rsqrt((simd_sum(sum) + 1e-6f) / 128.f);
+                float scale = group == 0 ? 1.f / 128.f : rsqrt(128.f);
+                for (int i = 0; i < 4; ++i)
+                    mixed[t][base + i] = float(T(float(T(mixed[t][base + i] * inv)) * scale));
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int row = group; row < 64; row += 8) {
             int offset = (h * 64 + row) * 128 + lane * 4;
-            float4 s = *reinterpret_cast<const device float4*>(state + offset) * factors[0];
-            for (int r = 0; r < 3; ++r) {
-                int base = (1 + r) * 128 + lane * 4;
-                float4 key = float4(mixed[base], mixed[base+1], mixed[base+2], mixed[base+3]);
-                float delta = mixed[512 + r * 64 + row] - simd_sum(dot(s, key));
-                s += key * (delta * factors[1 + r]);
-            }
-            *reinterpret_cast<device float4*>(next + offset) = s;
-            int base = lane * 4;
-            float4 q = float4(mixed[base], mixed[base+1], mixed[base+2], mixed[base+3]);
-            float value = float(T(simd_sum(dot(s, q))));
-            if (lane == 0) {
-                float z = float(gate[h * 64 + row]);
-                gated[row] = float(T(value * float(T(z * float(T(1.f / (1.f + exp(-z))))))));
+            float4 s = *reinterpret_cast<const device float4*>(state + offset);
+            // Keep each row in registers while saving the first step for rejection.
+            for (int t = 0; t < Steps; ++t) {
+                s *= factors[t][0];
+                for (int r = 0; r < 3; ++r) {
+                    int base = (1 + r) * 128 + lane * 4;
+                    float4 key = float4(mixed[t][base], mixed[t][base+1], mixed[t][base+2], mixed[t][base+3]);
+                    float delta = mixed[t][512 + r * 64 + row] - simd_sum(dot(s, key));
+                    s += key * (delta * factors[t][1 + r]);
+                }
+                *reinterpret_cast<device float4*>(next + t * H * 64 * 128 + offset) = s;
+                int base = lane * 4;
+                float4 q = float4(mixed[t][base], mixed[t][base+1], mixed[t][base+2], mixed[t][base+3]);
+                float value = float(T(simd_sum(dot(s, q))));
+                if (lane == 0) {
+                    float z = float(gate[(t * H + h) * 64 + row]);
+                    gated[t][row] = float(T(value * float(T(z * float(T(1.f / (1.f + exp(-z))))))));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (group == 0) {
-            float x = gated[lane], z = gated[lane + 32];
-            float inv = rsqrt(simd_sum(x*x + z*z) / 64.f + params[0]);
-            for (int i = lane; i < 64; i += 32) {
-                int j = h * 64 + i;
-                y[j] = T(float(T(gated[i] * inv)) * float(norm[j]));
+            for (int t = 0; t < Steps; ++t) {
+                float x = gated[t][lane], z = gated[t][lane + 32];
+                float inv = rsqrt(simd_sum(x*x + z*z) / 64.f + params[0]);
+                for (int i = lane; i < 64; i += 32) {
+                    int j = h * 64 + i;
+                    y[t * H * 64 + j] = T(float(T(gated[t][i] * inv)) * float(norm[j]));
+                }
             }
         }
         """)
@@ -151,10 +161,11 @@ func nemoDeltaDecode(
     aLog: MLXArray, bias: MLXArray, norm: MLXArray, state: MLXArray, eps: Float, floor: Float
 ) -> (MLXArray, MLXArray) {
     let heads = state.dim(1)
+    let steps = input.dim(1) - 3
     let result = deltaDecodeKernel(
         [input, conv, gate, decay, beta, aLog, bias, norm, state, MLXArray([eps, floor])],
-        template: [("T", input.dtype), ("DecayT", bias.dtype), ("H", heads)],
+        template: [("T", input.dtype), ("DecayT", bias.dtype), ("H", heads), ("Steps", steps)],
         grid: (heads * 256, 1, 1), threadGroup: (256, 1, 1),
-        outputShapes: [gate.shape, state.shape], outputDTypes: [input.dtype, .float32])
+        outputShapes: [gate.shape, [steps, heads, 64, 128]], outputDTypes: [input.dtype, .float32])
     return (result[0], result[1])
 }

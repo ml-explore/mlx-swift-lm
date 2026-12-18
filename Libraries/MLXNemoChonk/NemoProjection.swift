@@ -6,16 +6,26 @@ import MLXNN
 // Keep the two verification rows as separate matvecs. Collapsing them into a
 // matrix picks a different reduction in MLX and can change a greedy token.
 func projectRows(_ layer: Linear, _ x: MLXArray) -> MLXArray {
-    guard x.dim(1) == 2, x.dim(0) == 1,
-        type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
+    let paired = x.dim(1) == 2
+    // A single FP32 vocabulary row can read BF16 scales directly, too.
+    guard x.dim(0) == 1, paired || (x.dim(1) == 1 && x.dtype == .float32)
+    else { return layer(x) }
+    // A batched dense product can change the reduction for small decay and beta outputs.
+    if paired, !(layer is QuantizedLinear) {
+        return concatenated([layer(x[0..., ..<1]), layer(x[0..., 1...])], axis: 1)
+    }
+    guard type(of: layer) == QuantizedLinear.self, let q = layer as? QuantizedLinear,
         q.mode == .affine, q.bias == nil
     else { return layer(x) }
     let width = x.dim(-1)
     let rows = q.weight.dim(0)
-    if rows >= 8192, !layer.training, nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu,
+    let minRows = q.bits == 8 ? 1536 : 8192
+    if rows >= minRows, !layer.training, nemoHasTensorOps,
+        Device.defaultDevice().deviceType == .gpu,
         q.groupSize == 64,
-        q.bits == 4 || q.bits == 8, x.dtype == .bfloat16, q.weight.dtype == .uint32,
-        let biases = q.biases, biases.dtype == x.dtype, q.scales.dtype == x.dtype,
+        q.bits == 4 || q.bits == 8, x.dtype == .bfloat16 || x.dtype == .float32,
+        q.weight.dtype == .uint32,
+        let biases = q.biases, biases.dtype == .bfloat16, q.scales.dtype == biases.dtype,
         width > 0, width.isMultiple(of: 512), rows.isMultiple(of: 8),
         q.weight.shape == [rows, width / (32 / q.bits)],
         q.scales.shape == [rows, width / 64], biases.shape == q.scales.shape,
@@ -23,10 +33,11 @@ func projectRows(_ layer: Linear, _ x: MLXArray) -> MLXArray {
     {
         return pairProjection(
             [x, q.weight, q.scales, biases, MLXArray([Int32(width), Int32(rows)])],
-            template: [("T", x.dtype), ("Bits", q.bits)],
-            grid: (rows * 8, 1, 1), threadGroup: (64, 1, 1),
-            outputShapes: [[1, 2, rows]], outputDTypes: [x.dtype])[0]
+            template: [("T", x.dtype), ("Bits", q.bits), ("Pair", paired)],
+            grid: (rows * 8, 1, 1), threadGroup: (rows >= 65536 ? 256 : 64, 1, 1),
+            outputShapes: [[1, x.dim(1), rows]], outputDTypes: [x.dtype])[0]
     }
+    guard paired else { return layer(x) }
     return quantizedMM(
         x.swappedAxes(0, 1), q.weight.expandedDimensions(axis: 0),
         scales: q.scales.expandedDimensions(axis: 0),
@@ -50,7 +61,7 @@ private let pairProjection = MLXFast.metalKernel(
             float2 values[count];
             float2 total = 0;
             for (int i = 0; i < count; ++i) {
-                values[i] = float2(x[k + i], x[width + k + i]);
+                values[i] = float2(x[k + i], Pair ? float(x[width + k + i]) : 0.f);
                 if (Bits == 8) total += values[i];
             }
             if (Bits == 4) {
@@ -80,7 +91,7 @@ private let pairProjection = MLXFast.metalKernel(
             float2 result = simd_sum(sums[r]);
             if (lane == 0) {
                 y[base + r] = T(result.x);
-                y[rows + base + r] = T(result.y);
+                if (Pair) y[rows + base + r] = T(result.y);
             }
         }
         """)

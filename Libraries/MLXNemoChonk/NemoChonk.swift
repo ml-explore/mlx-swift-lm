@@ -97,6 +97,7 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
     let moe: MoE
     let residual: Residual
     let tieWordEmbeddings: Bool?
+    let unembLogitsInFP32: Bool?
     enum CodingKeys: String, CodingKey {
         case vocabSize = "vocab_size"
         case hiddenSize = "hidden_size"
@@ -113,6 +114,7 @@ public struct NemoChonkConfiguration: Codable, Sendable, ModelConfigurationValid
         case moe
         case residual
         case tieWordEmbeddings = "tie_word_embeddings"
+        case unembLogitsInFP32 = "unemb_logits_in_fp32"
     }
 
     var streams: Int { residual.wideResidual.numResiduals }
@@ -248,7 +250,8 @@ final class NemoGDP: Module {
 
     @discardableResult
     func prepareProjection() throws -> Bool {
-        guard let q = qProj as? QuantizedLinear, q.bits == 4, q.groupSize == 64, q.mode == .affine
+        guard let q = qProj as? QuantizedLinear, q.bits == 4 || q.bits == 8, q.groupSize == 64,
+            q.mode == .affine
         else {
             return false
         }
@@ -280,9 +283,10 @@ final class NemoGDP: Module {
                 join(a.beta, b.beta)
             )
         }
-        // Larger matmuls can change the reduction order when the output width changes.
+        // Keep prefill reductions unchanged. Separate 8-bit views let verification
+        // use the paired kernel without changing the reduction order.
         if !training, x.dim(0) == 1, x.dim(1) == 1 || (checkpoint && x.dim(1) == 2),
-            let fused = inputProjection.fused
+            let fused = inputProjection.fused, x.dim(1) == 1 || fused.bits == 4
         {
             let channels = conv1d.weight.dim(0)
             let end = channels + gdp.nVHeads * gdp.vHeadDim
@@ -325,23 +329,15 @@ final class NemoGDP: Module {
             state.shape == [1, h, dv, dk], input.shape == [1, t + 3, h * (dk + r * (dk + dv))],
             [.float32, .float16, .bfloat16].contains(input.dtype)
         {
-            func step(_ i: Int, _ previous: MLXArray) -> (MLXArray, MLXArray) {
-                let row = i ..< i + 1
-                return nemoDeltaDecode(
-                    input: t == 1 ? input : input[0..., i ..< i + 4], conv: conv1d.weight,
-                    gate: t == 1 ? gate : gate[0..., row],
-                    decay: t == 1 ? decayInput : decayInput[0..., row],
-                    beta: t == 1 ? betaInput : betaInput[0..., row], aLog: aLog,
-                    bias: dtBias, norm: oNorm, state: previous, eps: eps,
-                    floor: gdp.decay?.lowerBound.map { exp($0) } ?? 0)
-            }
-            let (y, next) = step(0, state)
+            let (y, next) = nemoDeltaDecode(
+                input: input, conv: conv1d.weight, gate: gate, decay: decayInput,
+                beta: betaInput, aLog: aLog, bias: dtBias, norm: oNorm, state: state, eps: eps,
+                floor: gdp.decay?.lowerBound.map { exp($0) } ?? 0)
             if t == 2, let cache {
                 cache.saveSpeculativeCheckpoint(
-                    convState: input[0..., 1 ..< 4], recurrentState: next, advancedBy: 1)
-                let second = step(1, next)
-                cache[1] = second.1
-                return projectRows(oProj, concatenated([y, second.0], axis: 1))
+                    convState: input[0..., 1 ..< 4], recurrentState: next[0 ..< 1], advancedBy: 1)
+                cache[1] = next[1...]
+                return projectRows(oProj, y)
             }
             cache?[1] = next
             return oProj(y)
@@ -386,8 +382,9 @@ final class NemoGDP: Module {
         }
         cache?[1] = next
         let gated = y * silu(gate).reshaped(b, t, h, dv)
-        return oProj(
-            MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm)
+        return projectRows(
+            oProj, MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm
+        )
     }
 }
 
@@ -597,6 +594,12 @@ private final class NemoAttention: Module {
                         values: v[0..., 0..., ..<length], scale: scale, mask: .none)
                 }
                 let indices = indexer(x[0..., row], keys: keys[0..., 0..., ..<length])
+                if !training,
+                    let result = nemoIndexedDecode(
+                        query: query, keys: k, values: v, indices: indices, scale: scale)
+                {
+                    return result
+                }
                 let rows = broadcast(indices.swappedAxes(2, 3), to: [b, 1, topK, dim])
                 return MLXFast.scaledDotProductAttention(
                     queries: query, keys: takeAlong(k, rows, axis: 2),
@@ -957,6 +960,7 @@ private final class NemoPredictionHead: Module {
 public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
     @ModuleInfo private var mtp: NemoPredictionHead?
     private let model: NemoChonkModelInner
+    private let fp32Logits: Bool
     @ModuleInfo(key: "lm_head") var lmHead: Linear
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .deferred }
@@ -969,12 +973,13 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
         if withMTP { _mtp.wrappedValue = NemoPredictionHead(args) }
         _ = NemoIndexerCache.registration
         model = NemoChonkModelInner(args)
+        fp32Logits = args.unembLogitsInFP32 == true
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
         kvHeads = Array(repeating: args.numKeyValueHeads, count: args.blocks.count)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        lmHead(model(inputs, cache: cache))
+        logits(model(inputs, cache: cache))
     }
 
     package func embed(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
@@ -986,13 +991,8 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
     }
 
     package func logits(_ hidden: MLXArray) -> MLXArray {
-        // A two-row FP32 vocabulary projection can use TF32 where decode uses FP32.
-        // Packed heads keep the joint projection and read the weights once.
-        if hidden.dim(1) == 2, lmHead.weight.dtype == .float32 {
-            return concatenated(
-                [lmHead(hidden[0..., 0 ..< 1]), lmHead(hidden[0..., 1...])], axis: 1)
-        }
-        return projectRows(lmHead, hidden)
+        // Cast before projection so close candidates stay distinct during sampling.
+        projectRows(lmHead, fp32Logits ? hidden.asType(.float32) : hidden)
     }
 
     package var hasPredictionHead: Bool { mtp != nil }
@@ -1017,14 +1017,15 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
                 cache: cache.first as? CacheList)
             if range.upperBound < count { asyncEval(cache) }
         }
-        return normalizedMTPColumn(sampler.sample(logits: lmHead(last[0..., -1, 0...])))
+        let next = logits(last[0..., (-1)..., 0...])
+        return normalizedMTPColumn(sampler.sample(logits: next[0..., 0, 0...]))
     }
 
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         let hidden = model(input.tokens, cache: cache)
-        return .init(logits: lmHead(quantizedVocabularyProjectionInput(hidden, projection: lmHead)))
+        return .init(logits: logits(quantizedVocabularyProjectionInput(hidden, projection: lmHead)))
     }
 
     public func prepare() throws {

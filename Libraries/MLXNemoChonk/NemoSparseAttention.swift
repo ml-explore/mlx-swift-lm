@@ -151,3 +151,80 @@ func nemoCausalIndexScores(_ q: MLXArray, _ keys: MLXArray, _ weights: MLXArray)
         grid: ((n + 31) / 32 * 32, (t + 15) / 16, 1), threadGroup: (32, 1, 1),
         outputShapes: [[1, 1, t, n]], outputDTypes: [.float32])[0]
 }
+
+// Each SIMD group follows one strided subset of the selected token positions.
+// The second pass combines partial softmax results without gathering K and V.
+private let indexedAttention = MLXFast.metalKernel(
+    name: "nemo_indexed_attention",
+    inputNames: ["q", "k", "v", "ids", "scale"], outputNames: ["partial", "peak", "mass"],
+    source: """
+        const int lane = thread_index_in_simdgroup;
+        const int head = thread_position_in_grid.x / 32;
+        const int block = thread_position_in_grid.y;
+        const int slot = head * 128 + block;
+        float query[8], acc[8] = {};
+        for (int i = 0; i < 8; ++i)
+            query[i] = float(q[head * 256 + lane * 8 + i]) * scale;
+        float high = -INFINITY, total = 0;
+        for (int i = block; i < 2048; i += 128) {
+            const uint row = ids[i] * 256 + lane * 8;
+            float score = 0;
+            for (int j = 0; j < 8; ++j) score += query[j] * float(k[row+j]);
+            score = simd_sum(score);
+            float next = max(high, score);
+            float keep = fast::exp(high - next), add = fast::exp(score - next);
+            for (int j = 0; j < 8; ++j)
+                acc[j] = fma(add, float(v[row+j]), acc[j] * keep);
+            total = total * keep + add;
+            high = next;
+        }
+        if (lane == 0) {
+            peak[slot] = high;
+            mass[slot] = total;
+        }
+        for (int i = 0; i < 8; ++i) partial[slot * 256 + lane * 8 + i] = T(acc[i]);
+        """)
+
+private let mergeAttention = MLXFast.metalKernel(
+    name: "nemo_merge_attention", inputNames: ["partial", "peak", "mass"], outputNames: ["y"],
+    source: """
+        const int lane = thread_index_in_simdgroup;
+        const int head = thread_position_in_grid.y;
+        const int column = thread_position_in_grid.x / 32 * 8;
+        const int first = head * 128 + lane;
+        float high = peak[first];
+        for (int i = 32; i < 128; i += 32) high = max(high, peak[first+i]);
+        high = simd_max(high);
+        float total = 0, acc[8] = {};
+        for (int i = first; i < first + 128; i += 32) {
+            float w = fast::exp(peak[i] - high);
+            total += w * mass[i];
+            for (int j = 0; j < 8; ++j)
+                acc[j] += w * float(partial[i * 256 + column + j]);
+        }
+        total = simd_sum(total);
+        for (int j = 0; j < 8; ++j) {
+            float value = simd_sum(acc[j]);
+            if (lane == 0) y[head * 256 + column + j] = T(value * (1.f / total));
+        }
+        """)
+
+func nemoIndexedDecode(
+    query: MLXArray, keys: MLXArray, values: MLXArray, indices: MLXArray, scale: Float
+) -> MLXArray? {
+    guard nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu,
+        query.shape == [1, 16, 1, 256], query.dtype == .bfloat16,
+        keys.dtype == query.dtype, values.dtype == query.dtype, keys.shape == values.shape,
+        keys.dim(0) == 1, keys.dim(1) == 1, keys.dim(3) == 256,
+        keys.dim(2) <= Int(UInt32.max) / 256, indices.dtype == .uint32,
+        indices.shape == [1, 1, 1, 2048]
+    else { return nil }
+    let parts = indexedAttention(
+        [query, keys, values, indices, MLXArray(scale)], template: [("T", query.dtype)],
+        grid: (512, 128, 1), threadGroup: (256, 1, 1),
+        outputShapes: [[16, 128, 256], [16, 128], [16, 128]],
+        outputDTypes: [query.dtype, .float32, .float32])
+    return mergeAttention(
+        parts, template: [("T", query.dtype)], grid: (1024, 16, 1), threadGroup: (128, 1, 1),
+        outputShapes: [query.shape], outputDTypes: [query.dtype])[0]
+}

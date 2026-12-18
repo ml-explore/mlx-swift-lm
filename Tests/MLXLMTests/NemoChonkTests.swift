@@ -25,7 +25,7 @@ struct NemoChonkTests {
         let args = try JSONDecoder().decode(
             NemoChonkConfiguration.self, from: Data(Self.configJSON.utf8))
         let wide = NemoGDP(args)
-        quantize(model: wide, groupSize: 64, bits: 8)
+        quantize(model: wide, groupSize: 64, bits: 2)
         #expect(try !wide.prepareProjection())
         let layer = withRandomState(MLXRandom.RandomState(seed: 12)) { NemoGDP(args) }
         layer.train(false)
@@ -91,12 +91,44 @@ struct NemoChonkTests {
         }
     }
 
+    @Test("The checkpoint selects the vocabulary projection precision before rounding")
+    func vocabularyPrecision() throws {
+        let json = #"{"unemb_logits_in_fp32":true,"# + Self.configJSON.dropFirst()
+        for source in [Self.configJSON, json] {
+            let args = try JSONDecoder().decode(
+                NemoChonkConfiguration.self, from: Data(source.utf8))
+            let model = NemoChonkModel(args)
+            model.apply { $0.asType(.bfloat16) }
+            let hidden = MLXRandom.normal([1, 1, args.hiddenSize], key: MLXRandom.key(22))
+                .asType(.bfloat16)
+            let dtype: DType = source == json ? .float32 : .bfloat16
+            let logits = model.logits(hidden)
+            #expect(logits.dtype == dtype)
+            #expect(arrayEqual(logits, model.lmHead(hidden.asType(dtype))).item(Bool.self))
+        }
+    }
+
+    @Test("Small dense projections use the decode reduction for both verification rows")
+    func pairedDenseProjections() {
+        let layer = withRandomState(MLXRandom.RandomState(seed: 19)) {
+            Linear(3072, 72, bias: false)
+        }
+        let x = MLXRandom.normal([1, 2, 3072], key: MLXRandom.key(15))
+        for dtype in [DType.float32, .bfloat16] {
+            layer.apply { $0.asType(dtype) }
+            let input = x.asType(dtype)
+            let expected = concatenated(
+                [layer(input[0..., ..<1]), layer(input[0..., 1...])], axis: 1)
+            #expect(arrayEqual(projectRows(layer, input), expected).item(Bool.self))
+        }
+    }
+
     @Test(
         "Paired affine projections match two independent decode rows",
         .enabled(if: Device.defaultDevice().deviceType == .gpu))
     func pairedProjections() {
         for bits in [4, 8] {
-            for width in [256, 8192] {
+            for width in [256, 1536, 8192, 65536] {
                 let linear = withRandomState(MLXRandom.RandomState(seed: 31)) {
                     Linear(1024, width, bias: false)
                 }
@@ -104,16 +136,21 @@ struct NemoChonkTests {
                 let layer = QuantizedLinear(linear, groupSize: 64, bits: bits, mode: .affine)
                 layer.train(false)
                 let x = MLXRandom.normal([1, 2, 1024], key: MLXRandom.key(8)).asType(.bfloat16)
-                let expected = concatenated([layer(x[0..., ..<1]), layer(x[0..., 1...])], axis: 1)
-                #expect(arrayEqual(projectRows(layer, x), expected).item(Bool.self))
+                for input in [x, x.asType(.float32)] {
+                    let expected = concatenated(
+                        [layer(input[0..., ..<1]), layer(input[0..., 1...])], axis: 1)
+                    #expect(arrayEqual(projectRows(layer, input), expected).item(Bool.self))
+                    let first = projectRows(layer, input[0..., ..<1])
+                    #expect(arrayEqual(first, expected[0..., ..<1]).item(Bool.self))
+                }
             }
         }
     }
 
     @Test(
         "With FP32 time biases, a verified pair has the same state as two decode steps",
-        .enabled(if: Device.defaultDevice().deviceType == .gpu))
-    func mixedPrecisionVerification() throws {
+        .enabled(if: Device.defaultDevice().deviceType == .gpu), arguments: [4, 8])
+    func mixedPrecisionVerification(bits: Int) throws {
         let json = Self.configJSON
             .replacingOccurrences(of: "\"qk_head_dim\": 32", with: "\"qk_head_dim\": 128")
             .replacingOccurrences(of: "\"v_head_dim\": 32", with: "\"v_head_dim\": 64")
@@ -125,7 +162,7 @@ struct NemoChonkTests {
             verify: .noUnusedKeys)
         quantize(model: layer) { path, _ -> (Int, Int, QuantizationMode)? in
             ["q_proj", "k_proj", "v_proj", "o_gate", "o_proj"].contains(path)
-                ? (64, 4, .affine) : nil
+                ? (64, bits, .affine) : nil
         }
         layer.train(false)
         try #require(try layer.prepareProjection())
@@ -147,6 +184,31 @@ struct NemoChonkTests {
                 #expect(arrayEqual(a, b).item(Bool.self))
             }
             _ = layer(x[0..., 1...], cache: verified)
+        }
+    }
+
+    @Test(
+        "Indexed decode matches attention over the selected cache rows",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func indexedDecode() throws {
+        func tensor(_ shape: [Int], _ seed: UInt64) -> MLXArray {
+            MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16)
+        }
+        let q = tensor([1, 16, 2, 256], 11)
+        let k = tensor([1, 1, 4096, 256], 12)
+        let v = tensor(k.shape, 13)
+        for i in 0 ..< 2 {
+            let query = q[0..., 0..., i ..< i + 1]
+            let indices = MLXArray(Array(stride(from: 4095 - i, through: 0, by: -2)))
+                .asType(.uint32).reshaped(1, 1, 1, 2048)
+            let actual = try #require(
+                nemoIndexedDecode(
+                    query: query, keys: k, values: v, indices: indices, scale: 0.0625))
+            let rows = broadcast(indices.swappedAxes(2, 3), to: [1, 1, 2048, 256])
+            let reference = MLXFast.scaledDotProductAttention(
+                queries: query, keys: takeAlong(k, rows, axis: 2),
+                values: takeAlong(v, rows, axis: 2), scale: 0.0625, mask: .none)
+            #expect(abs(actual - reference).max().item(Float.self) < 0.002)
         }
     }
 

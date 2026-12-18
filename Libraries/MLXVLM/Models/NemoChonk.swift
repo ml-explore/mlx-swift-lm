@@ -78,9 +78,20 @@ private final class NanoProjector: Module {
     }
 }
 
-final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
-    @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner
-    @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector
+private final class NanoImageEncoder: Module {
+    @ModuleInfo(key: "vision_tower") var tower: PixtralVision.PixtralVisionModelInner
+    @ModuleInfo(key: "multi_modal_projector") var projector: NanoProjector
+
+    init(_ config: PixtralVisionConfiguration, text: NemoChonkCheckpoint) {
+        _tower.wrappedValue = PixtralVision.PixtralVisionModelInner(config)
+        _projector.wrappedValue = NanoProjector(config.hiddenSize, text: text)
+    }
+}
+
+final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelComponentsProviding {
+    @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner?
+    @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector?
+    private let onDemandVision: OnDemandComponent<NanoImageEncoder>
     @ModuleInfo(key: "language_model") private var language: NemoChonkModel
     private let config: NanoVision
     private let checkpoint: NemoChonkCheckpoint
@@ -91,11 +102,20 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
         let checkpoint = try NemoChonkCheckpoint(data: data)
         self.config = config
         self.checkpoint = checkpoint
-        _vision.wrappedValue = PixtralVision.PixtralVisionModelInner(config.visionConfig)
-        _projector.wrappedValue = NanoProjector(config.visionConfig.hiddenSize, text: checkpoint)
+        let encoder = NanoImageEncoder(config.visionConfig, text: checkpoint)
+        _vision.wrappedValue = encoder.tower
+        _projector.wrappedValue = encoder.projector
+        onDemandVision = OnDemandComponent(.vision) {
+            NanoImageEncoder(config.visionConfig, text: checkpoint)
+        }
         _language.wrappedValue = NemoChonkModel(
             checkpoint.language, withMTP: checkpoint.supportsMTP)
     }
+
+    var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        [.vision: .modules("vision_tower", "multi_modal_projector")]
+    }
+    var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 
     var loraLayers: [Module] { language.loraLayers }
     var kvHeads: [Int] { language.kvHeads }
@@ -107,7 +127,9 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
     func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
         // Some exports keep mtp_config after removing the entire prediction head.
         // Leave partial heads to the loader's strict weight validation.
+        // A deferred vision load has no language weights and must leave the head intact.
         if hasPredictionHead,
+            source.weights.keys.contains(where: { $0.hasPrefix("language_model.") }),
             !source.weights.keys.contains(where: { $0.hasPrefix("language_model.mtp.") })
         {
             try update(
@@ -202,6 +224,13 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
         let patch = config.visionConfig.patchSize
         let edge = config.visionConfig.imageSize
         var offset = 0
+        let encoder: (tower: PixtralVision.PixtralVisionModelInner, projector: NanoProjector)
+        if let vision, let projector {
+            encoder = (vision, projector)
+        } else {
+            let loaded = try onDemandVision.load()
+            encoder = (loaded.tower, loaded.projector)
+        }
         var features = [MLXArray]()
         for frame in frames {
             let h = frame.h
@@ -210,8 +239,8 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
                 h % (patch * 2) == 0, w % (patch * 2) == 0, offset + h * w <= image.pixels.dim(0)
             else { throw VLMError.processing("Invalid Mistral 5 image grid.") }
             let pixels = image.pixels[offset ..< (offset + h * w)].reshaped(1, h, w, 3)
-            let patches = vision(pixels, singleImage: true).0
-            features.append(projector(patches, height: h / patch, width: w / patch))
+            let patches = encoder.tower(pixels, singleImage: true).0
+            features.append(encoder.projector(patches, height: h / patch, width: w / patch))
             offset += h * w
         }
         guard offset == image.pixels.dim(0),

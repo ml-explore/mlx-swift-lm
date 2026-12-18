@@ -91,7 +91,9 @@ struct NemoChonkVisionTests {
     }
 
     @Test func imagePrefill() throws {
-        let model = try NemoChonkVLM(data: Self.config)
+        let model = try withRandomState(MLXRandom.RandomState(seed: 2)) {
+            try NemoChonkVLM(data: Self.config)
+        }
         func run(_ step: Int, _ pixels: MLXArray) throws -> MLXArray {
             let input = LMInput(
                 text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
@@ -106,7 +108,11 @@ struct NemoChonkVisionTests {
         let full = try run(64, pixels)
         let chunked = try run(2, pixels)
         #expect(full.shape == [1, 1, 256])
-        #expect(abs(full - chunked).max().item(Float.self) < 0.001)
+        let changed = try run(64, MLXArray.zeros(pixels.shape))
+        // Splitting the prompt changes which projections can use TF32.
+        let tolerance: Float = MatmulPrecision.tolerance(float32: 1e-4, reduced: 0.004)
+        #expect(abs(full - chunked).max().item(Float.self) < tolerance)
+        #expect(abs(full - changed).max().item(Float.self) > MatmulPrecision.splitTolerance)
         #expect(throws: VLMError.self) { try run(64, MLXArray.zeros([28 * 28, 3])) }
     }
 
@@ -134,6 +140,38 @@ struct NemoChonkVisionTests {
                 """)
         return try withRandomState(MLXRandom.RandomState(seed: 42)) {
             try NemoChonkVLM(data: Data(text.utf8))
+        }
+    }
+
+    @Test func loadingAndEvictingVisionPreservesPredictionHead() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try predictionModel()
+        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+        let input = LMInput(
+            text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
+            image: .init(pixels: MLXArray.ones([28 * 56, 3]), frames: [THW(1, 28, 56)]))
+        func logits() throws -> MLXArray {
+            let result = try model.prepare(
+                input, cache: try model.newCache(parameters: nil), state: nil,
+                prefill: .init(stepSize: 64))
+            guard case .logits(let output) = result else { throw VLMError.imageRequired }
+            return output.logits
+        }
+        try loadWeights(modelDirectory: directory, model: model, componentLoading: .immediate)
+        let expected = try logits()
+        eval(expected)
+        try loadWeights(modelDirectory: directory, model: model)
+        #expect(!model.namedModules().contains { $0.0 == "vision_tower" })
+        #expect(model.evict([.vision]).isEmpty)
+        for _ in 0 ..< 2 {
+            let actual = try logits()
+            #expect(arrayEqual(expected, actual).item(Bool.self))
+            #expect(nemoChonkDrafter(for: model) != nil)
+            #expect(model.evict([.vision]) == [.vision])
         }
     }
 
@@ -190,7 +228,7 @@ struct NemoChonkVisionTests {
         }
     }
 
-    @Test func rejectionRestoresConvolutionAndRecurrence() throws {
+    @Test func rejectionRestoresRecurrentStateAndAttentionRows() throws {
         let model = try predictionModel()
         let plain = try model.newCache(parameters: nil)
         let verified = try model.newCache(parameters: nil)
@@ -211,7 +249,15 @@ struct NemoChonkVisionTests {
             for (a, b) in zip(plain[0].state, verified[0].state) {
                 #expect(abs(a - b).max().item(Float.self) < 1e-5)
             }
-            #expect(verified[1].state.map { $0.shape } == plain[1].state.map { $0.shape })
+            // K, V, and index keys must all exclude the rejected row, even after reuse.
+            let expected = plain[1].state
+            let restored = verified[1].state
+            try #require(expected.count == 3 && restored.count == expected.count)
+            for (a, b) in zip(expected, restored) {
+                try #require(a.shape == b.shape)
+                #expect(a.dim(2) == token)
+                #expect(abs(a - b).max().item(Float.self) < 1e-5)
+            }
         }
     }
 }
