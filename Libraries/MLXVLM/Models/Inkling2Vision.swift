@@ -331,9 +331,6 @@ public struct Inkling2Processor: UserInputProcessor {
         MLXArray, THW
     ) {
         var image = MediaProcessing.apply(image, processing: processing)
-        // The resampler scales the extent's origin too and then crops at zero.
-        image = image.transformed(
-            by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         if let maxPixels = processing?.maxPixels {
             let area = image.extent.width * image.extent.height
             if area > CGFloat(maxPixels) {

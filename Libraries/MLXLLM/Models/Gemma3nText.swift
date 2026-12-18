@@ -776,7 +776,8 @@ public class Gemma3nLanguageModel: Module {
         inputsEmbeds: MLXArray? = nil,
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
         cache: [KVCache?]? = nil,
-        perLayerInputs: MLXArray? = nil
+        perLayerInputs: MLXArray? = nil,
+        nextTokenOnly: Bool = false
     ) -> MLXArray {
         var h: MLXArray
         if let inputsEmbeds {
@@ -878,6 +879,9 @@ public class Gemma3nLanguageModel: Module {
         h = mean(h, axis: 0)
         var out = norm(h)
 
+        if nextTokenOnly {
+            out = quantizedVocabularyProjectionInput(out, projection: embedTokens)
+        }
         out = embedTokens.asLinear(out)
 
         if let softcap = finalLogitSoftcapping {
@@ -968,6 +972,14 @@ public class Gemma3nTextModel: Module, LLMModel {
         let cacheArray: [KVCache?]? = cache?.map { $0 as KVCache? }
         return languageModel(
             inputs: inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cacheArray)
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: languageModel(
+                inputs: input.tokens, cache: cache?.map { $0 as KVCache? }, nextTokenOnly: true))
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {

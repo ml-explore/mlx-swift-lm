@@ -14,8 +14,10 @@ enum ToolArgumentNormalization {
         else { return call }
         var arguments = call.function.arguments
         var changed = false
+        let defs = schema["$defs"] as? [String: any Sendable]
         for (key, value) in call.function.arguments {
-            let converted = normalize(value, schema: properties[key] as? [String: any Sendable])
+            let converted = normalize(
+                value, schema: properties[key] as? [String: any Sendable], defs: defs)
             if converted != value {
                 arguments[key] = converted
                 changed = true
@@ -26,12 +28,21 @@ enum ToolArgumentNormalization {
             function: .init(name: call.function.name, arguments: arguments), id: call.id)
     }
 
+    /// `defs` is the root `$defs` of the tool's parameters, which local
+    /// `#/$defs/NAME` references (nested `@Generable` types) point into.
     static func normalize(
-        _ value: JSONValue, schema: [String: any Sendable]?, depth: Int = 0
+        _ value: JSONValue, schema: [String: any Sendable]?,
+        defs: [String: any Sendable]? = nil, depth: Int = 0
     ) -> JSONValue {
         switch value {
         case .string, .array, .object: break
         default: return value
+        }
+        var schema = schema
+        if let ref = schema?["$ref"] as? String, ref.hasPrefix("#/$defs/"),
+            let def = defs?[String(ref.dropFirst("#/$defs/".count))] as? [String: any Sendable]
+        {
+            schema = def
         }
         if schema?["type"] as? String == "string" { return value }
         guard depth < 32, let schema, let types = declaredTypes(schema, depth: depth) else {
@@ -79,7 +90,7 @@ enum ToolArgumentNormalization {
             for (key, value) in object {
                 let converted = normalize(
                     value, schema: properties[key] as? [String: any Sendable] ?? extra,
-                    depth: depth + 1)
+                    defs: defs, depth: depth + 1)
                 if converted != value { normalized[key] = converted }
             }
             return .object(normalized)
@@ -87,7 +98,8 @@ enum ToolArgumentNormalization {
             guard let items = schema["items"] as? [String: any Sendable] else { return result }
             var normalized = array
             for index in array.indices {
-                let converted = normalize(array[index], schema: items, depth: depth + 1)
+                let converted = normalize(
+                    array[index], schema: items, defs: defs, depth: depth + 1)
                 if converted != array[index] { normalized[index] = converted }
             }
             return .array(normalized)

@@ -271,7 +271,7 @@ func loadModelCheckpoint(
     return try state.result()
 }
 
-private struct SafetensorsIndex: Decodable {
+struct SafetensorsIndex: Decodable {
     let weightMap: [String: String]
 
     enum CodingKeys: String, CodingKey {

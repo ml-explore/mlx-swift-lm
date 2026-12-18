@@ -334,6 +334,10 @@ public enum LoRATrain {
         loss: @escaping LoraLossFunction = loss, tokenizer: Tokenizer, parameters: Parameters,
         progress: (Progress) -> ProgressDisposition
     ) throws {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "LoRA training is not supported on a pipeline-parallel model.")
+        }
         // def train(model, train_set, val_set, optimizer, loss, tokenizer, args)
 
         guard parameters.completedIterations < parameters.iterations else { return }

@@ -114,13 +114,11 @@ public struct LFM3Configuration: Codable, Sendable {
             (CodingKeys.hiddenSize, hiddenSize), (.attentionHeads, attentionHeads),
             (.kvHeads, kvHeads),
         ] where value <= 0 {
-            throw DecodingError.dataCorruptedError(
-                forKey: key, in: container, debugDescription: "\(key.rawValue) must be positive")
+            throw ModelFactoryError.invalidConfiguration("\(key.rawValue) must be positive")
         }
         guard attentionHeads % kvHeads == 0 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .kvHeads, in: container,
-                debugDescription: "num_attention_heads must be divisible by num_key_value_heads")
+            throw ModelFactoryError.invalidConfiguration(
+                "num_attention_heads must be divisible by num_key_value_heads")
         }
         self.headDim =
             try container.decodeIfPresent(Int.self, forKey: .headDim)
@@ -145,23 +143,16 @@ public struct LFM3Configuration: Codable, Sendable {
             (.intermediateSize, intermediateSize), (.convLCache, convLCache),
             (.slidingWindow, slidingWindow),
         ] where value <= 0 {
-            throw DecodingError.dataCorruptedError(
-                forKey: key, in: container, debugDescription: "\(key.rawValue) must be positive")
+            throw ModelFactoryError.invalidConfiguration("\(key.rawValue) must be positive")
         }
         guard headDim > 0, headDim % 2 == 0 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .headDim, in: container,
-                debugDescription: "LFM3 head_dim must be positive and even")
+            throw ModelFactoryError.invalidConfiguration("LFM3 head_dim must be positive and even")
         }
         guard normEps.isFinite, normEps > 0 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .normEps, in: container,
-                debugDescription: "norm_eps must be finite and positive")
+            throw ModelFactoryError.invalidConfiguration("norm_eps must be finite and positive")
         }
         if let maxPositionEmbeddings, maxPositionEmbeddings <= 0 {
-            throw DecodingError.dataCorruptedError(
-                forKey: .maxPositionEmbeddings, in: container,
-                debugDescription: "max_position_embeddings must be positive")
+            throw ModelFactoryError.invalidConfiguration("max_position_embeddings must be positive")
         }
 
         // Same default pattern as the reference: full attention every fourth layer from
@@ -173,10 +164,8 @@ public struct LFM3Configuration: Codable, Sendable {
                 i % 4 == 2 ? .fullAttention : (i % 4 == 0 && i > 0 ? .slidingAttention : .conv)
             }
         guard layerTypes.count == hiddenLayers else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .layerTypes, in: container,
-                debugDescription:
-                    "layer_types has \(layerTypes.count) entries but num_hidden_layers is \(hiddenLayers)"
+            throw ModelFactoryError.invalidConfiguration(
+                "layer_types has \(layerTypes.count) entries but num_hidden_layers is \(hiddenLayers)"
             )
         }
 
@@ -189,24 +178,20 @@ public struct LFM3Configuration: Codable, Sendable {
             ]
         for layerType in Set(layerTypes) where layerType != .conv {
             guard let rope = ropeParameters[layerType.rawValue] else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeParameters, in: container,
-                    debugDescription: "rope_parameters has no entry for \(layerType.rawValue)")
+                throw ModelFactoryError.invalidConfiguration(
+                    "rope_parameters has no entry for \(layerType.rawValue)")
             }
             // Other RoPE types are not ported; running them as default would be wrong.
             guard rope.ropeType == "default" || rope.ropeType == "proportional" else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeParameters, in: container,
-                    debugDescription: "Unsupported LFM3 rope_type '\(rope.ropeType)'")
+                throw ModelFactoryError.invalidConfiguration(
+                    "Unsupported LFM3 rope_type '\(rope.ropeType)'")
             }
             guard rope.ropeTheta.isFinite, rope.ropeTheta > 0,
                 rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor),
                 rope.factor.isFinite, rope.factor > 0
             else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeParameters, in: container,
-                    debugDescription:
-                        "LFM3 requires finite positive rope_theta and factor, and partial_rotary_factor in [0, 1]"
+                throw ModelFactoryError.invalidConfiguration(
+                    "LFM3 requires finite positive rope_theta and factor, and partial_rotary_factor in [0, 1]"
                 )
             }
         }
