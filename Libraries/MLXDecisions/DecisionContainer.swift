@@ -266,7 +266,9 @@ final class DecisionModelContainer: ModelMemoryReporting {
 
     /// Evict cached on-demand components, with serialized access to the model.
     func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
-        await context.read { context in
+        // Non-throwing API: eviction always runs, even if cancelled
+        // while queued, rather than being silently skipped.
+        await context.readWithoutCancellationCheck { context in
             (context.model as? any ModelComponentsProviding)?.evict(components) ?? []
         }
     }
