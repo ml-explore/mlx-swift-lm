@@ -9,6 +9,7 @@ public actor ModelTypeRegistry<T> {
     private struct CreatorEntry {
         var matches: (Data) -> Bool
         var create: (Data) throws -> T
+        var pipeliner: ModelPipeliner<T>? = nil
     }
 
     private var creators: [String: [CreatorEntry]]
@@ -18,11 +19,21 @@ public actor ModelTypeRegistry<T> {
         self.creators = [:]
     }
 
-    /// Creates a registry with given creators.
-    public init(creators: [String: (Data) throws -> T]) {
-        self.creators = creators.mapValues { creator in
-            [CreatorEntry(matches: { _ in true }, create: creator)]
-        }
+    /// Creates a registry with given creators and optional pipeliners.
+    public init(
+        creators: [String: (Data) throws -> T],
+        pipeliners: [String: ModelPipeliner<T>] = [:]
+    ) {
+        self.creators = Dictionary(
+            uniqueKeysWithValues: creators.map { type, creator in
+                (
+                    type,
+                    [
+                        CreatorEntry(
+                            matches: { _ in true }, create: creator, pipeliner: pipeliners[type])
+                    ]
+                )
+            })
     }
 
     /// Creates a registry with the model types of `drafters`.
@@ -35,6 +46,17 @@ public actor ModelTypeRegistry<T> {
         _ type: String, creator: @escaping (Data) throws -> T
     ) {
         creators[type] = [CreatorEntry(matches: { _ in true }, create: creator)]
+    }
+
+    /// Add a new model and its pipeliner to the type registry.
+    public func registerModelType(
+        _ type: String,
+        creator: @escaping (Data) throws -> T,
+        pipeliner: ModelPipeliner<T>
+    ) {
+        creators[type] = [
+            CreatorEntry(matches: { _ in true }, create: creator, pipeliner: pipeliner)
+        ]
     }
 
     /// Add a new model to the type registry with a predicate for ambiguous
@@ -70,6 +92,23 @@ public actor ModelTypeRegistry<T> {
         }
         for entry in entries where entry.matches(configuration) {
             return try entry.create(configuration)
+        }
+        throw ModelFactoryError.unsupportedModelType(modelType)
+    }
+
+    /// Given a `modelType`, configuration data, and `pipeline`, instantiate this rank's
+    /// stage of the model.
+    public func createModel(
+        configuration: Data, modelType: String, pipeline: PipelineConfiguration
+    ) throws -> sending T {
+        guard let entries = creators[modelType] else {
+            throw ModelFactoryError.unsupportedModelType(modelType)
+        }
+        for entry in entries where entry.matches(configuration) {
+            guard let pipeliner = entry.pipeliner else {
+                throw PipelineError.unsupportedModel(modelType)
+            }
+            return try pipeliner.createModel(configuration: configuration, pipeline: pipeline)
         }
         throw ModelFactoryError.unsupportedModelType(modelType)
     }

@@ -39,16 +39,19 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
     /// Number of draft tokens accepted by the target model.
     public private(set) var acceptedDraftTokenCount: Int
 
-    /// Number of target-model verification calls.
+    /// Number of target-model calls after the prompt: one per round, and one per plain decoding
+    /// step taken without drafts.
     public private(set) var targetModelCallCount: Int
 
     /// Number of draft-model calls.
     public private(set) var draftModelCallCount: Int
 
-    /// Number of token positions evaluated by the target model during verification.
+    /// Number of token positions evaluated by the target model after the prompt. A plain decoding
+    /// step evaluates one.
     public private(set) var targetVerifiedTokenCount: Int
 
-    /// Number of tokens emitted from speculative rounds, including correction and bonus tokens.
+    /// Number of emitted tokens, including correction and bonus tokens and the tokens of plain
+    /// decoding steps.
     public private(set) var emittedTokenCount: Int
 
     public init(
@@ -86,7 +89,7 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
         return Double(acceptedDraftTokenCount) / Double(roundCount)
     }
 
-    /// Mean emitted tokens per target-model verification call.
+    /// Mean emitted tokens per target-model call.
     public var meanEmittedTokensPerTargetCall: Double {
         guard targetModelCallCount > 0 else { return 0 }
         return Double(emittedTokenCount) / Double(targetModelCallCount)
@@ -104,6 +107,13 @@ public struct SpeculativeDecodingTelemetry: Sendable, Equatable {
         targetModelCallCount += 1
         draftModelCallCount += draftModelCalls ?? drafted
         targetVerifiedTokenCount += targetVerified
+    }
+
+    /// Records a target-model call that verifies no drafts, as a step of passthrough decoding or
+    /// a block of one under ``MTPBlockSizing/adaptive``.
+    package mutating func recordPlainStep() {
+        targetModelCallCount += 1
+        targetVerifiedTokenCount += 1
     }
 
     package mutating func recordGeneratedToken() {

@@ -64,9 +64,12 @@ actor ModelCache {
     private var constraintTemplates: [String: GrammarConstraint] = [:]
     /// Template keys from least to most recently used.
     private var constraintTemplateOrder: [String] = []
-    /// Upper bound on cached templates across all models. A compiled grammar
-    /// for a large vocabulary costs tens of MB, so the cache stays small.
-    static let maxConstraintTemplates = 8
+    /// Default for `maxConstraintTemplates`.
+    static let defaultMaxConstraintTemplates = 8
+    /// Upper bound on cached templates across all models. Each cached grammar
+    /// holds memory that grows with the model's vocabulary and the grammar's
+    /// size. Set through `setMaxConstraintTemplates(_:)`.
+    private var maxConstraintTemplates = ModelCache.defaultMaxConstraintTemplates
     /// Number of grammars compiled so far. Test seam for the template cache.
     private(set) var constraintCompilationCount = 0
     /// Cached per-model logit biases (closing + whitespace). Pure functions of
@@ -218,6 +221,10 @@ actor ModelCache {
     /// takes ~0.1ms. The template itself is never handed out, so it never
     /// advances. The cache keeps the `maxConstraintTemplates` most recently
     /// used templates and drops the rest.
+    ///
+    /// - Throws: `GrammarError.invalidJSONSchema` for an invalid JSON schema, or
+    ///   `GrammarError.constraintCompilationFailed` if compiling the grammar or
+    ///   creating a matcher fails.
     func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -251,15 +258,25 @@ actor ModelCache {
         constraintCompilationCount += 1
         constraintTemplates[cacheKey] = template
         markConstraintTemplateUsed(cacheKey)
-        while constraintTemplateOrder.count > Self.maxConstraintTemplates {
-            constraintTemplates.removeValue(forKey: constraintTemplateOrder.removeFirst())
-        }
+        trimConstraintTemplates()
         return try template.freshMatcher()
     }
 
     private func markConstraintTemplateUsed(_ cacheKey: String) {
         constraintTemplateOrder.removeAll { $0 == cacheKey }
         constraintTemplateOrder.append(cacheKey)
+    }
+
+    /// Sets the template limit, dropping least recently used templates over it.
+    func setMaxConstraintTemplates(_ count: Int) {
+        maxConstraintTemplates = count
+        trimConstraintTemplates()
+    }
+
+    private func trimConstraintTemplates() {
+        while constraintTemplateOrder.count > maxConstraintTemplates {
+            constraintTemplates.removeValue(forKey: constraintTemplateOrder.removeFirst())
+        }
     }
 
     /// Number of cached constraint templates for the model. Test seam.

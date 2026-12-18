@@ -280,9 +280,17 @@ final class D1: Module, DecisionModel {
         _ request: consuming DecisionRequest, tokenizer: any Tokenizer,
         options: DecisionExecutionOptions
     ) async throws -> DecisionProbabilities {
+        let questions = request.questions.map(\.question)
+        let inputs = try decisionInputs(
+            state: request.state, questions: questions, images: request.images,
+            tokenizer: tokenizer)
+        if inputs.vision != nil {
+            // The first image reads the vision tower from disk.
+            try await base.loadMediaComponents([.vision])
+            try Task.checkCancellation()
+        }
         let (probabilities, inputTokens) = try probabilities(
-            state: request.state, questions: request.questions.map(\.question),
-            images: request.images, tokenizer: tokenizer, tokenBudget: options.tokenBudget)
+            inputs, questions: questions, tokenizer: tokenizer, tokenBudget: options.tokenBudget)
         return DecisionProbabilities(probabilities: probabilities, inputTokens: inputTokens)
     }
 
@@ -293,6 +301,15 @@ final class D1: Module, DecisionModel {
     ) throws -> (probabilities: [[Double]], inputTokens: Int) {
         let inputs = try decisionInputs(
             state: state, questions: questions, images: images, tokenizer: tokenizer)
+        return try probabilities(
+            inputs, questions: questions, tokenizer: tokenizer, tokenBudget: tokenBudget)
+    }
+
+    /// Each question's option probabilities for `inputs`, and the tokens read.
+    func probabilities(
+        _ inputs: D1Inputs, questions: [DecisionQuestion], tokenizer: any Tokenizer,
+        tokenBudget: Int
+    ) throws -> (probabilities: [[Double]], inputTokens: Int) {
         let groups = try zip(questions, inputs.aliases).map {
             try D1Prompt.readoutIDs($0, aliases: $1, tokenizer: tokenizer)
         }
@@ -461,6 +478,21 @@ final class D1: Module, DecisionModel {
             return copy
         }
     }
+}
+
+extension D1: ModelComponentsProviding {
+    /// The components of the LFM2-VL model, at their paths in this model.
+    var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        base.modelComponents.mapValues { parts in
+            parts.map {
+                CheckpointComponent(
+                    name: $0.name, namespaces: $0.namespaces, destination: "base.\($0.destination)",
+                    excludedNamespaces: $0.excludedNamespaces)
+            }
+        }
+    }
+
+    var onDemandComponents: [AnyOnDemandComponent] { base.onDemandComponents }
 }
 
 /// Run image decoding or layout code for a decision model, reporting its failures as
