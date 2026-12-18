@@ -30,6 +30,37 @@ private struct ArchitectureConfiguration: Decodable {
     }
 }
 
+/// Creates a pipeliner that decodes configuration data, computes this rank's stage, and
+/// instantiates the staged model directly.
+private func pipeliner<C: Codable & Sendable, M: LanguageModel>(
+    _ configurationType: C.Type,
+    layerCount: @escaping @Sendable (C) -> Int,
+    _ modelInit: @escaping @Sendable (C, PipelineStage) -> M
+) -> ModelPipeliner<any LanguageModel> {
+    ModelPipeliner { data, pipeline in
+        let configuration = try JSONDecoder.json5().decode(C.self, from: data)
+        if let validating = configuration as? ModelConfigurationValidating {
+            try validating.validateModelConfiguration()
+        }
+        let stage = try pipeline.stage(layerCount: layerCount(configuration))
+        return modelInit(configuration, stage)
+    }
+}
+
+private func qwen3Pipeliner() -> ModelPipeliner<any LanguageModel> {
+    ModelPipeliner { data, pipeline in
+        let architecture = try JSONDecoder.json5().decode(
+            ArchitectureConfiguration.self, from: data)
+        if architecture.architectures.contains("JinaForRanking") {
+            throw PipelineError.unsupportedModel("qwen3")
+        }
+        let configuration = try JSONDecoder.json5().decode(Qwen3Configuration.self, from: data)
+        try configuration.validateModelConfiguration()
+        let stage = try pipeline.stage(layerCount: configuration.hiddenLayers)
+        return Qwen3Model(configuration, pipeline: stage)
+    }
+}
+
 private func createQwen3CompatibleModel(configuration data: Data) throws -> any LanguageModel {
     let architecture = try JSONDecoder.json5().decode(ArchitectureConfiguration.self, from: data)
     let configuration = try JSONDecoder.json5().decode(Qwen3Configuration.self, from: data)
@@ -48,81 +79,95 @@ private func createQwen3CompatibleModel(configuration data: Data) throws -> any 
 public enum LLMTypeRegistry {
 
     /// Shared instance with default model types.
-    public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
-        "mistral": create(LlamaConfiguration.self, LlamaModel.init),
-        "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
-        "llama": create(LlamaConfiguration.self, LlamaModel.init),
-        "phi": create(PhiConfiguration.self, PhiModel.init),
-        "phi3": create(Phi3Configuration.self, Phi3Model.init),
-        "phimoe": create(PhiMoEConfiguration.self, PhiMoEModel.init),
-        "gemma": create(GemmaConfiguration.self, GemmaModel.init),
-        "gemma2": create(Gemma2Configuration.self, Gemma2Model.init),
-        "gemma3": create(Gemma3TextConfiguration.self, Gemma3TextModel.init),
-        "gemma3_text": create(Gemma3TextConfiguration.self, Gemma3TextModel.init),
-        "gemma3n": create(Gemma3nTextConfiguration.self, Gemma3nTextModel.init),
-        "gemma4": create(Gemma4Configuration.self, Gemma4Model.init),
-        "gemma4_unified": create(Gemma4Configuration.self, Gemma4Model.init),
-        "gemma4_text": create(Gemma4TextConfiguration.self, Gemma4TextModel.init),
-        "qwen2": create(Qwen2Configuration.self, Qwen2Model.init),
-        "qwen3": createQwen3CompatibleModel,
-        "qwen3_moe": create(Qwen3MoEConfiguration.self, Qwen3MoEModel.init),
-        "qwen3_next": create(Qwen3NextConfiguration.self, Qwen3NextModel.init),
-        "qwen3_5": create(Qwen35Configuration.self, Qwen35Model.init),
-        "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
-        "qwen3_5_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
-        "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
-        "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
-        "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
-        "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
-        "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
-        "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
-        "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
-        "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
-        "cohere": create(CohereConfiguration.self, CohereModel.init),
-        "openelm": create(OpenElmConfiguration.self, OpenELMModel.init),
-        "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
-        "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
-        "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
-        "granite": create(GraniteConfiguration.self, GraniteModel.init),
-        "helium": create(HeliumConfiguration.self, HeliumModel.init),
-        "granitemoehybrid": create(
-            GraniteMoeHybridConfiguration.self, GraniteMoeHybridModel.init),
-        "mimo": create(MiMoConfiguration.self, MiMoModel.init),
-        "mimo_v2_flash": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
-        "minimax": create(MiniMaxConfiguration.self, MiniMaxModel.init),
-        "glm4": create(GLM4Configuration.self, GLM4Model.init),
-        "glm4_moe": create(GLM4MoEConfiguration.self, GLM4MoEModel.init),
-        "glm4_moe_lite": create(GLM4MoELiteConfiguration.self, GLM4MoELiteModel.init),
-        "acereason": create(Qwen2Configuration.self, Qwen2Model.init),
-        "falcon_h1": create(FalconH1Configuration.self, FalconH1Model.init),
-        "bitnet": create(BitnetConfiguration.self, BitnetModel.init),
-        "smollm3": create(SmolLM3Configuration.self, SmolLM3Model.init),
-        "ernie4_5": create(Ernie45Configuration.self, Ernie45Model.init),
-        "lfm2": create(LFM2Configuration.self, LFM2Model.init),
-        "lfm3": create(LFM3Configuration.self, LFM3Model.init),
-        "baichuan_m1": create(BaichuanM1Configuration.self, BaichuanM1Model.init),
-        "exaone4": create(Exaone4Configuration.self, Exaone4Model.init),
-        "gpt_oss": create(GPTOSSConfiguration.self, GPTOSSModel.init),
-        "lille-130m": create(Lille130mConfiguration.self, Lille130mModel.init),
-        "olmoe": create(OlmoEConfiguration.self, OlmoEModel.init),
-        "olmo2": create(Olmo2Configuration.self, Olmo2Model.init),
-        "olmo3": create(Olmo3Configuration.self, Olmo3Model.init),
-        "mellum": create(MellumConfiguration.self, MellumModel.init),
-        "bailing_moe": create(BailingMoeConfiguration.self, BailingMoeModel.init),
-        "lfm2_moe": create(LFM2MoEConfiguration.self, LFM2MoEModel.init),
-        "nanochat": create(NanoChatConfiguration.self, NanoChatModel.init),
-        "nemotron_h": create(NemotronHConfiguration.self, NemotronHModel.init),
-        "nemotron_h_puzzle": create(NemotronHConfiguration.self, NemotronHModel.init),
-        "afmoe": create(AfMoEConfiguration.self, AfMoEModel.init),
-        "jamba": create(JambaConfiguration.self, JambaModel.init),
-        "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),
-        "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
-        "apertus": create(ApertusConfiguration.self, ApertusModel.init),
-        "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
-        "nemotron_labs_diffusion": create(
-            NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
-        "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
-    ])
+    public static let shared: ModelTypeRegistry<LanguageModel> = .init(
+        creators: [
+            "mistral": create(LlamaConfiguration.self, LlamaModel.init),
+            "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
+            "llama": create(LlamaConfiguration.self, LlamaModel.init),
+            "phi": create(PhiConfiguration.self, PhiModel.init),
+            "phi3": create(Phi3Configuration.self, Phi3Model.init),
+            "phimoe": create(PhiMoEConfiguration.self, PhiMoEModel.init),
+            "gemma": create(GemmaConfiguration.self, GemmaModel.init),
+            "gemma2": create(Gemma2Configuration.self, Gemma2Model.init),
+            "gemma3": create(Gemma3TextConfiguration.self, Gemma3TextModel.init),
+            "gemma3_text": create(Gemma3TextConfiguration.self, Gemma3TextModel.init),
+            "gemma3n": create(Gemma3nTextConfiguration.self, Gemma3nTextModel.init),
+            "gemma4": create(Gemma4Configuration.self, Gemma4Model.init),
+            "gemma4_unified": create(Gemma4Configuration.self, Gemma4Model.init),
+            "gemma4_text": create(Gemma4TextConfiguration.self, Gemma4TextModel.init),
+            "qwen2": create(Qwen2Configuration.self, Qwen2Model.init),
+            "qwen3": createQwen3CompatibleModel,
+            "qwen3_moe": create(Qwen3MoEConfiguration.self, Qwen3MoEModel.init),
+            "qwen3_next": create(Qwen3NextConfiguration.self, Qwen3NextModel.init),
+            "qwen3_5": create(Qwen35Configuration.self, Qwen35Model.init),
+            "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
+            "qwen3_5_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
+            "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
+            "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
+            "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
+            "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+            "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
+            "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
+            "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
+            "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
+            "cohere": create(CohereConfiguration.self, CohereModel.init),
+            "openelm": create(OpenElmConfiguration.self, OpenELMModel.init),
+            "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
+            "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
+            "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
+            "granite": create(GraniteConfiguration.self, GraniteModel.init),
+            "helium": create(HeliumConfiguration.self, HeliumModel.init),
+            "granitemoehybrid": create(
+                GraniteMoeHybridConfiguration.self, GraniteMoeHybridModel.init),
+            "mimo": create(MiMoConfiguration.self, MiMoModel.init),
+            "mimo_v2_flash": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
+            "minimax": create(MiniMaxConfiguration.self, MiniMaxModel.init),
+            "glm4": create(GLM4Configuration.self, GLM4Model.init),
+            "glm4_moe": create(GLM4MoEConfiguration.self, GLM4MoEModel.init),
+            "glm4_moe_lite": create(GLM4MoELiteConfiguration.self, GLM4MoELiteModel.init),
+            "acereason": create(Qwen2Configuration.self, Qwen2Model.init),
+            "falcon_h1": create(FalconH1Configuration.self, FalconH1Model.init),
+            "bitnet": create(BitnetConfiguration.self, BitnetModel.init),
+            "smollm3": create(SmolLM3Configuration.self, SmolLM3Model.init),
+            "ernie4_5": create(Ernie45Configuration.self, Ernie45Model.init),
+            "lfm2": create(LFM2Configuration.self, LFM2Model.init),
+            "lfm3": create(LFM3Configuration.self, LFM3Model.init),
+            "baichuan_m1": create(BaichuanM1Configuration.self, BaichuanM1Model.init),
+            "exaone4": create(Exaone4Configuration.self, Exaone4Model.init),
+            "gpt_oss": create(GPTOSSConfiguration.self, GPTOSSModel.init),
+            "lille-130m": create(Lille130mConfiguration.self, Lille130mModel.init),
+            "olmoe": create(OlmoEConfiguration.self, OlmoEModel.init),
+            "olmo2": create(Olmo2Configuration.self, Olmo2Model.init),
+            "olmo3": create(Olmo3Configuration.self, Olmo3Model.init),
+            "mellum": create(MellumConfiguration.self, MellumModel.init),
+            "bailing_moe": create(BailingMoeConfiguration.self, BailingMoeModel.init),
+            "lfm2_moe": create(LFM2MoEConfiguration.self, LFM2MoEModel.init),
+            "nanochat": create(NanoChatConfiguration.self, NanoChatModel.init),
+            "nemotron_h": create(NemotronHConfiguration.self, NemotronHModel.init),
+            "nemotron_h_puzzle": create(NemotronHConfiguration.self, NemotronHModel.init),
+            "afmoe": create(AfMoEConfiguration.self, AfMoEModel.init),
+            "jamba": create(JambaConfiguration.self, JambaModel.init),
+            "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),
+            "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
+            "apertus": create(ApertusConfiguration.self, ApertusModel.init),
+            "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
+            "nemotron_labs_diffusion": create(
+                NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
+            "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
+        ],
+        pipeliners: [
+            "llama": pipeliner(
+                LlamaConfiguration.self, layerCount: \.hiddenLayers, LlamaModel.init),
+            "mistral": pipeliner(
+                LlamaConfiguration.self, layerCount: \.hiddenLayers, LlamaModel.init),
+            "qwen2": pipeliner(
+                Qwen2Configuration.self, layerCount: \.hiddenLayers, Qwen2Model.init),
+            "acereason": pipeliner(
+                Qwen2Configuration.self, layerCount: \.hiddenLayers, Qwen2Model.init),
+            "qwen3": qwen3Pipeliner(),
+            "qwen3_moe": pipeliner(
+                Qwen3MoEConfiguration.self, layerCount: \.hiddenLayers, Qwen3MoEModel.init),
+        ])
 }
 
 /// Registry of models and any overrides that go with them, e.g. prompt augmentation.
@@ -757,6 +802,15 @@ public final class LLMModelFactory: GenericModelFactory {
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContext {
+        try await _load(
+            configuration: configuration, tokenizerLoader: tokenizerLoader, pipeline: nil)
+    }
+
+    public func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader,
+        pipeline: PipelineConfiguration?
+    ) async throws -> ModelContext {
         let modelDirectory = configuration.modelDirectory
 
         // Load config.json once and decode for both base config and model-specific config
@@ -778,8 +832,14 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let model: LanguageModel
         do {
-            model = try await typeRegistry.createModel(
-                configuration: configData, modelType: baseConfig.modelType)
+            if let pipeline {
+                model = try await typeRegistry.createModel(
+                    configuration: configData, modelType: baseConfig.modelType,
+                    pipeline: pipeline)
+            } else {
+                model = try await typeRegistry.createModel(
+                    configuration: configData, modelType: baseConfig.modelType)
+            }
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -873,6 +933,8 @@ public final class LLMModelFactory: GenericModelFactory {
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
             messageGenerator: messageGenerator)
+
+        try pipeline?.synchronize()
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
