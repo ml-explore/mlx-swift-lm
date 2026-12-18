@@ -2008,7 +2008,7 @@ public class ArraysCache: BaseKVCache {
         cache.enumerated().compactMap { (i, v) in v != nil ? i : nil }
     }
 
-    package var slotCount: Int { cache.count }
+    internal var slotCount: Int { cache.count }
 
     /// Create attention mask based on left padding or prepared sequence lengths
     public func makeMask(N: Int) -> MLXArray? {
@@ -2571,8 +2571,8 @@ public class CacheList: BaseKVCache {
         return result
     }
 
-    /// Direct child caches, in update and serialization order.
-    package var children: [KVCache] { caches }
+    /// Internal accessor for child caches (used by serialization and policy reporting).
+    internal var children: [KVCache] { caches }
 
     // MARK: - Serialization
 

@@ -3,7 +3,6 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-import MLXNemoChonk
 
 private struct NanoVision: Decodable {
     let visionConfig: PixtralVisionConfiguration
@@ -94,10 +93,10 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
     @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner?
     @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector?
     private let onDemandVision: OnDemandComponent<NanoImageEncoder>
-    @ModuleInfo(key: "language_model") private var language: NemoChonkModel
+    @ModuleInfo(key: "language_model") fileprivate var language: NemoChonkModel
     private let config: NanoVision
     private let checkpoint: NemoChonkCheckpoint
-    fileprivate var hasPredictionHead: Bool { language.hasPredictionHead }
+    private var hasPredictionHead: Bool { language.predictionHead != nil }
 
     init(data: Data) throws {
         let config = try NanoVision.load(data)
@@ -270,20 +269,37 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
 
 /// Returns the prediction head only for compatible Mistral 5 Nano checkpoints.
 public func nemoChonkDrafter(for model: any LanguageModel) -> (any StatefulMTPDrafterModel)? {
-    guard let nano = model as? NemoChonkVLM, nano.hasPredictionHead else { return nil }
-    return nano
+    guard let nano = model as? NemoChonkVLM, let head = nano.language.predictionHead else {
+        return nil
+    }
+    return NemoChonkDrafter(language: nano.language, head: head)
 }
 
-extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
-    MTPChunkedPromptPrefillModel
-{
-    var maximumBlockSize: Int? { 2 }
+extension NemoChonkVLM: SpeculativeCacheRewindModel, MTPChunkedPromptPrefillModel {
     var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+private final class NemoChonkDrafter: Module, StatefulMTPDrafterModel {
+    private struct TargetWeights {
+        let language: NemoChonkModel
+        let head: NemoPredictionHead
+    }
+
+    // The target owns these weights. Keep the binding out of the drafter's parameter tree.
+    private let weights: TargetWeights
+
+    init(language: NemoChonkModel, head: NemoPredictionHead) {
+        weights = TargetWeights(language: language, head: head)
+    }
+
+    var maximumBlockSize: Int? { 2 }
     var requiresSharedTargetKV: Bool { false }
     var requiresPromptPrefill: Bool { true }
 
     func validateCompatibility(with target: any LanguageModel) throws {
-        guard target === self, hasPredictionHead else {
+        guard let nano = target as? NemoChonkVLM, nano.language === weights.language,
+            weights.language.predictionHead === weights.head
+        else {
             throw MTPDrafterCompatibilityError.incompatibleTarget(
                 drafter: "Mistral 5 Nano", expected: "the same model with MTP weights",
                 actual: String(describing: type(of: target)))
@@ -291,7 +307,7 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
     }
 
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
-        var state = MTPDrafterState(cache: language.draftCache())
+        var state = MTPDrafterState(cache: weights.language.draftCache(for: weights.head))
         if let prefill = parameters?.prefill {
             // The target owns the public progress callbacks.
             state.promptPrefill = .init(stepSize: prefill.stepSize, chunking: prefill.chunking)
@@ -309,8 +325,9 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
         let shifted = concatenated([ids[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
         // The iterator checks cancellation before storing the prepared state.
         guard
-            let seed = try? language.prefillPrediction(
-                shifted, hidden: targetHidden, cache: state.cache, prefill: state.promptPrefill,
+            let seed = try? weights.language.prefillPrediction(
+                weights.head, tokens: shifted, hidden: targetHidden, cache: state.cache,
+                prefill: state.promptPrefill,
                 sampler: sampler)
         else { return }
         state.seedToken = seed
@@ -322,8 +339,9 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
         sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?, queryOffset: Int,
         blockSize: Int, sampler: any LogitSampler
     ) -> MLXArray {
-        language.predict(
-            normalizedMTPColumn(lastToken), hidden: lastHidden, cache: language.draftCache(),
+        weights.language.predict(
+            weights.head, tokens: normalizedMTPColumn(lastToken), hidden: lastHidden,
+            cache: weights.language.draftCache(for: weights.head),
             sampler: sampler)
     }
 
@@ -337,8 +355,9 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
             return seed
         }
         state.nextPosition += 1
-        return language.predict(
-            normalizedMTPColumn(lastToken), hidden: lastHidden, cache: state.cache, sampler: sampler
+        return weights.language.predict(
+            weights.head, tokens: normalizedMTPColumn(lastToken), hidden: lastHidden,
+            cache: state.cache, sampler: sampler
         )
     }
 
@@ -350,8 +369,8 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
         // The head advances only over committed tokens, so its cache never needs a rewind.
         let final = normalizedMTPColumn(finalToken)
         let tokens = acceptedCount == 0 ? final : concatenated([draftTokens, final], axis: 1)
-        state.seedToken = language.predict(
-            tokens, hidden: targetHidden[0..., 0 ... acceptedCount, 0...],
+        state.seedToken = weights.language.predict(
+            weights.head, tokens: tokens, hidden: targetHidden[0..., 0 ... acceptedCount, 0...],
             cache: state.cache, sampler: sampler)
         state.nextPosition += tokens.dim(1)
     }

@@ -2,7 +2,6 @@
 
 import Foundation
 import MLX
-import MLXLMCommon
 import MLXNN
 
 /// Configuration for NemoChonk text checkpoints. The layer pattern counts attention
@@ -402,7 +401,7 @@ private final class NemoIndexerCache: BaseKVCache, GrowingAuxiliaryKVCache {
         else { throw CorruptState() }
         let headDim: Int?
         if metaState == [""] {
-            // Earlier caches stored only the key tensor.
+            // The legacy metadata omits the key width.
             headDim = state.first?.dim(3)
         } else {
             guard metaState.count == 1, let width = Int(metaState[0]), width > 0,
@@ -430,7 +429,8 @@ private final class NemoIndexerCache: BaseKVCache, GrowingAuxiliaryKVCache {
 
     override var metaState: [String] {
         get { [(headDim ?? keys?.dim(3)).map(String.init) ?? ""] }
-        set { precondition(newValue == metaState) }
+        // The width belongs to the restored tensors and cannot change in place.
+        set {}
     }
 
     private var keys: MLXArray?
@@ -646,33 +646,18 @@ private final class NemoAttention: Module {
             var parts = [MLXArray]()
             let prefix = max(0, topK - offset)
             if prefix > 0 { parts.append(attend(0 ..< prefix, mask: .causal)) }
-            let tensorTiles =
-                native == nil && !training && b == 1 && heads == 16
-                && dim == 256 && topK <= 2048 && topK.isMultiple(of: 32)
-                && nemoHasTensorOps
-            let scoreWidth = tensorTiles ? max(n, heads * topK) : n
-            let blockSize = nemoIndexTileSize(rows: t - prefix, batch: b, width: scoreWidth)
+            let blockSize = nemoIndexTileSize(rows: t - prefix, batch: b, width: n)
             for start in stride(from: prefix, to: t, by: blockSize) {
                 let end = min(t, start + blockSize)
                 let range = start ..< end
                 let length = offset + end
-                let indices = indexer(
-                    x[0..., range], keys: tensorTiles ? keys : keys[0..., 0..., ..<length],
-                    offset: tensorTiles ? offset + start : nil)
-                // The dense prefix guarantees at least topK visible rows for every query.
-                if tensorTiles,
-                    let sparse = nemoSparseAttention(
-                        queries: q[0..., 0..., range], keys: k, values: v,
-                        indices: indices, scale: scale)
-                {
-                    parts.append(sparse)
-                } else {
-                    let causal = createCausalMask(n: range.count, offset: offset + start)
-                    let selected = putAlong(
-                        MLXArray.zeros([b, 1, range.count, length], dtype: .bool),
-                        indices, values: MLXArray(true), axis: -1)
-                    parts.append(attend(range, mask: .array(selected & causal)))
-                }
+                let indices = indexer(x[0..., range], keys: keys[0..., 0..., ..<length])
+                let rows = native == nil ? 0 ..< length : range
+                parts.append(
+                    nemoSelectedPrefillAttention(
+                        queries: q[0..., 0..., range], keys: k[0..., 0..., rows],
+                        values: v[0..., 0..., rows], indices: indices, offset: offset + start,
+                        width: length, cache: native, scale: scale))
             }
             y = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
         }
@@ -682,14 +667,6 @@ private final class NemoAttention: Module {
 
 // MARK: - Feed-forward layers
 
-private let clampedActivation = MLXFast.metalKernel(
-    name: "nemo_clamp", inputNames: ["x", "scale"], outputNames: ["y"],
-    source: """
-        uint i = thread_position_in_grid.x;
-        float z = max(float(T(scale * tanh(float(x[i]) / scale))), 0.f);
-        y[i] = T(z * z);
-        """)
-
 private let clampedSquaredReLU: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { x, limit in
@@ -697,13 +674,7 @@ private let clampedSquaredReLU: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     return y * y
 }
 
-private func squaredReLU(_ x: MLXArray, limit: Float) -> MLXArray {
-    if limit > 0, x.dtype == .bfloat16, nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu
-    {
-        return clampedActivation(
-            [x, MLXArray(limit)], template: [("T", x.dtype)], grid: (x.size, 1, 1),
-            threadGroup: (256, 1, 1), outputShapes: [x.shape], outputDTypes: [x.dtype])[0]
-    }
+func squaredReLU(_ x: MLXArray, limit: Float) -> MLXArray {
     if limit > 0 { return clampedSquaredReLU(x, MLXArray(limit).asType(x.dtype)) }
     let y = maximum(x, 0)
     return y * y
@@ -1010,8 +981,8 @@ private final class NemoChonkModelInner: Module {
 }
 
 // The prediction head has ordinary residuals and a separate sparse attention cache.
-private final class NemoPredictionHead: Module {
-    final class Layer: Module {
+package final class NemoPredictionHead: Module {
+    private final class Layer: Module {
         @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
         @ModuleInfo(key: "self_attn") var attention: NemoAttention
         @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
@@ -1036,7 +1007,8 @@ private final class NemoPredictionHead: Module {
     @ModuleInfo(key: "norm_e") var embeddingNorm: RMSNorm
     @ModuleInfo(key: "norm_h") var hiddenNorm: RMSNorm
     @ModuleInfo(key: "eagle_linear") var projection: Linear
-    let layers: [Layer]
+    private let layers: [Layer]
+    fileprivate var indexHeadDim: Int { layers[0].attention.indexer.dsa.headDim }
     let norm: RMSNorm
 
     init(_ args: NemoChonkConfiguration) {
@@ -1097,44 +1069,38 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
         projectRows(lmHead, fp32Logits ? hidden.asType(.float32) : hidden)
     }
 
-    package var hasPredictionHead: Bool { mtp != nil }
+    package var predictionHead: NemoPredictionHead? { mtp }
 
-    package func draftCache() -> [KVCache] {
-        guard let mtp else { return [] }
-        let width = mtp.layers[0].attention.indexer.dsa.headDim
+    package func draftCache(for head: NemoPredictionHead) -> [KVCache] {
+        let width = head.indexHeadDim
         return [CacheList(KVCacheSimple(), NemoIndexerCache(headDim: width))]
     }
 
-    private func advancePrediction(
-        _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache]
-    ) -> MLXArray {
-        guard let mtp else { preconditionFailure("Missing NemoChonk prediction head") }
-        return mtp(embed(tokens), hidden: hidden, cache: cache.first as? CacheList)
-    }
-
     package func predict(
-        _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache], sampler: any LogitSampler
+        _ head: NemoPredictionHead, tokens: MLXArray, hidden: MLXArray,
+        cache: [KVCache], sampler: any LogitSampler
     ) -> MLXArray {
-        let last = advancePrediction(tokens, hidden: hidden, cache: cache)
+        let last = head(embed(tokens), hidden: hidden, cache: cache.first as? CacheList)
         let next = logits(last[0..., (-1)..., 0...])
         return normalizedMTPColumn(sampler.sample(logits: next[0..., 0, 0...]))
     }
 
     package func prefillPrediction(
-        _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache],
+        _ head: NemoPredictionHead, tokens: MLXArray, hidden: MLXArray, cache: [KVCache],
         prefill: PrefillParameters, sampler: any LogitSampler
     ) throws -> MLXArray {
         let count = tokens.dim(1)
         let step = prefill.chunkLength(forChunking: count) ?? count
         let tail = (count - 1) % step + 1
         let processed = try prefill.forEachChunk(total: count, reserving: tail) { range in
-            _ = advancePrediction(
-                tokens[0..., range], hidden: hidden[0..., range, 0...], cache: cache)
+            _ = head(
+                embed(tokens[0..., range]), hidden: hidden[0..., range, 0...],
+                cache: cache.first as? CacheList)
             asyncEval(cache)
         }
         try Task.checkCancellation()
         return predict(
-            tokens[0..., processed...], hidden: hidden[0..., processed..., 0...],
+            head, tokens: tokens[0..., processed...], hidden: hidden[0..., processed..., 0...],
             cache: cache, sampler: sampler)
     }
 

@@ -1,11 +1,10 @@
 import Foundation
 import MLX
 import MLXLLM
-import MLXLMCommon
 import MLXNN
 import Testing
 
-@testable import MLXNemoChonk
+@testable import MLXLMCommon
 
 struct NemoChonkTests {
     static let configJSON = NemoChonkReferenceValues.configuration
@@ -348,35 +347,6 @@ struct NemoChonkTests {
     }
 
     @Test(
-        "Tensor Ops attention matches a causal mask with different keys per query",
-        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
-    func tensorAttention() throws {
-        let indices = MLXArray(
-            (0 ..< 7).flatMap { i in
-                (0 ..< 64).map { j in Int32((j * 17 + i) % 128) }
-            }
-        ).reshaped(1, 1, 7, 64)
-        let mask = putAlong(
-            MLXArray.zeros([1, 1, 7, 134], dtype: .bool), indices,
-            values: MLXArray(true), axis: -1)
-        for dtype in [DType.float16, .bfloat16] {
-            let q = MLXRandom.normal([1, 16, 7, 256], key: MLXRandom.key(1)).asType(dtype)
-            let k = MLXRandom.normal([1, 1, 134, 256], key: MLXRandom.key(2)).asType(dtype)
-            let v = MLXRandom.normal([1, 1, 134, 256], key: MLXRandom.key(3)).asType(dtype)
-            let actual = try #require(
-                nemoSparseAttention(
-                    queries: q, keys: k, values: v, indices: indices, scale: 0.0625))
-            let expected = MLXFast.scaledDotProductAttention(
-                queries: q, keys: k, values: v, scale: 0.0625, mask: .array(mask))
-            #expect(abs(actual - expected).max().item(Float.self) < 0.015)
-            #expect(
-                nemoSparseAttention(
-                    queries: q, keys: k, values: v, indices: indices[.ellipsis, ..<63],
-                    scale: 0.0625) == nil)
-        }
-    }
-
-    @Test(
         "Tensor Ops prefill preserves causal selection across a cached prefix",
         .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
     func tensorPrefill() throws {
@@ -494,8 +464,10 @@ struct NemoChonkTests {
         let cache = try model.newCache(parameters: nil)
         let list = try #require(cache[1] as? CacheList)
         let index = list[1]
-        let old = try type(of: index).restore(
+        var old = try type(of: index).restore(
             state: [MLXArray.zeros([1, 1, 2, 32])], metaState: [""])
+        #expect(old.metaState == index.metaState)
+        old.metaState = ["16"]
         #expect(old.metaState == index.metaState)
         #expect(throws: (any Error).self) {
             try type(of: index).restore(

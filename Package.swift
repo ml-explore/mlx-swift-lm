@@ -84,7 +84,6 @@ let package = Package(
         .target(
             name: "MLXLLM",
             dependencies: [
-                "MLXNemoChonk",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
@@ -98,7 +97,6 @@ let package = Package(
         .target(
             name: "MLXVLM",
             dependencies: [
-                "MLXNemoChonk",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
@@ -109,15 +107,6 @@ let package = Package(
                 "README.md"
             ],
             resources: [.copy("NOTICE_MLXVLM.md")]
-        ),
-        .target(
-            name: "MLXNemoChonk",
-            dependencies: [
-                "MLXLMCommon",
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-            ],
-            path: "Libraries/MLXNemoChonk"
         ),
         .target(
             name: "MLXLMCommon",
@@ -202,7 +191,6 @@ let package = Package(
         .testTarget(
             name: "MLXLMTests",
             dependencies: [
-                "MLXNemoChonk",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),

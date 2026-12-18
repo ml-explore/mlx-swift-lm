@@ -407,7 +407,8 @@ struct NemoChonkVisionTests {
         let url = directory.appendingPathComponent("model.safetensors")
         try MLX.save(arrays: full, url: url)
         try loadWeights(modelDirectory: directory, model: model)
-        #expect(nemoChonkDrafter(for: model) != nil)
+        let original = try #require(nemoChonkDrafter(for: model))
+        try original.validateCompatibility(with: model)
 
         try MLX.save(arrays: stripped, url: url)
         try loadWeights(modelDirectory: directory, model: model)
@@ -415,12 +416,17 @@ struct NemoChonkVisionTests {
 
         try MLX.save(arrays: full, url: url)
         try loadWeights(modelDirectory: directory, model: model)
-        #expect(nemoChonkDrafter(for: model) != nil)
+        let replacement = try #require(nemoChonkDrafter(for: model))
+        try replacement.validateCompatibility(with: model)
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try original.validateCompatibility(with: model)
+        }
     }
 
     @Test func headRequiresMatchingTarget() throws {
-        let plain = try NemoChonkVLM(data: Self.config)
+        let plain: any LanguageModel = try NemoChonkVLM(data: Self.config)
         #expect(nemoChonkDrafter(for: plain) == nil)
+        #expect(!(plain is any StatefulMTPDrafterModel))
         let model = try predictionModel()
         let head = try #require(nemoChonkDrafter(for: model))
         try head.validateCompatibility(with: model)

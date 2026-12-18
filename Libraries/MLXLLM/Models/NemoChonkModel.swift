@@ -2,10 +2,9 @@
 
 import Foundation
 import MLXLMCommon
-import MLXNemoChonk
 
-public typealias NemoChonkConfiguration = MLXNemoChonk.NemoChonkConfiguration
-public typealias NemoChonkModel = MLXNemoChonk.NemoChonkModel
+public typealias NemoChonkConfiguration = MLXLMCommon.NemoChonkConfiguration
+public typealias NemoChonkModel = MLXLMCommon.NemoChonkModel
 
 extension NemoChonkModel: LLMModel, LLMInputMediaPolicyProviding {
     var requiresTextOnlyInput: Bool { true }

@@ -1,7 +1,6 @@
 import Foundation
 import MLX
 import MLXLMCommon
-import MLXNemoChonk
 
 /// The MLX Community exports count blocks, while the text model counts sublayers.
 struct NemoChonkCheckpoint {
