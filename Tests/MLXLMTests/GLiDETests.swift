@@ -29,6 +29,18 @@ struct GLiDETests {
         let data = try String(contentsOf: file, encoding: .utf8)
         try Data(data.replacingOccurrences(of: "last", with: "cls").utf8).write(to: file)
         #expect(try !factory.supports(dir))
+        // A present but malformed sidecar is an error, not an unsupported model.
+        try Data(#"{"format_version": 1,"#.utf8).write(to: file)
+        #expect {
+            try factory.supports(dir)
+        } throws: { error in
+            if case ModelFactoryError.configurationDecodingError(
+                "decision_config.json", _, _) = error
+            {
+                return true
+            }
+            return false
+        }
     }
 
     @Test func truncationPreservesAnswerCue() {

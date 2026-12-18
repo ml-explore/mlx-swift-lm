@@ -88,7 +88,8 @@ public final class DecisionModelFactory: Sendable {
     ///
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
-    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed.
+    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
+    ///   ModernBERT `decision_config.json` is present but malformed.
     public func supports(_ directory: URL) throws -> Bool {
         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
     }
@@ -183,15 +184,10 @@ public final class DecisionModelFactory: Sendable {
         -> DecisionDescriptor
     {
         let url = resolved.modelDirectory.appending(component: "config.json")
+        var descriptor: DecisionDescriptor
         do {
-            var descriptor = try JSONDecoder.json5().decode(
+            descriptor = try JSONDecoder.json5().decode(
                 DecisionDescriptor.self, from: Data(contentsOf: url))
-            if descriptor.modelType == "modernbert" {
-                let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
-                descriptor.glide = try? JSONDecoder().decode(
-                    GLiDEConfiguration.self, from: Data(contentsOf: sidecar))
-            }
-            return descriptor
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 url.lastPathComponent, resolved.name, error)
@@ -199,6 +195,20 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if descriptor.modelType == "modernbert" {
+            let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
+            // Optional: a ModernBERT checkpoint without it is not a GLiDE decision model.
+            if let data = try? Data(contentsOf: sidecar) {
+                do {
+                    descriptor.glide = try JSONDecoder().decode(
+                        GLiDEConfiguration.self, from: data)
+                } catch let error as DecodingError {
+                    throw ModelFactoryError.configurationDecodingError(
+                        sidecar.lastPathComponent, resolved.name, error)
+                }
+            }
+        }
+        return descriptor
     }
 }
 
