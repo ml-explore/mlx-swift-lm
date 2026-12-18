@@ -254,11 +254,19 @@ public final class ChatSession {
                     preamble: preamble.map(copy), turn: turn.map(copy), step: step.map(copy))
             }
 
-            /// The longest checkpoint that `tokens` starts with.
+            /// Move the turn checkpoint only when a later fork saves at least as many
+            /// tokens as an earlier fork would have to replay from the preamble.
+            func shouldCheckpointAppend(_ count: Int, promptLength: Int) -> Bool {
+                guard count >= PrefillParameters.defaultStepSize else { return false }
+                guard let turn else { return true }
+                let replay = turn.tokens.count - (preamble?.tokens.count ?? 0)
+                return promptLength - turn.tokens.count >= replay
+            }
+
+            /// The longest checkpoint that `tokens` starts with and leaves a token to sample from.
             func longest(prefixing tokens: [Int]) -> Checkpoint? {
-                all.filter { tokens.starts(with: $0.tokens) }.max {
-                    $0.tokens.count < $1.tokens.count
-                }
+                all.filter { $0.tokens.count < tokens.count && tokens.starts(with: $0.tokens) }
+                    .max { $0.tokens.count < $1.tokens.count }
             }
 
             /// The checkpoint matching `length` that `tokens` starts with.
@@ -1661,6 +1669,7 @@ public final class ChatSession {
                         // the role of the message whose reply follows that checkpoint.
                         var checkpointPosition: Int?
                         var checkpointAnswers = Chat.Message.Role.user
+                        var checkpointBeforeRemainder = false
                         // Where it pauses after the instructions and the tools, in `input`.
                         var preambleCheckpointPosition: Int?
                         pendingMessages.removeAll()
@@ -2021,16 +2030,19 @@ public final class ChatSession {
                                 && draftKVCache == nil && input.text.mask == nil
                                 && needsCheckpoint
 
-                            // A user turn keeps its checkpoint until a prompt rewrites the turn.
-                            // Every tool step moves the step checkpoint, because the next step
-                            // rewrites the call this one makes. Both sit before prefilled
-                            // reasoning and the final prompt token.
-                            if let answering = templateMessages.last?.role,
-                                answering == .tool
-                                    || (answering == .user
-                                        && (!decision.reusesCachedPrefix || decision.rewinds)),
-                                canCheckpoint
+                            // A fork past a long append, or one that sends it again, resumes
+                            // before its last token. The prefill already stops there.
+                            if canCheckpoint, templateMessages.last?.role == .user,
+                                decision.reusesCachedPrefix, !decision.rewinds
                             {
+                                checkpointBeforeRemainder = currentConversation.checkpoints
+                                    .shouldCheckpointAppend(
+                                        input.text.cacheSequenceLength,
+                                        promptLength: currentConversation.cachedTokens.count)
+                            } else if canCheckpoint, let answering = templateMessages.last?.role,
+                                answering == .user || answering == .tool
+                            {
+                                // A rewrite can drop prefilled reasoning or change a tool call.
                                 let prefilledReasoning = modelConfiguration.reasoningConfig?
                                     .prefilledBlock(
                                         endingPrompt: promptTokenIds, tokenizer: tokenizer)
@@ -2134,7 +2146,8 @@ public final class ChatSession {
                                 state: lmState,
                                 parameters: generateParameters, components: components,
                                 checkpointsAt: [preambleCheckpointPosition, checkpointPosition]
-                                    .compactMap { $0 })
+                                    .compactMap { $0 },
+                                checkpointsBeforeRemainder: checkpointBeforeRemainder)
                             lmState = iterator.state
                             if let tokens = conversation?.cachedTokens {
                                 let preambleLength = preambleCheckpointPosition.map {
