@@ -156,11 +156,17 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
         guard ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1), ids.size > 0 else {
             throw VLMError.processing("Expected a single nonempty Mistral 5 prompt.")
         }
+        guard cache.count == kvHeads.count else {
+            throw VLMError.processing("Mistral 5 requires one cache per layer.")
+        }
+        guard input.text.masksNothing else {
+            throw VLMError.processing("Mistral 5 requires an unpadded prompt.")
+        }
         let emit = state?[mtpEmitFlagKey] == true
         let tokens = ids.reshaped(1, -1)
         let shortText = input.image == nil && ids.size <= prefill.resolvedStepSize()
         if shortText && !emit {
-            return .tokens(.init(tokens: ids.reshaped(-1)))
+            return .tokens(.init(tokens: ids.reshaped(-1), mask: input.text.mask?.reshaped(-1)))
         }
         let imageEmbeddings = try input.image.map { image in
             let embeddings = language.embed(tokens)

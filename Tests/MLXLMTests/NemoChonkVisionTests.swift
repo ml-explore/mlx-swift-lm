@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 import os
 
@@ -91,6 +92,72 @@ struct NemoChonkVisionTests {
         #expect(throws: ModelFactoryError.self) { try checkpoint.prepare(.init(weights: weights)) }
     }
 
+    @Test func pixtralMatchesPython() throws {
+        let config = try JSONDecoder().decode(
+            PixtralVisionConfiguration.self,
+            from: Data(
+                """
+                {"model_type":"pixtral","num_hidden_layers":1,"hidden_size":8,
+                 "intermediate_size":16,"num_attention_heads":2,"patch_size":14,"image_size":112}
+                """.utf8))
+        let tower = PixtralVision.PixtralVisionModelInner(config)
+        var weights = [String: MLXArray]()
+        let parameters = tower.parameters().flattened().sorted { $0.0 < $1.0 }
+        for (i, (name, param)) in parameters.enumerated() {
+            let key = MLXRandom.key(UInt64(i))
+            let w = MLXRandom.uniform(-0.125 ..< 0.125, param.shape, key: key)
+            weights[name] = param.ndim == 1 ? w + 1 : w
+        }
+        try tower.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+
+        // tools/nemochonk-vision-reference.py uses both orientations to check the two RoPE axes.
+        let expected: [[Float]] = [
+            [
+                -0.26234406, -1.671611, -0.10233329, -1.6216424,
+                0.089359403, -0.24187596, 0.46602741, 1.678198,
+                1.7758704, -0.46751934, -0.09376578, 1.8211899,
+                -0.91979921, -0.29912874, 0.33259517, -1.0163429,
+                0.57537401, 0.7747643, -0.044146486, -0.28898177,
+                -0.58934087, -0.0044316524, -2.1151795, 1.2455934,
+                -0.71451336, -0.43498254, 1.0713948, 0.73881567,
+                -0.61497855, -2.3527184, 0.0037134094, -0.98972577,
+                -1.2777674, -0.9267413, 0.59027123, -0.21259822,
+                0.77986705, 1.2784903, 1.4011457, -0.92650169,
+                1.1818221, 1.879198, -0.029878136, 0.52270162,
+                -0.46737686, -0.5473845, 0.42410553, 1.5057167,
+                0.49437442, -0.71929377, 0.47901395, 0.99782842,
+                -0.070446722, 2.5146189, 0.026341099, -1.1572967,
+                0.31707281, -0.11094529, -0.65986568, 0.87141764,
+                -0.48695782, -0.59409428, -0.76445419, 2.5734572,
+            ],
+            [
+                0.5551185, -0.45268962, 2.3408048, -0.32232764,
+                -0.80439049, 0.73927933, 0.27416357, 0.49496436,
+                1.2981389, -0.91879958, 0.44974256, -1.3538332,
+                -0.54321176, 0.63873523, 0.60673034, 1.7592182,
+                -0.43436721, -0.66154969, -2.2054312, -0.88950068,
+                -0.38190797, -0.53315866, -0.82342917, -0.52599198,
+                -0.80634755, 0.41023579, 0.37165359, -0.11885793,
+                2.2592258, 0.50896549, 0.62534326, -0.46066487,
+                1.029261, -1.8234342, 0.14020696, 0.47164613,
+                -1.0700879, -0.68352306, 0.61358511, 1.0274785,
+                0.92077488, 0.57682741, 0.50896668, -1.7914717,
+                0.64807898, -1.2466323, -0.26990727, 1.5694491,
+                0.62439072, -1.2633042, 0.82277048, -1.5278177,
+                -0.99101108, -0.20202892, -1.139346, 0.74771392,
+                -2.1260724, 1.0444505, 1.3738278, 0.14003956,
+                -0.20931925, 0.62109286, 0.081164792, -0.039136738,
+            ],
+        ]
+        for (i, (height, width)) in [(28, 56), (56, 28)].enumerated() {
+            let pixels = MLXRandom.uniform(-1 ..< 1, [1, height, width, 3], key: MLXRandom.key(42))
+            let features = tower(pixels, singleImage: true).0
+            try #require(features.shape == [1, 8, 8])
+            let error = abs(features.reshaped(-1) - MLXArray(expected[i])).max().item(Float.self)
+            #expect(error < 1e-5, "\(height) x \(width)")
+        }
+    }
+
     @Test func imagePrefill() throws {
         let model = try withRandomState(MLXRandom.RandomState(seed: 2)) {
             try NemoChonkVLM(data: Self.config)
@@ -117,9 +184,46 @@ struct NemoChonkVisionTests {
         #expect(throws: VLMError.self) { try run(64, MLXArray.zeros([28 * 28, 3])) }
     }
 
+    @Test func directForwardIgnoresIncompleteCaches() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let tokens = MLXArray([1, 2, 3]).reshaped(1, -1)
+        let expected = model(tokens, cache: nil)
+        var cache = try model.newCache(parameters: nil)
+        cache.removeLast()
+        for incomplete in [[], cache] {
+            let logits = model(tokens, cache: incomplete)
+            #expect(allClose(logits, expected).item(Bool.self))
+            #expect(incomplete.allSatisfy { $0.state.isEmpty })
+        }
+    }
+
+    @Test func rejectsIncompletePromptCache() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+        var cache = try model.newCache(parameters: nil)
+        cache.removeLast()
+        for incomplete in [[], cache] {
+            #expect(throws: VLMError.self) {
+                try model.prepare(prompt, cache: incomplete, state: nil, prefill: .init())
+            }
+        }
+    }
+
+    @Test(arguments: [2, 64])
+    func rejectsPaddingBeforePrefill(step: Int) throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let cache = try model.newCache(parameters: nil)
+        let prompt = LMInput(tokens: MLXArray([0, 1, 2]), mask: MLXArray([0, 1, 1]))
+        #expect(throws: VLMError.self) {
+            try model.prepare(prompt, cache: cache, state: nil, prefill: .init(stepSize: step))
+        }
+        #expect(cache.allSatisfy { $0.offset == 0 })
+    }
+
     @Test func textOnlyPromptHasOneBatchAxis() throws {
         let model = try NemoChonkVLM(data: Self.config)
-        let prompt = LMInput(tokens: MLXArray([1, 2, 3]).reshaped(1, -1))
+        let prompt = LMInput(
+            tokens: MLXArray([1, 2, 3]).reshaped(1, -1), mask: MLXArray.ones([1, 3]))
         let result = try model.prepare(
             prompt, cache: try model.newCache(parameters: nil), state: nil,
             prefill: .init(stepSize: 64))
@@ -128,6 +232,7 @@ struct NemoChonkVisionTests {
             return
         }
         #expect(text.tokens.shape == [3])
+        #expect(text.mask?.shape == [3])
     }
 
     @Test(arguments: [false, true])

@@ -1059,9 +1059,10 @@ private final class NemoChonkModelInner: Module {
     }
 
     func forward(_ embeddings: MLXArray, cache: [KVCache]?, checkpoint: Bool = false) -> MLXArray {
+        let layerCaches = cache?.count == layers.count ? cache : nil
         var streams = expandedDimensions(embeddings, axis: 2)
         for (i, layer) in layers.enumerated() {
-            streams = layer(streams, cache: cache?[i], checkpoint: checkpoint)
+            streams = layer(streams, cache: layerCaches?[i], checkpoint: checkpoint)
         }
         return readNorm(streams, headReadWeight, norm)
     }
