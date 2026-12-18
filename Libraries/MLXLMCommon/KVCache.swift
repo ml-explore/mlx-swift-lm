@@ -3139,7 +3139,8 @@ package func rewindSpeculativePromptCache(
     guard numTokens > 0,
         cache.allSatisfy({ entry in
             if entry.isTrimmable {
-                return entry.offset >= numTokens
+                // A cache list tracks the available history in its children.
+                return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
             // A recurrent checkpoint records one atomic verify step. Models

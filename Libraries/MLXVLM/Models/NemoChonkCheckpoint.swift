@@ -5,6 +5,7 @@ import MLXLMCommon
 
 /// The MLX Community exports count blocks, while the text model counts sublayers.
 struct NemoChonkCheckpoint {
+    let supportsMTP: Bool
     let language: NemoChonkConfiguration
     let hiddenSize: Int
     let epsilon: Float
@@ -39,6 +40,21 @@ struct NemoChonkCheckpoint {
         else {
             throw ModelFactoryError.invalidConfiguration(
                 "Unsupported Mistral 5 Nano text configuration.")
+        }
+        if let mtp = text["mtp_config"] as? [String: Any], let dsa = mtp["dsa"] as? [String: Any] {
+            supportsMTP =
+                mtp["n_layers"] as? Int == 1 && (mtp["depth"] as? Int ?? 0) > 0
+                && mtp["target_activation_layers"] as? String == "-1"
+                && mtp["norm_strategy"] as? String == "megatron"
+                && mtp["shortcut_moe"] as? Bool == true && mtp["is_moe"] as? Bool == true
+                && mtp["nope"] as? String == "nope"
+                && (dsa["rope_head_dim"] as? Int ?? 0) == 0
+                && dsa["topk"] as? Int == text["index_topk"] as? Int
+                && dsa["n_heads"] as? Int == text["index_n_heads"] as? Int
+                && dsa["head_dim"] as? Int == text["index_head_dim"] as? Int
+                && dsa["norm_eps"] as? Double == text["indexer_norm_eps"] as? Double
+        } else {
+            supportsMTP = false
         }
         self.heads = heads
         reflections = count
@@ -100,7 +116,7 @@ struct NemoChonkCheckpoint {
 
     func prepare(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try source.mapNames { name in
-            if name.hasPrefix("language_model.mtp.") { return nil }
+            if !supportsMTP && name.hasPrefix("language_model.mtp.") { return nil }
             var key = name
             if let range = key.range(of: ".self_attn."),
                 recurrent.contains(String(key[..<range.upperBound].dropLast()))

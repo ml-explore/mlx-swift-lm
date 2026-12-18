@@ -84,6 +84,7 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "language_model") private var language: NemoChonkModel
     private let config: NanoVision
     private let checkpoint: NemoChonkCheckpoint
+    fileprivate var hasPredictionHead: Bool { language.hasPredictionHead }
 
     init(data: Data) throws {
         let config = try NanoVision.load(data)
@@ -92,16 +93,29 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
         self.checkpoint = checkpoint
         _vision.wrappedValue = PixtralVision.PixtralVisionModelInner(config.visionConfig)
         _projector.wrappedValue = NanoProjector(config.visionConfig.hiddenSize, text: checkpoint)
-        _language.wrappedValue = NemoChonkModel(checkpoint.language)
+        _language.wrappedValue = NemoChonkModel(
+            checkpoint.language, withMTP: checkpoint.supportsMTP)
     }
 
     var loraLayers: [Module] { language.loraLayers }
     var kvHeads: [Int] { language.kvHeads }
     var kvCacheStart: KVCacheStart { .deferred }
-    var excludedCheckpointNamespaces: [String] { ["language_model.mtp"] }
+    var excludedCheckpointNamespaces: [String] {
+        checkpoint.supportsMTP ? [] : ["language_model.mtp"]
+    }
 
     func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
-        try checkpoint.prepare(source)
+        // Some exports keep mtp_config after removing the entire prediction head.
+        // Leave partial heads to the loader's strict weight validation.
+        if hasPredictionHead,
+            !source.weights.keys.contains(where: { $0.hasPrefix("language_model.mtp.") })
+        {
+            try update(
+                modules: ModuleChildren(values: [
+                    "language_model": .value(NemoChonkModel(checkpoint.language))
+                ]), verify: [])
+        }
+        return try checkpoint.prepare(source)
     }
 
     func prepare() throws { try language.prepare() }
@@ -120,11 +134,53 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
         guard ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1), ids.size > 0 else {
             throw VLMError.processing("Expected a single nonempty Mistral 5 prompt.")
         }
-        guard let image = input.image else {
+        let emit = state?[mtpEmitFlagKey] == true
+        if input.image == nil && !emit {
             return try language.prepare(
-                LMInput(tokens: ids.reshaped(-1)), cache: cache, state: state,
-                prefill: prefill)
+                LMInput(tokens: ids.reshaped(-1)), cache: cache, state: state, prefill: prefill)
         }
+        let embeddings = language.embed(ids.reshaped(1, -1))
+        if let image = input.image { try insert(image, into: embeddings, ids: ids) }
+        var rows = [MLXArray]()
+        let processed = try prefill.forEachChunk(total: ids.size) { range in
+            let hidden = language.hidden(embeddings[0..., range, 0...], cache: cache)
+            if emit {
+                rows.append(hidden)
+                asyncEval(hidden)
+            }
+            asyncEval(cache)
+        }
+        if processed > 0 { eval(cache) }
+        let last = language.hidden(embeddings[0..., processed..., 0...], cache: cache)
+        prefill.progress?(ids.size, ids.size)
+        var output = LMOutput.State()
+        if emit {
+            output[mtpLastHiddenStatesKey] =
+                rows.isEmpty ? last : concatenated(rows + [last], axis: 1)
+            output[mtpSharedKVSourceIndicesKey] = [:]
+        }
+        return .logits(
+            .init(logits: language.logits(last[0..., (-1)..., 0...]), state: emit ? output : nil))
+    }
+
+    func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        guard state?[mtpEmitFlagKey] == true else {
+            return .init(logits: language(input.tokens, cache: cache))
+        }
+        let hidden = language.hidden(
+            language.embed(input.tokens), cache: cache,
+            checkpoint: state?[mtpCacheCheckpointIndexKey] == 1)
+        var output = LMOutput.State()
+        output[mtpLastHiddenStatesKey] = hidden
+        output[mtpSharedKVSourceIndicesKey] = [:]
+        return .init(logits: language.logits(hidden), state: output)
+    }
+
+    private func insert(_ image: LMInput.ProcessedImage, into embeddings: MLXArray, ids: MLXArray)
+        throws
+    {
         guard let frames = image.frames, !frames.isEmpty, image.pixels.ndim == 2,
             image.pixels.dim(1) == 3
         else { throw VLMError.processing("Expected one prompt and RGB image frames.") }
@@ -151,17 +207,87 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
         else {
             throw VLMError.processing("Image features and prompt placeholders do not match.")
         }
-        let embeddings = language.embed(ids.reshaped(1, -1))
         embeddings[0, MLXArray(positions), 0...] = concatenated(features, axis: 0).asType(
             embeddings.dtype)
-        let processed = try prefill.forEachChunk(total: ids.size) { range in
-            _ = language.prefill(embeddings[0..., range, 0...], cache: cache)
-            asyncEval(cache)
+    }
+}
+
+/// Returns the prediction head only for compatible Mistral 5 Nano checkpoints.
+public func nemoChonkDrafter(for model: any LanguageModel) -> (any StatefulMTPDrafterModel)? {
+    guard let nano = model as? NemoChonkVLM, nano.hasPredictionHead else { return nil }
+    return nano
+}
+
+extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
+    MTPChunkedPromptPrefillModel
+{
+    var maximumBlockSize: Int? { 2 }
+    var maximumNativeTargetCacheRewind: Int { 1 }
+    var requiresSharedTargetKV: Bool { false }
+    var requiresPromptPrefill: Bool { true }
+
+    func validateCompatibility(with target: any LanguageModel) throws {
+        guard target === self, hasPredictionHead else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Mistral 5 Nano", expected: "the same model with MTP weights",
+                actual: String(describing: type(of: target)))
         }
-        if processed > 0 { eval(cache) }
-        let logits = language.prefill(embeddings[0..., processed..., 0...], cache: cache)
-        prefill.progress?(ids.size, ids.size)
-        return .logits(.init(logits: logits))
+    }
+
+    func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: language.draftCache())
+    }
+
+    func prepareDrafterState(
+        target: any LanguageModel, promptTokens: MLXArray, targetHidden: MLXArray,
+        firstBonus: MLXArray, positionDeltas: MLXArray?, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) {
+        // Pair each target output with its successor, including the first sampled token.
+        let ids = normalizedMTPTokenBatch(promptTokens)
+        let shifted = concatenated([ids[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
+        state.seedToken = language.predict(
+            shifted, hidden: targetHidden, cache: state.cache, sampler: sampler)
+        state.nextPosition = shifted.dim(1)
+    }
+
+    func draftBlock(
+        target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?, queryOffset: Int,
+        blockSize: Int, sampler: any LogitSampler
+    ) -> MLXArray {
+        language.predict(
+            normalizedMTPColumn(lastToken), hidden: lastHidden, cache: language.draftCache(),
+            sampler: sampler)
+    }
+
+    func draftBlock(
+        target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?, queryOffset: Int,
+        blockSize: Int, state: inout MTPDrafterState, sampler: any LogitSampler
+    ) -> MLXArray {
+        if let seed = state.seedToken {
+            state.seedToken = nil
+            return seed
+        }
+        state.nextPosition += 1
+        return language.predict(
+            normalizedMTPColumn(lastToken), hidden: lastHidden, cache: state.cache, sampler: sampler
+        )
+    }
+
+    func commitDrafterState(
+        target: any LanguageModel, targetHidden: MLXArray, draftTokens: MLXArray,
+        acceptedCount: Int, finalToken: MLXArray, positionDeltas: MLXArray?,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) {
+        // The head advances only over committed tokens, so its cache never needs a rewind.
+        let final = normalizedMTPColumn(finalToken)
+        let tokens = acceptedCount == 0 ? final : concatenated([draftTokens, final], axis: 1)
+        state.seedToken = language.predict(
+            tokens, hidden: targetHidden[0..., 0 ... acceptedCount, 0...],
+            cache: state.cache, sampler: sampler)
+        state.nextPosition += tokens.dim(1)
     }
 }
 

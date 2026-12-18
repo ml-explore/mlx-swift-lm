@@ -592,5 +592,8 @@ vision component after it loads.
 Use VLMModelFactory with the MLX Community NemoChonk Nano oQ3e or oQ4e
 checkpoint (model type `mistral_large5`). The processor expands each image
 in place, and the model combines Pixtral features with the text embeddings.
-The loader skips the optional MTP weights. The original consolidated Mistral
-files and Flash use different layouts.
+For checkpoints with a compatible prediction head, pass the result of
+`nemoChonkDrafter(for:)` to `MTPSpeculativeTokenIterator` with the same model
+as the target and `blockSize: 2`. This proposes one token per round. The helper
+returns `nil` for checkpoints without the head. The original consolidated
+Mistral files and Flash use different layouts.

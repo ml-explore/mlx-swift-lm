@@ -122,4 +122,95 @@ struct NemoChonkVisionTests {
         }
         #expect(text.tokens.shape == [3])
     }
+
+    private func predictionModel() throws -> NemoChonkVLM {
+        let raw = String(decoding: Self.config, as: UTF8.self)
+        let text = raw.replacingOccurrences(
+            of: #""text_config":{"#,
+            with: """
+                "text_config":{"mtp_config":{"depth":3,"n_layers":1,"shortcut_moe":true,
+                 "is_moe":true,"nope":"nope","target_activation_layers":"-1","norm_strategy":"megatron",
+                 "dsa":{"topk":4,"head_dim":32,"n_heads":2,"norm_eps":0.000001}},
+                """)
+        return try withRandomState(MLXRandom.RandomState(seed: 42)) {
+            try NemoChonkVLM(data: Data(text.utf8))
+        }
+    }
+
+    @Test func strippedCheckpointLoadsWithoutPredictionHead() throws {
+        let model = try predictionModel()
+        let weights = Dictionary(
+            uniqueKeysWithValues: model.parameters().flattened().filter {
+                !$0.0.hasPrefix("language_model.mtp.")
+            })
+        _ = try model.prepareCheckpoint(ModelCheckpoint(weights: weights))
+        try model.update(parameters: .unflattened(weights), verify: .all)
+        #expect(nemoChonkDrafter(for: model) == nil)
+    }
+
+    @Test func headRequiresMatchingTarget() throws {
+        let plain = try NemoChonkVLM(data: Self.config)
+        #expect(nemoChonkDrafter(for: plain) == nil)
+        let model = try predictionModel()
+        let head = try #require(nemoChonkDrafter(for: model))
+        try head.validateCompatibility(with: model)
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try head.validateCompatibility(with: plain)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func predictionMatchesGreedy(accept: Bool) throws {
+        let model = try predictionModel()
+        let head = try #require(nemoChonkDrafter(for: model))
+        // A zero output gives token zero. Force agreement or make only the head propose zero.
+        let key = accept ? "language_model.lm_head.weight" : "language_model.mtp.norm.weight"
+        let weight = try #require(model.parameters().flattened().first { $0.0 == key }?.1)
+        weight[0...] = MLXArray.zeros(weight.shape)
+        let input = LMInput(
+            text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
+            image: .init(pixels: MLXArray.ones([28 * 56, 3]), frames: [THW(1, 28, 56)]))
+        var parameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        parameters.prefill = .init(stepSize: 2)
+        var plain = try TokenIterator(input: input, model: model, parameters: parameters)
+        var mtp = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: model, drafter: head, parameters: parameters, blockSize: 2)
+        for _ in 0 ..< 12 {
+            let next = plain.next()
+            let expected = try #require(next)
+            #expect(mtp.next() == expected)
+        }
+        #expect(mtp.next() == nil)
+        #expect(mtp.passthroughReason == nil)
+        #expect(mtp.proposedCount > 0)
+        if accept {
+            #expect(mtp.proposedCount == mtp.acceptedCount)
+        } else {
+            #expect(mtp.proposedCount > mtp.acceptedCount)
+        }
+    }
+
+    @Test func rejectionRestoresConvolutionAndRecurrence() throws {
+        let model = try predictionModel()
+        let plain = try model.newCache(parameters: nil)
+        let verified = try model.newCache(parameters: nil)
+        let prompt = MLXArray([1, 2, 3, 4, 5]).reshaped(1, -1)
+        _ = model(prompt, cache: plain)
+        _ = model(prompt, cache: verified)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpCacheCheckpointIndexKey] = 1
+        for token in 6 ... 9 {
+            _ = model(MLXArray([token]).reshaped(1, 1), cache: plain)
+            let pair = LMInput.Text(tokens: MLXArray([token, 42]).reshaped(1, 2))
+            _ = model(pair, cache: verified, state: state)
+            let count = rewindSpeculativePromptCache(verified, numTokens: 1)
+            #expect(count == 1)
+            #expect(verified[0].state.count == 2)
+            for (a, b) in zip(plain[0].state, verified[0].state) {
+                #expect(abs(a - b).max().item(Float.self) < 1e-5)
+            }
+            #expect(verified[1].state.map { $0.shape } == plain[1].state.map { $0.shape })
+        }
+    }
 }
