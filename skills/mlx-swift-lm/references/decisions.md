@@ -33,12 +33,13 @@ full reference, with the precision notes.
 | `LiquidAI/d1-3B-MLX-4bit` | text, JSON, images | 2.4 GB |
 | `LiquidAI/d1-omni-600M` (float32) | text, JSON, images or audio | 2.3 GB |
 | `LiquidAI/d1-omni-600M-MLX-8bit` | text, JSON, images or audio | 0.7 GB |
+| `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
 
 - On an iPhone, use `LiquidAI/d1-3B-MLX-4bit`: the bfloat16 d1-3B does not fit in an app's
   memory. d1-omni-600M runs in float32 or 8-bit.
 - LiquidAI also publishes `d1-3B-MLX-8bit`, `d1-3B-MLX-fp16` and `d1-omni-600M-MLX-fp16`.
   Avoid 4-bit d1-omni conversions: they change many answers.
-- The factory routes by `config.json`, so any `mlx_vlm.convert` conversion loads.
+- For d1 the factory routes by `config.json`, so any `mlx_vlm.convert` conversion loads.
   `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model.
 
 ## Loading
@@ -61,8 +62,9 @@ let readsAudio = decider.capabilities.media.contains(.audio)  // false for d1-3B
 ```
 
 `loadContainer(from: directoryURL, using:)` loads a model directory that is already on disk.
-`try DecisionModelFactory.shared.supports(directoryURL)` reads only `config.json` and tells
-whether that directory holds a decision checkpoint the factory loads.
+`try DecisionModelFactory.shared.supports(directoryURL)` checks `config.json`, and for
+ModernBERT also `decision_config.json`, to tell whether that directory holds a decision
+checkpoint the factory loads.
 
 ## Asking Questions
 
@@ -89,8 +91,8 @@ if case .choice(let team) = response["team"]?.value {
 ```
 
 - Answers keep the order of the `questions:` literal. Names must be unique.
-- Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels,
-  lowest first.
+- Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels
+  for d1, or 2 to 255 for GLiDE, lowest first.
 - To build questions at run time, pass `DecisionRequest(state:questions:images:audio:)` with an
   array of `DecisionRequest.NamedQuestion` to `predict(_:options:)`.
 

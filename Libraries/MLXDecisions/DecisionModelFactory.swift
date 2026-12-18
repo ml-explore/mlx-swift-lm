@@ -83,9 +83,8 @@ public final class DecisionModelFactory: Sendable {
 
     /// Whether `directory` holds a decision checkpoint this factory loads.
     ///
-    /// Reads only `config.json` and routes it as `loadContainer(from:using:)` does. A `true`
-    /// result does not promise that loading succeeds: weights and the tokenizer are read
-    /// later.
+    /// Reads `config.json` and, for ModernBERT, `decision_config.json` to select a model.
+    /// Loading also requires compatible weights and a tokenizer.
     ///
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
@@ -101,6 +100,13 @@ public final class DecisionModelFactory: Sendable {
     ) async throws -> DecisionContainer {
         let descriptor = try loadDescriptor(resolved)
         switch descriptor.architecture {
+        case .glide:
+            guard let config = descriptor.glide else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try GLiDE(configurationData: $0, config: config) }
         case .d1:
             let (model, tokenizer) = try await loadD1(
                 resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
@@ -178,8 +184,14 @@ public final class DecisionModelFactory: Sendable {
     {
         let url = resolved.modelDirectory.appending(component: "config.json")
         do {
-            return try JSONDecoder.json5().decode(
+            var descriptor = try JSONDecoder.json5().decode(
                 DecisionDescriptor.self, from: Data(contentsOf: url))
+            if descriptor.modelType == "modernbert" {
+                let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
+                descriptor.glide = try? JSONDecoder().decode(
+                    GLiDEConfiguration.self, from: Data(contentsOf: sidecar))
+            }
+            return descriptor
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
                 url.lastPathComponent, resolved.name, error)
@@ -195,18 +207,22 @@ enum DecisionArchitecture: Sendable, Equatable {
     case d1
     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
     case d1Omni
+    case glide
 }
 
-/// The `config.json` fields that select a decision architecture.
+/// The configuration fields that select a decision architecture.
 struct DecisionDescriptor: Decodable, Sendable {
     var modelType: String
     var autoModel: String?
+    var glide: GLiDEConfiguration?
 
-    /// The architecture to load, as mlx-vlm's `get_model_and_args` routes it.
+    /// The decision architecture to load.
     var architecture: DecisionArchitecture? {
         switch modelType {
         case "lfm2_vl", "lfm2-vl":
             autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
+        case "modernbert":
+            glide?.supported == true ? .glide : nil
         case "d1_omni":
             .d1Omni
         default:
