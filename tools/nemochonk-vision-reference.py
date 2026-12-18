@@ -7,6 +7,8 @@ from mlx.utils import tree_flatten, tree_unflatten
 from mlx_vlm.models.pixtral.config import VisionConfig
 from mlx_vlm.models.pixtral.vision import PixtralVisionModel
 
+# Use IEEE float32 regardless of the GPU generation.
+mx.set_default_device(mx.cpu)
 config = VisionConfig(
     hidden_size=8, num_attention_heads=2, head_dim=4, num_hidden_layers=1,
     intermediate_size=16, patch_size=14, image_size=112,
