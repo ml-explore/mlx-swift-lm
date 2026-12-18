@@ -2008,7 +2008,7 @@ public class ArraysCache: BaseKVCache {
         cache.enumerated().compactMap { (i, v) in v != nil ? i : nil }
     }
 
-    internal var slotCount: Int { cache.count }
+    package var slotCount: Int { cache.count }
 
     /// Create attention mask based on left padding or prepared sequence lengths
     public func makeMask(N: Int) -> MLXArray? {

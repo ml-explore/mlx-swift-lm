@@ -7,12 +7,14 @@ import MLXNemoChonk
 public typealias NemoChonkConfiguration = MLXNemoChonk.NemoChonkConfiguration
 public typealias NemoChonkModel = MLXNemoChonk.NemoChonkModel
 
-extension NemoChonkModel: LLMModel {
+extension NemoChonkModel: LLMModel, LLMInputMediaPolicyProviding {
+    var requiresTextOnlyInput: Bool { true }
+
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
         guard input.image == nil, input.video == nil, input.audio == nil else {
-            throw NemoChonkTextInputError.unsupportedMedia
+            throw TextOnlyLLMInputError()
         }
         if let message = promptValidationError(input.text, cache: cache) {
             throw NemoChonkTextInputError(message: message)
@@ -21,9 +23,7 @@ extension NemoChonkModel: LLMModel {
     }
 }
 
-struct NemoChonkTextInputError: LocalizedError {
-    static let unsupportedMedia = Self(message: "The text-only NemoChonk model requires text.")
-
+private struct NemoChonkTextInputError: LocalizedError {
     let message: String
 
     var errorDescription: String? { message }

@@ -285,8 +285,8 @@ final class NemoGDP: Module {
                 join(a.beta, b.beta)
             )
         }
-        // Use the packed projection for prefill and decode.
-        if !training, x.dim(0) == 1, x.dim(1) != 2 || checkpoint,
+        // Prefill uses separate projections to preserve the quantized reduction.
+        if !training, x.dim(0) == 1, x.dim(1) == 1 || (x.dim(1) == 2 && checkpoint),
             let fused = inputProjection.fused, x.dim(1) != 2 || fused.bits == 4
         {
             let channels = conv1d.weight.dim(0)
@@ -294,14 +294,6 @@ final class NemoGDP: Module {
             let projected = projectRows(fused, x)
             if projected.dim(-1) == end {
                 let parts = split(projected, indices: [channels], axis: -1)
-                if x.dim(1) > 2, type(of: decayProj) == Linear.self,
-                    type(of: betaProj) == Linear.self,
-                    decayProj.bias == nil, betaProj.bias == nil
-                {
-                    let weights = concatenated([decayProj.weight, betaProj.weight])
-                    let factors = split(matmul(x, weights.T), indices: [gdp.nQkHeads], axis: -1)
-                    return (parts[0], parts[1], factors[0], factors[1])
-                }
                 return (parts[0], parts[1], projectRows(decayProj, x), projectRows(betaProj, x))
             }
             let parts = split(projected, indices: [channels, end, end + gdp.nQkHeads], axis: -1)
@@ -328,29 +320,6 @@ final class NemoGDP: Module {
         let input = concatenated([history, qkv], axis: 1)
         cache?[0] = input[0..., t..., 0...]
         let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
-        // Keep normalization and the recurrent state in FP32 until all reflections finish.
-        if !training, b == 1, dk == 128, dv == 64, r == 3, gdp.convKernelSize == 4,
-            input.dtype == .bfloat16, conv1d.weight.dtype == input.dtype, gate.dtype == input.dtype,
-            state.dtype == .float32, state.shape == [1, h, dv, dk], oNorm.size == h * dv,
-            nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu
-        {
-            let mixed = split(silu(conv1d(input)), indices: [h * dk, h * dk * (1 + r)], axis: -1)
-            var decay = computeDecay(aLog, decayInput.asType(.float32), dtBias.asType(.float32))
-            if let lower = gdp.decay?.lowerBound { decay = maximum(decay, exp(lower)) }
-            let beta = sigmoid(betaInput.asType(.float32))
-            let save = checkpoint && t == 2 && cache != nil
-            let (y, next) = nemoNormalizedDelta(
-                mixed: mixed, decay: decay, beta: beta, state: state, gate: gate,
-                weight: oNorm, eps: eps, save: save)
-            if save, let cache {
-                cache.saveSpeculativeCheckpoint(
-                    convState: input[0..., 1 ..< 4], recurrentState: next[0 ..< 1], advancedBy: 1)
-                cache[1] = next[1...]
-            } else {
-                cache?[1] = next
-            }
-            return projectRows(oProj, y)
-        }
         if !training, t == 1 || (t == 2 && checkpoint && cache != nil), b == 1, dk == 128, dv == 64,
             r == 3, h > 1,
             gdp.convKernelSize == 4, Device.defaultDevice().deviceType == .gpu,
@@ -359,7 +328,7 @@ final class NemoGDP: Module {
             dtBias.dtype == input.dtype || dtBias.dtype == .float32, betaInput.dtype == input.dtype,
             state.dtype == .float32,
             state.shape == [1, h, dv, dk], input.shape == [1, t + 3, h * (dk + r * (dk + dv))],
-            [.float32, .float16, .bfloat16].contains(input.dtype)
+            input.dtype == .float32 || input.dtype == .float16
         {
             let (y, next) = nemoDeltaDecode(
                 input: input, conv: conv1d.weight, gate: gate, decay: decayInput,
@@ -598,7 +567,6 @@ private final class NemoAttention: Module {
     let heads: Int
     let dim: Int
     let indexer: NemoIndexer
-    private let inputProjection = FusedQuantizedLinearProjectionCache()
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
     @ModuleInfo(key: "v_proj") var vProj: Linear
@@ -614,43 +582,13 @@ private final class NemoAttention: Module {
         _oProj.wrappedValue = Linear(heads * dim, args.hiddenSize, bias: false)
     }
 
-    override func updateModule(key: String, _ value: Any) throws {
-        inputProjection.invalidate()
-        try super.updateModule(key: key, value)
-    }
-
-    @discardableResult
-    override func update(
-        parameters: ModuleParameters, verify: VerifyUpdate,
-        path: [String] = [], modulePath: [String] = []
-    ) throws -> Self {
-        inputProjection.invalidate()
-        return try super.update(
-            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
-    }
-
-    func prepareProjection() throws {
-        _ = try inputProjection.prepare(enabled: true, linears: [qProj, kProj, vProj]) { views in
-            var modules = ModuleChildren()
-            for (name, view) in zip(["q_proj", "k_proj", "v_proj"], views) {
-                modules[name] = .value(view)
-            }
-            try update(modules: modules, verify: [])
-        }
-    }
-
     func callAsFunction(_ x: MLXArray, cache: CacheList?) -> MLXArray {
         let b = x.dim(0)
         let t = x.dim(1)
-        let qkv: [MLXArray]
-        if !training, let fused = inputProjection.fused {
-            qkv = split(projectRows(fused, x), indices: [heads * dim, (heads + 1) * dim], axis: -1)
-        } else {
-            qkv = [projectRows(qProj, x), projectRows(kProj, x), projectRows(vProj, x)]
-        }
-        let q = qkv[0].reshaped(b, t, heads, dim).swappedAxes(1, 2)
-        var k = qkv[1].reshaped(b, 1, t, dim)
-        var v = qkv[2].reshaped(b, 1, t, dim)
+        // Fusing Q/K/V selects a different quantized kernel for the narrow K/V projections.
+        let q = projectRows(qProj, x).reshaped(b, t, heads, dim).swappedAxes(1, 2)
+        var k = projectRows(kProj, x).reshaped(b, 1, t, dim)
+        var v = projectRows(vProj, x).reshaped(b, 1, t, dim)
         let topK = indexer.dsa.topK
         let scale = pow(Float(dim), -0.5)
         let indexCache = cache?[1] as? NemoIndexerCache
@@ -870,6 +808,7 @@ private final class NemoMoE: Module {
 
 // MARK: - Wide residual streams
 
+// Match MLX's four values per thread and keep the BF16 casts before and after RMSNorm.
 private let mixNorm = MLXFast.metalKernel(
     name: "nemo_mix_norm", inputNames: ["x", "mix", "norm", "eps"], outputNames: ["y"],
     source: """
@@ -877,29 +816,29 @@ private let mixNorm = MLXFast.metalKernel(
         const int tid = thread_index_in_threadgroup;
         const int lane = thread_index_in_simdgroup;
         const int group = simdgroup_index_in_threadgroup;
-        float value[12], square = 0;
-        for (int j = 0; j < 12; ++j) {
-            int base = row * Streams * 3072 + j * 256 + tid;
-            float sum = 0;
+        float value[4], square = 0;
+        for (int j = 0; j < 4; ++j) {
+            int base = row * Streams * 3072 + tid * 4 + j;
+            T sum = T(0);
             for (int i = 0; i < 3; ++i) {
                 float v = float(x[base + (Streams == 1 ? 0 : i * 3072)]);
-                sum = fma(float(T(mix[i])), v, sum);
+                sum += T(float(T(mix[i])) * v);
             }
             value[j] = float(T(sum));
-            square = fma(value[j], value[j], square);
+            square += value[j] * value[j];
         }
-        threadgroup float partial[8];
+        threadgroup float partial[24];
         square = simd_sum(square);
         if (lane == 0) partial[group] = square;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv = rsqrt(simd_sum(lane < 8 ? partial[lane] : 0.f) / 3072.f + eps);
-        for (int j = 0; j < 12; ++j) {
-            int i = j * 256 + tid;
-            y[row * 3072 + i] = T(value[j] * inv * float(norm[i]));
+        float inv = metal::precise::rsqrt(simd_sum(lane < 24 ? partial[lane] : 0.f) / 3072.f + eps);
+        for (int j = 0; j < 4; ++j) {
+            int i = tid * 4 + j;
+            y[row * 3072 + i] = T(value[j] * inv) * norm[i];
         }
         """)
 
-private func readNorm(_ x: MLXArray, _ mix: MLXArray, _ norm: RMSNorm) -> MLXArray {
+func readNorm(_ x: MLXArray, _ mix: MLXArray, _ norm: RMSNorm) -> MLXArray {
     guard !norm.training, x.dtype == .bfloat16, x.dim(3) == 3072,
         x.dim(2) == 1 || x.dim(2) == 3, mix.size == 3, norm.weight.dtype == x.dtype,
         nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu
@@ -907,7 +846,7 @@ private func readNorm(_ x: MLXArray, _ mix: MLXArray, _ norm: RMSNorm) -> MLXArr
     return mixNorm(
         [x, mix, norm.weight, MLXArray(norm.eps)],
         template: [("T", x.dtype), ("Streams", x.dim(2))],
-        grid: (x.dim(0) * x.dim(1) * 256, 1, 1), threadGroup: (256, 1, 1),
+        grid: (x.dim(0) * x.dim(1) * 768, 1, 1), threadGroup: (768, 1, 1),
         outputShapes: [[x.dim(0), x.dim(1), 3072]], outputDTypes: [x.dtype])[0]
 }
 
@@ -919,7 +858,9 @@ private let mergeStreams = MLXFast.metalKernel(
         for (int j = 0; j < 3; ++j) {
             uint pos = base * 3 + j * 3072 + i % 3072;
             float a = float(x[Streams == 1 ? i : pos]);
-            y[pos] = T(fma(float(u[i]), float(write[j]), a * float(retain[j])));
+            const T kept = T(a * float(T(retain[j])));
+            const T added = T(float(u[i]) * float(T(write[j])));
+            y[pos] = kept + added;
         }
         """)
 
@@ -937,7 +878,7 @@ private let writeStreams: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapele
     return [x * retain + expandedDimensions(update, axis: 2) * write]
 }
 
-private final class NemoConnection: Module {
+final class NemoConnection: Module {
     @ParameterInfo(key: "read_weight") var readWeight: MLXArray
     @ParameterInfo(key: "retain_weight") var retainWeight: MLXArray
     @ParameterInfo(key: "write_weight") var writeWeight: MLXArray
@@ -1115,12 +1056,15 @@ private final class NemoPredictionHead: Module {
 
 /// A text-only NemoChonk model with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
-public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
+public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo private var mtp: NemoPredictionHead?
     private let model: NemoChonkModelInner
     private let fp32Logits: Bool
     @ModuleInfo(key: "lm_head") var lmHead: Linear
     public let kvHeads: [Int]
+    public var inputOnlyEmbeddings: [Embedding] { [model.embedTokens] }
     public var kvCacheStart: KVCacheStart { .deferred }
 
     public convenience init(_ args: NemoChonkConfiguration) {
@@ -1161,22 +1105,37 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
         return [CacheList(KVCacheSimple(), NemoIndexerCache(headDim: width))]
     }
 
+    private func advancePrediction(
+        _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache]
+    ) -> MLXArray {
+        guard let mtp else { preconditionFailure("Missing NemoChonk prediction head") }
+        return mtp(embed(tokens), hidden: hidden, cache: cache.first as? CacheList)
+    }
+
     package func predict(
         _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache], sampler: any LogitSampler
     ) -> MLXArray {
-        guard let mtp else { preconditionFailure("Missing NemoChonk prediction head") }
-        let count = tokens.dim(1)
-        let step = PrefillParameters.defaultStepSize
-        var last = MLXArray()
-        for start in stride(from: 0, to: count, by: step) {
-            let range = start ..< min(start + step, count)
-            last = mtp(
-                embed(tokens[0..., range]), hidden: hidden[0..., range, 0...],
-                cache: cache.first as? CacheList)
-            if range.upperBound < count { asyncEval(cache) }
-        }
+        let last = advancePrediction(tokens, hidden: hidden, cache: cache)
         let next = logits(last[0..., (-1)..., 0...])
         return normalizedMTPColumn(sampler.sample(logits: next[0..., 0, 0...]))
+    }
+
+    package func prefillPrediction(
+        _ tokens: MLXArray, hidden: MLXArray, cache: [KVCache],
+        prefill: PrefillParameters, sampler: any LogitSampler
+    ) throws -> MLXArray {
+        let count = tokens.dim(1)
+        let step = prefill.chunkLength(forChunking: count) ?? count
+        let tail = (count - 1) % step + 1
+        let processed = try prefill.forEachChunk(total: count, reserving: tail) { range in
+            _ = advancePrediction(
+                tokens[0..., range], hidden: hidden[0..., range, 0...], cache: cache)
+            asyncEval(cache)
+        }
+        try Task.checkCancellation()
+        return predict(
+            tokens[0..., processed...], hidden: hidden[0..., processed..., 0...],
+            cache: cache, sampler: sampler)
     }
 
     public func nextTokenLogits(
@@ -1189,10 +1148,6 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
     public func prepare() throws {
         for layer in model.layers {
             try layer.linear?.prepareProjection()
-            try layer.attention?.prepareProjection()
-        }
-        if let mtp {
-            for layer in mtp.layers { try layer.attention.prepareProjection() }
         }
     }
 
@@ -1203,10 +1158,31 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
         guard cache.count == model.layers.count else {
             return "Mistral 5 requires one cache per layer."
         }
+        let hasHistory = cache.contains { entry in
+            if let list = entry as? CacheList {
+                return (list.children.first?.offset ?? 0) > 0
+            }
+            return entry is MambaCache && !entry.state.isEmpty
+        }
+        let batch = input.tokens.ndim == 2 ? input.tokens.dim(0) : 1
         for (index, layer) in model.layers.enumerated() {
             guard let attention = layer.attention else {
-                if !(cache[index] is MambaCache) {
-                    return "Mistral 5 layer \(index) requires a recurrent cache."
+                // RewindableConvolutionCache stores convolution history in the recurrent slot.
+                guard let recurrent = cache[index] as? MambaCache,
+                    !(recurrent is RewindableConvolutionCache), recurrent.slotCount == 2,
+                    let linear = layer.linear
+                else {
+                    return "Mistral 5 layer \(index) requires a GDP recurrent cache."
+                }
+                if hasHistory {
+                    let gdp = linear.gdp
+                    guard
+                        recurrent[0]?.shape
+                            == [batch, gdp.convKernelSize - 1, linear.conv1d.weight.dim(0)],
+                        recurrent[1]?.shape == [batch, gdp.nQkHeads, gdp.vHeadDim, gdp.qkHeadDim]
+                    else {
+                        return "Mistral 5 layer \(index) has missing or invalid GDP state."
+                    }
                 }
                 continue
             }

@@ -242,6 +242,40 @@ struct NemoChonkVisionTests {
         }
     }
 
+    @Test func rejectsConvolutionHistoryAsGDPState() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+        let rewind = RewindableConvolutionCache(stateLength: 3)
+        let prior = MLXArray.zeros([1, 3, 448])
+        rewind.record(input: .ones([1, 1, 448]), initialState: prior, currentState: prior)
+        var cache = try model.newCache(parameters: nil)
+        cache[0] = rewind
+        #expect(throws: VLMError.self) {
+            try model.prepare(prompt, cache: cache, state: nil, prefill: .init(stepSize: 64))
+        }
+        #expect(rewind.offset == 1)
+        #expect(cache.dropFirst().allSatisfy { $0.state.isEmpty })
+    }
+
+    @Test func rejectsMissingOrMalformedGDPStateOnWarmPrefill() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let cache = try model.newCache(parameters: nil)
+        eval(model(MLXArray([1, 2, 3]).reshaped(1, -1), cache: cache))
+        let prompt = LMInput(tokens: MLXArray([4, 5]))
+        let invalidShape = MambaCache()
+        invalidShape[0] = MLXArray.zeros([1, 3, 448])
+        invalidShape[1] = MLXArray.zeros([1, 2, 32, 31])
+        for replacement in [MambaCache(), invalidShape] {
+            var incomplete = cache
+            incomplete[0] = replacement
+            #expect(throws: VLMError.self) {
+                try model.prepare(
+                    prompt, cache: incomplete, state: nil, prefill: .init(stepSize: 64))
+            }
+            #expect((cache[1] as? CacheList)?[0].offset == 3)
+        }
+    }
+
     @Test func rejectsUnsupportedPreparedMedia() throws {
         let model = try NemoChonkVLM(data: Self.config)
         let text = LMInput.Text(tokens: MLXArray([1, 2, 3]))
@@ -349,7 +383,9 @@ struct NemoChonkVisionTests {
         try loadWeights(modelDirectory: directory, model: model, componentLoading: .immediate)
         let expected = try logits()
         eval(expected)
-        try loadWeights(modelDirectory: directory, model: model)
+        model.inputOnlyEmbeddings.first?.freeze()
+        try loadWeights(modelDirectory: directory, model: model, embeddingStorage: .backed)
+        #expect(model.inputOnlyEmbeddings.first is FileBackedEmbedding)
         #expect(!model.namedModules().contains { $0.0 == "vision_tower" })
         #expect(model.evict([.vision]).isEmpty)
         for _ in 0 ..< 2 {
@@ -360,15 +396,26 @@ struct NemoChonkVisionTests {
         }
     }
 
-    @Test func strippedCheckpointLoadsWithoutPredictionHead() throws {
+    @Test func reloadingCheckpointRestoresPredictionHead() throws {
         let model = try predictionModel()
-        let weights = Dictionary(
-            uniqueKeysWithValues: model.parameters().flattened().filter {
-                !$0.0.hasPrefix("language_model.mtp.")
-            })
-        _ = try model.prepareCheckpoint(ModelCheckpoint(weights: weights))
-        try model.update(parameters: .unflattened(weights), verify: .all)
+        let full = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let stripped = full.filter { !$0.key.hasPrefix("language_model.mtp.") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("model.safetensors")
+        try MLX.save(arrays: full, url: url)
+        try loadWeights(modelDirectory: directory, model: model)
+        #expect(nemoChonkDrafter(for: model) != nil)
+
+        try MLX.save(arrays: stripped, url: url)
+        try loadWeights(modelDirectory: directory, model: model)
         #expect(nemoChonkDrafter(for: model) == nil)
+
+        try MLX.save(arrays: full, url: url)
+        try loadWeights(modelDirectory: directory, model: model)
+        #expect(nemoChonkDrafter(for: model) != nil)
     }
 
     @Test func headRequiresMatchingTarget() throws {
@@ -411,6 +458,66 @@ struct NemoChonkVisionTests {
         } else {
             #expect(mtp.proposedCount > mtp.acceptedCount)
         }
+    }
+
+    @Test(arguments: [true, false])
+    func predictionAfterVerificationMatchesFreshDrafter(accept: Bool) throws {
+        let model = try predictionModel()
+        model.train(false)
+        let drafter = try #require(nemoChonkDrafter(for: model))
+        let sampler = ArgMaxSampler()
+        var params = GenerateParameters(temperature: 0)
+        params.prefill = .init(stepSize: 2)
+        var state = drafter.makeState(parameters: params)
+        #expect(state.promptPrefill.resolvedStepSize() == 2)
+        let prefix = MLXArray([1, 7, 3, 8, 4]).reshaped(1, 5)
+        let hidden = MLXRandom.normal([1, 7, 128], key: MLXRandom.key(19))
+        let bonus = MLXArray(9).reshaped(1, 1)
+        drafter.prepareDrafterState(
+            target: model, promptTokens: prefix, targetHidden: hidden[0..., ..<5],
+            firstBonus: bonus, positionDeltas: nil, state: &state, sampler: sampler)
+        let proposal = drafter.draftBlock(
+            target: model, lastToken: bonus, lastHidden: hidden[0..., 4 ..< 5],
+            sharedKV: [:], positionDeltas: nil, queryOffset: 5, blockSize: 2,
+            state: &state, sampler: sampler)
+
+        let final = MLXArray(17).reshaped(1, 1)
+        drafter.commitDrafterState(
+            target: model, targetHidden: hidden[0..., 5...],
+            draftTokens: accept ? proposal : proposal[0..., ..<0],
+            acceptedCount: accept ? 1 : 0, finalToken: final, positionDeltas: nil,
+            state: &state, sampler: sampler)
+        let actual = try #require(state.seedToken)
+
+        params.prefill = .init(chunking: .unchunked)
+        var fresh = drafter.makeState(parameters: params)
+        let accepted = concatenated(accept ? [prefix, bonus, proposal] : [prefix, bonus], axis: 1)
+        drafter.prepareDrafterState(
+            target: model, promptTokens: accepted, targetHidden: hidden[0..., ..<accepted.dim(1)],
+            firstBonus: final, positionDeltas: nil, state: &fresh, sampler: sampler)
+        let expected = try #require(fresh.seedToken)
+        #expect(actual.item(Int.self) == expected.item(Int.self))
+        #expect(proposal.item(Int.self) != 0 || actual.item(Int.self) != 0)
+        #expect(state.nextPosition == accepted.dim(1))
+        #expect(state.nextPosition == fresh.nextPosition)
+    }
+
+    @Test func cancelledDrafterPrefillDoesNotSeedPrediction() async throws {
+        try await Task {
+            let model = try predictionModel()
+            let drafter = try #require(nemoChonkDrafter(for: model))
+            var params = GenerateParameters(temperature: 0)
+            params.prefill = .init(stepSize: 2)
+            var state = drafter.makeState(parameters: params)
+            withUnsafeCurrentTask { $0?.cancel() }
+            drafter.prepareDrafterState(
+                target: model, promptTokens: MLXArray([1, 2, 3, 4]),
+                targetHidden: MLXArray.ones([1, 4, 128]), firstBonus: MLXArray([5]),
+                positionDeltas: nil, state: &state, sampler: ArgMaxSampler())
+            #expect(state.seedToken == nil)
+            #expect(state.nextPosition == 0)
+            #expect(state.cache.allSatisfy { $0.state.isEmpty })
+        }.value
     }
 
     @Test func rejectionRestoresRecurrentStateAndAttentionRows() throws {

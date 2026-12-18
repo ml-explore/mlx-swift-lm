@@ -723,22 +723,23 @@ private struct LLMUserInputProcessor: UserInputProcessor {
     let tokenizer: Tokenizer
     let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
-    let rejectsMedia: Bool
+    let requiresTextOnlyInput: Bool
 
     internal init(
         tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator, rejectsMedia: Bool
+        messageGenerator: MessageGenerator, requiresTextOnlyInput: Bool
     ) {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.messageGenerator = messageGenerator
-        self.rejectsMedia = rejectsMedia
+        self.requiresTextOnlyInput = requiresTextOnlyInput
     }
 
     func prepare(input: UserInput) throws -> LMInput {
-        if rejectsMedia && (!input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty)
+        if requiresTextOnlyInput
+            && (!input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty)
         {
-            throw NemoChonkTextInputError.unsupportedMedia
+            throw TextOnlyLLMInputError()
         }
         let messages = messageGenerator.generate(from: input)
         do {
@@ -939,7 +940,9 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator, rejectsMedia: model is NemoChonkModel)
+            messageGenerator: messageGenerator,
+            requiresTextOnlyInput: (model as? any LLMInputMediaPolicyProviding)?
+                .requiresTextOnlyInput ?? false)
 
         try pipeline?.synchronize()
 

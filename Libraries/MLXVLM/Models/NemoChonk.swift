@@ -88,7 +88,9 @@ private final class NanoImageEncoder: Module {
     }
 }
 
-final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelComponentsProviding {
+final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelComponentsProviding,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner?
     @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector?
     private let onDemandVision: OnDemandComponent<NanoImageEncoder>
@@ -117,6 +119,7 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
     }
     var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 
+    var inputOnlyEmbeddings: [Embedding] { language.inputOnlyEmbeddings }
     var loraLayers: [Module] { language.loraLayers }
     var kvHeads: [Int] { language.kvHeads }
     var kvCacheStart: KVCacheStart { .deferred }
@@ -125,16 +128,20 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
     }
 
     func prepareCheckpoint(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
-        // Some exports keep mtp_config after removing the entire prediction head.
-        // Leave partial heads to the loader's strict weight validation.
         // A deferred vision load has no language weights and must leave the head intact.
-        if hasPredictionHead,
-            source.weights.keys.contains(where: { $0.hasPrefix("language_model.") }),
-            !source.weights.keys.contains(where: { $0.hasPrefix("language_model.mtp.") })
-        {
+        let hasLanguageWeights = source.weights.keys.contains {
+            $0.hasPrefix("language_model.model.")
+        }
+        let hasHeadWeights =
+            checkpoint.supportsMTP
+            && source.weights.keys.contains {
+                $0.hasPrefix("language_model.mtp.")
+            }
+        if hasLanguageWeights, hasHeadWeights != hasPredictionHead {
             try update(
                 modules: ModuleChildren(values: [
-                    "language_model": .value(NemoChonkModel(checkpoint.language))
+                    "language_model": .value(
+                        NemoChonkModel(checkpoint.language, withMTP: hasHeadWeights))
                 ]), verify: [])
         }
         return try checkpoint.prepare(source)
@@ -284,7 +291,12 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
     }
 
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: language.draftCache())
+        var state = MTPDrafterState(cache: language.draftCache())
+        if let prefill = parameters?.prefill {
+            // The target owns the public progress callbacks.
+            state.promptPrefill = .init(stepSize: prefill.stepSize, chunking: prefill.chunking)
+        }
+        return state
     }
 
     func prepareDrafterState(
@@ -295,8 +307,13 @@ extension NemoChonkVLM: StatefulMTPDrafterModel, SpeculativeCacheRewindModel,
         // Pair each target output with its successor, including the first sampled token.
         let ids = normalizedMTPTokenBatch(promptTokens)
         let shifted = concatenated([ids[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
-        state.seedToken = language.predict(
-            shifted, hidden: targetHidden, cache: state.cache, sampler: sampler)
+        // The iterator checks cancellation before storing the prepared state.
+        guard
+            let seed = try? language.prefillPrediction(
+                shifted, hidden: targetHidden, cache: state.cache, prefill: state.promptPrefill,
+                sampler: sampler)
+        else { return }
+        state.seedToken = seed
         state.nextPosition = shifted.dim(1)
     }
 

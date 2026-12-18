@@ -50,7 +50,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="Local MLX checkpoint directory")
     parser.add_argument("--output", type=Path, help="Reference safetensors outside the checkpoint")
+    parser.add_argument("--prefill-tokens", type=int, help="Prompt length for the checkpoint reference")
     args = parser.parse_args()
+    if args.prefill_tokens is not None and (not args.checkpoint or args.prefill_tokens <= 0):
+        parser.error("--prefill-tokens needs a checkpoint and a positive length")
     if args.checkpoint or args.output:
         if not args.checkpoint or not args.output:
             parser.error("Pass both --checkpoint and --output")
@@ -59,9 +62,27 @@ def main():
         from mlx_lm.utils import load_model
 
         model, _ = load_model(args.checkpoint)
-        tokens = mx.array([PROMPTS[1]])
-        logits = model(tokens)[:, -1, :].astype(mx.float32)
-        mx.save_safetensors(str(args.output), {"tokens": tokens, "logits": logits})
+        # Prefill in chunks without materializing prompt-wide logits.
+        length = args.prefill_tokens or len(PROMPTS[1])
+        prompt = (PROMPTS[1] * ((length + len(PROMPTS[1]) - 1) // len(PROMPTS[1])))[:length]
+        tokens = mx.array([prompt])
+        cache = model.make_cache()
+        for start in range(0, length, 512):
+            hidden = model.model(tokens[:, start : start + 512], cache=cache)
+            mx.eval(hidden, [entry.state for entry in cache])
+        logits = model.lm_head(hidden[:, -1, :]).astype(mx.float32)
+        step = logits
+        decode_tokens, decode_logits = [], []
+        for _ in range(4):
+            token = mx.argmax(step, axis=-1).reshape(1, 1)
+            step = model(token, cache=cache)[:, -1, :].astype(mx.float32)
+            decode_tokens.append(token)
+            decode_logits.append(step)
+        mx.save_safetensors(str(args.output), {
+            "tokens": tokens, "logits": logits,
+            "decode_tokens": mx.concatenate(decode_tokens, axis=1),
+            "decode_logits": mx.concatenate(decode_logits, axis=0),
+        })
         return
 
     lines = [

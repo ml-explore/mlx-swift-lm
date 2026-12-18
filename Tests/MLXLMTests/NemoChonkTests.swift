@@ -62,6 +62,21 @@ struct NemoChonkTests {
         }
     }
 
+    @Test func quantizedInputEmbeddingCanBeFileBacked() throws {
+        let model = try Self.makeModel()
+        quantize(model: model, groupSize: 64, bits: 8) { path, _ in
+            path == "model.embed_tokens"
+        }
+        let tokens = Self.tokens[0..., ..<3]
+        let expected = model(tokens, cache: nil)
+        eval(expected)
+        let count = try prepareEmbeddingStorage(
+            in: model, directory: FileManager.default.temporaryDirectory)
+        #expect(count == 1)
+        #expect(model.inputOnlyEmbeddings.first is FileBackedQuantizedEmbedding)
+        #expect(arrayEqual(expected, model(tokens, cache: nil)).item(Bool.self))
+    }
+
     @Test("Six compatible GDP projections share storage and track parameter replacement")
     func fusedInputProjection() throws {
         let args = try JSONDecoder().decode(
@@ -134,29 +149,32 @@ struct NemoChonkTests {
     }
 
     @Test(
-        "BF16 verification saves the exact state after the first token",
+        "Fused residual operations preserve BF16 rounding",
         .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
-    func normalizedDeltaCheckpoint() {
-        func tensor(_ width: Int, _ seed: UInt64) -> MLXArray {
-            MLXRandom.normal([1, 2, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+    func residualRounding() {
+        let norm = RMSNorm(dimensions: 3072, eps: 1e-5)
+        let weight = MLXRandom.normal([3072], key: MLXRandom.key(7)).asType(.bfloat16)
+        norm.update(parameters: .unflattened(["weight": weight]))
+        let connection = NemoConnection(3)
+        let mix = MLXArray([0.2931, -0.1849, 0.4524] as [Float])
+        connection.update(
+            parameters: .unflattened([
+                "retain_weight": MLXArray([0.9132, 0.4679, -0.32399] as [Float]),
+                "write_weight": mix,
+            ]))
+        let update = MLXRandom.normal([1, 3, 3072], key: MLXRandom.key(8)).asType(.bfloat16)
+        for streams in [1, 3] {
+            let x = MLXRandom.normal([1, 3, streams, 3072], key: MLXRandom.key(20))
+                .asType(.bfloat16)
+            norm.train(true)
+            connection.train(true)
+            let expectedRead = readNorm(x, mix, norm)
+            let expectedWrite = connection.write(x, update)
+            norm.train(false)
+            connection.train(false)
+            #expect(arrayEqual(readNorm(x, mix, norm), expectedRead).item(Bool.self))
+            #expect(arrayEqual(connection.write(x, update), expectedWrite).item(Bool.self))
         }
-        let inputs = [tensor(128, 1), tensor(384, 2), tensor(192, 3)]
-        let gate = tensor(64, 4)
-        let initial = MLXArray.zeros([1, 1, 64, 128])
-        func run(_ rows: Range<Int>, _ state: MLXArray) -> (MLXArray, MLXArray) {
-            nemoNormalizedDelta(
-                mixed: inputs.map { $0[0..., rows] },
-                decay: MLXArray.ones([1, rows.count, 1]) * 0.75,
-                beta: MLXArray.ones([1, rows.count, 3]) * 0.5,
-                state: state, gate: gate[0..., rows], weight: MLXArray.ones([64]),
-                eps: 1e-5, save: rows.count == 2)
-        }
-        let first = run(0 ..< 1, initial)
-        let second = run(1 ..< 2, first.1)
-        let pair = run(0 ..< 2, initial)
-        #expect(arrayEqual(pair.0, concatenated([first.0, second.0], axis: 1)).item(Bool.self))
-        #expect(arrayEqual(pair.1, concatenated([first.1, second.1])).item(Bool.self))
-        #expect(!arrayEqual(first.1, second.1).item(Bool.self))
     }
 
     @Test("The checkpoint selects the vocabulary projection precision before rounding")
@@ -420,6 +438,7 @@ struct NemoChonkTests {
 
     // Generate MLX_NEMOCHONK_REFERENCE with tools/nemochonk-reference.py
     // --checkpoint "$MLX_NEMOCHONK_MODEL" --output "$MLX_NEMOCHONK_REFERENCE".
+    // Build with MTL_FAST_MATH=NO to match the Python reference kernels.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MLX_NEMOCHONK_MODEL"] != nil))
     func localCheckpointMatchesPython() throws {
         let env = ProcessInfo.processInfo.environment
@@ -437,12 +456,36 @@ struct NemoChonkTests {
         let arrays = try loadArrays(url: URL(fileURLWithPath: reference))
         let tokens = try #require(arrays["tokens"])
         let expected = try #require(arrays["logits"])
-        let cache = try model.newCache(parameters: nil)
-        let actual = model(tokens, cache: cache)[0..., -1, 0...].asType(.float32)
-        try #require(actual.shape == expected.shape)
-        let diff = actual - expected
-        let relativeError = sqrt((diff * diff).sum() / (expected * expected).sum())
-        #expect(relativeError.item(Float.self) < 0.02)
+        let decodeTokens = try #require(arrays["decode_tokens"], "Regenerate the Python reference.")
+        let decodeLogits = try #require(arrays["decode_logits"], "Regenerate the Python reference.")
+        func compare(_ actual: MLXArray, _ expected: MLXArray, step: Int, training: Bool) throws {
+            try #require(actual.shape == expected.shape)
+            let diff = actual.asType(.float32) - expected
+            let error = sqrt((diff * diff).sum() / (expected * expected).sum()).item(Float.self)
+            #expect(error < 0.02, "step \(step), training \(training), relative error \(error)")
+        }
+
+        for training in [true, false] {
+            model.train(training)
+            if !training { try model.prepare() }
+            let cache = try model.newCache(parameters: nil)
+            var prefix: LMOutput?
+            for start in stride(from: 0, to: tokens.dim(1), by: 512) {
+                let input = LMInput.Text(
+                    tokens: tokens[0..., start ..< min(start + 512, tokens.dim(1))])
+                prefix = model.nextTokenLogits(input, cache: cache, state: nil)
+                eval(cache)
+            }
+            let logits = try #require(prefix?.logits)
+            try compare(logits[0..., -1, 0...], expected, step: 0, training: training)
+            for i in 0 ..< decodeTokens.dim(1) {
+                let input = LMInput.Text(tokens: decodeTokens[0..., i ..< i + 1])
+                let next = model.nextTokenLogits(input, cache: cache, state: nil)
+                try compare(
+                    next.logits[0..., -1, 0...], decodeLogits[i ..< i + 1],
+                    step: i + 1, training: training)
+            }
+        }
     }
 
     @Test("Index cache rejects keys with a different width than the saved configuration")
