@@ -1145,13 +1145,22 @@ extension LanguageModel {
             var state = state
             if remaining.cacheSequenceLength > 0 {
                 // Only the cache writes are evaluated; the logits are never read.
-                let output = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
-                    nextTokenLogits(
+                let nextState = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
+                    if let pipelined = self as? any PipelineParallelModel,
+                        pipelined.pipelineStage != nil
+                    {
+                        return pipelined.prefillStep(
+                            remaining[text: .newAxis],
+                            cache: cache.cache.isEmpty ? nil : cache.cache,
+                            state: state)
+                    }
+                    return nextTokenLogits(
                         remaining[text: .newAxis], cache: cache.cache.isEmpty ? nil : cache.cache,
-                        state: state)
+                        state: state
+                    ).state
                 }
                 cache.commitProcessedTokens(remaining.cacheSequenceLength)
-                state = output.state
+                state = nextState
             }
             parameters.progress?(input.text.tokens.size, input.text.tokens.size)
             return state
@@ -1290,7 +1299,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         state: LMOutput.State? = nil,
         parameters: GenerateParameters,
         components: GenerationComponents = .init(),
-        checkpointsAt checkpointPositions: [Int] = []
+        checkpointsAt checkpointPositions: [Int] = [],
+        checkpointsBeforeRemainder: Bool = false
     ) throws {
         let kvCachePlan = cacheStorage.plan
         let cacheStorage = try kvCachePlan.validated(cacheStorage)
@@ -1302,14 +1312,23 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: model)
-        self.sampler = parameters.sampler()
+        var samplingParameters = parameters
+        if let stage = (model as? any PipelineParallelModel)?.pipelineStage,
+            stage.size > 1,
+            samplingParameters.temperature > 0,
+            samplingParameters.seed == nil
+        {
+            samplingParameters.seed = stage.broadcastSeed()
+        }
+        self.sampler = samplingParameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.logProbabilitySource = parameters.logProbabilitySource
         self.maxTokens = parameters.maxTokens
 
         self.promptPrefillTime = try measure {
             try prepare(
-                input: input, prefill: parameters.prefill, checkpointsAt: checkpointPositions)
+                input: input, prefill: parameters.prefill, checkpointsAt: checkpointPositions,
+                checkpointsBeforeRemainder: checkpointsBeforeRemainder)
         }
     }
 
@@ -1367,11 +1386,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             prefill: .init(stepSize: prefillStepSize), maxTokens: maxTokens)
     }
 
-    /// - Parameter checkpointPositions: ascending positions in `input` where prefill stops to
-    ///   record ``prefillCheckpoints``. The input must then be text only.
+    /// - Parameters:
+    ///   - checkpointPositions: ascending positions in `input` where prefill stops to
+    ///     record ``prefillCheckpoints``. The input must then be text only.
+    ///   - checkpointsBeforeRemainder: also record a checkpoint where the model's prefill
+    ///     leaves the tokens the first step evaluates. The prefill already stops there, so
+    ///     its chunks stay the same.
     mutating func prepare(
         input: LMInput, prefill: PrefillParameters = .init(),
-        checkpointsAt checkpointPositions: [Int] = []
+        checkpointsAt checkpointPositions: [Int] = [],
+        checkpointsBeforeRemainder: Bool = false
     ) throws {
         processor?.prompt(input.text.tokens)
         prefill.prefix?(cacheStorage.processedTokenCount)
@@ -1390,6 +1414,9 @@ public struct TokenIterator: TokenIteratorProtocol {
                 remainingLength <= inputLength,
                 "LanguageModel.prepare returned more tokens than it received")
             cacheStorage.commitProcessedTokens(inputLength - remainingLength)
+            if checkpointsBeforeRemainder, remainingLength > 0, remainingLength < inputLength {
+                try recordPrefillCheckpoint()
+            }
             y = tokens
 
             // evaluate the remainder of the prompt -- this primes the pump
@@ -1440,18 +1467,22 @@ public struct TokenIterator: TokenIteratorProtocol {
                     LMInput(text: input.text[.ellipsis, start ..< position]), into: cacheStorage,
                     state: state, parameters: prefill.pass(after: start, of: total))
             }
-            if kvCachePlan.requiresRealizedCheckpoint {
-                try kvCachePlan.applyAndValidate(to: cacheStorage)
-            }
-            if let checkpoint = cacheStorage.checkpoint() {
-                prefillCheckpoints.append(PrefillCheckpoint(cache: checkpoint, state: state))
-            }
+            try recordPrefillCheckpoint()
             start = position
         }
         return (
             LMInput(text: input.text[.ellipsis, start...]),
             prefill.pass(after: start, of: total)
         )
+    }
+
+    private mutating func recordPrefillCheckpoint() throws {
+        if kvCachePlan.requiresRealizedCheckpoint {
+            try kvCachePlan.applyAndValidate(to: cacheStorage)
+        }
+        if let checkpoint = cacheStorage.checkpoint() {
+            prefillCheckpoints.append(PrefillCheckpoint(cache: checkpoint, state: state))
+        }
     }
 
     mutating func convertToToken(logits: MLXArray) -> MLXArray {
@@ -1726,6 +1757,12 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         numDraftTokens: Int,
         components: GenerationComponents = .init()
     ) throws {
+        if (mainModel as? any PipelineParallelModel)?.pipelineStage != nil
+            || (draftModel as? any PipelineParallelModel)?.pipelineStage != nil
+        {
+            throw PipelineError.unsupportedOperation(
+                "Speculative decoding is not supported on a pipeline-parallel model.")
+        }
         let kvCachePlan = mainCacheStorage.plan
         precondition(
             draftCacheStorage.plan == kvCachePlan,
