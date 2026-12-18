@@ -209,6 +209,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainModel: any LanguageModel,
         drafter: any MTPDrafterModel,
         mainCache: [KVCache]? = nil,
+        mainState: LMOutput.State? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
         blockSizing: MTPBlockSizing = .fixed,
@@ -223,6 +224,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafter: drafter,
             mainCacheStorage: KVCacheStorage(
                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
+            mainState: mainState,
             parameters: parameters,
             blockSize: blockSize,
             blockSizing: blockSizing,
@@ -429,7 +431,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 lengths: mainCacheStorage.emittedLength(forLeaf:))
             {
                 switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-                mainState = nil
             }
             // Yield the bonus to the iterator's consumer. Without this,
             // the iterator silently starts 1 position ahead of an
@@ -459,7 +460,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 lengths: mainCacheStorage.emittedLength(forLeaf:))
             if !placeable {
                 switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-                mainState = nil
             }
 
             // If prefill didn't emit drafter state, do one more forward call
@@ -482,7 +482,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                     lengths: mainCacheStorage.emittedLength(forLeaf:))
                 {
                     switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-                    mainState = nil
                 }
                 // Resample bonus from this forward's logits so the chain stays
                 // coherent at this position (the cache offset moves by 1, so
@@ -649,7 +648,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             switchToPassthrough(
                 reason: "main KV cache cannot stage a speculative round; continuing without "
                     + "speculation")
-            mainState = nil
             return
         }
 
@@ -883,7 +881,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         guard snapshotPlaced else {
             switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-            mainState = nil
             y = .init(tokens: emittedFinalToken)
             return
         }
@@ -978,6 +975,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Switch to single-token generation for the remainder of the stream.
     /// Sticky — once flipped, `next()` never returns to speculation.
+    /// Only the MTP exchange values leave `mainState`: the target's own state, such as a VLM's
+    /// position anchor, still places every later token.
     private mutating func switchToPassthrough(reason: String) {
         if !passthroughLoggedOnce {
             // Log one-time only so a quantization-onset round doesn't spam.
@@ -1026,7 +1025,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             lengths: mainCacheStorage.emittedLength(forLeaf:))
         {
             switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
-            mainState = nil
         }
         let modelLogits = result.logits[0..., -1, 0...]
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
