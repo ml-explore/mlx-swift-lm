@@ -228,9 +228,8 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
             rmsNormEps.isFinite, rmsNormEps > 0, attentionLogitCap.isFinite, attentionLogitCap > 0,
             gradientClipping.isFinite, gradientClipping > 0, residualWeight.isFinite
         else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .hiddenSize, in: c,
-                debugDescription: "Unsupported Gemma 4 audio encoder layout.")
+            throw ModelFactoryError.invalidConfiguration(
+                "Unsupported Gemma 4 audio encoder layout.")
         }
     }
 }
@@ -249,8 +248,8 @@ package final class Gemma4RMSNormNoScale: Module, UnaryLayer {
 }
 
 package final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
-    let eps: Float
-    @ModuleInfo var weight: MLXArray
+    package let eps: Float
+    @ModuleInfo package var weight: MLXArray
 
     package init(dimensions: Int, eps: Float = 1e-6) {
         self.eps = eps
@@ -449,7 +448,7 @@ final class Gemma4VisionMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(geluApproximate(gateProj(x)) * upProj(x))
+        downProj(geGLU(gateProj(x), upProj(x)))
     }
 }
 

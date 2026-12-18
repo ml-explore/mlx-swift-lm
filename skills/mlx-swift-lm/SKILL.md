@@ -29,7 +29,7 @@ mlx-swift-lm is a Swift package for running Large Language Models (LLMs) and Vis
 - Tool calling / function calling with models
 - LoRA adapter training and fine-tuning
 - Text embeddings for RAG/semantic search
-- Typed decisions (choice, score, yes/no) about text, JSON, or images with decision models
+- Typed decisions (choice, score, yes/no) about text, JSON, images, or audio with decision models
 - Porting model architectures from Python MLX-LM to Swift
 
 ### Architecture Overview
@@ -38,7 +38,7 @@ MLXLMCommon     - Core infra (ModelContainer, ChatSession, Evaluate, KVCache, wi
 MLXLLM          - Text-only LLM support (Llama, Qwen, Gemma, Phi, DeepSeek, etc.)
 MLXVLM          - Vision-Language Models (Qwen-VL, PaliGemma, Gemma3, etc.)
 MLXEmbedders    - Embedding models and pooling utilities
-MLXDecisions    - Decision models and their API (LiquidAI d1-3B)
+MLXDecisions    - Decision models and their API (LiquidAI d1-3B, d1-omni-600M)
 ```
 
 ## 2. Key File Reference
@@ -320,6 +320,33 @@ already hold. Pass no history to branch the current conversation instead.
 ```swift
 let next = await session.fork(history: [])
 let reply = try await next.respond(to: "What is the weather like?")
+```
+
+To free the memory of an idle conversation, detach its cache. The session keeps its
+transcript, and attaching the cache again, even in a new session over the same history,
+resumes the conversation without prefilling it. The snapshot carries the tokens its cache
+represents, so it can be saved to disk and restored in a later launch.
+
+```swift
+if let promptCache = await session.detachCache() {
+    try savePromptCache(url: fileURL, snapshot: promptCache)
+}
+
+let resumed = ChatSession(modelContainer, history: history)
+try await resumed.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+```
+
+A new conversation shares only the instructions and the tools. `preambleCache()` copies the
+cache as it stood after them, so a new session, also in a later launch, prefills only its
+messages. The session keeps its own cache.
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(modelContainer, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
 ```
 
 ## 5. Secondary Workflow: VLM Inference
