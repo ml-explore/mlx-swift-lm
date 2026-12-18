@@ -31,23 +31,25 @@ struct NomicBertTests {
         #expect(embedding.positionEmbeddings == nil)
     }
 
-    @Test
-    func testPartialOrNoRoPEAllocatesLearnedPositions() throws {
-        // NomicEmbedding allocates learned position table when rotary_emb_fraction < 1.0
-        let partialRopeJson = """
+    /// As in the reference NomicBertEmbeddings, only a model without rotary embeddings has a
+    /// learned position table; partial rotary embeddings use none.
+    @Test(arguments: [(0.0, true), (0.4, false)])
+    func testOnlyModelsWithoutRoPEAllocateLearnedPositions(
+        fraction: Double, allocates: Bool
+    ) throws {
+        let json = """
             {
               "vocab_size": 100,
               "n_embd": 32,
               "n_head": 4,
               "n_layer": 1,
               "max_position_embeddings": 512,
-              "rotary_emb_fraction": 0.4
+              "rotary_emb_fraction": \(fraction)
             }
             """
-        let config = try JSONDecoder().decode(
-            NomicBertConfiguration.self, from: Data(partialRopeJson.utf8))
+        let config = try JSONDecoder().decode(NomicBertConfiguration.self, from: Data(json.utf8))
         let embedding = NomicEmbedding(config)
 
-        #expect(embedding.positionEmbeddings != nil)
+        #expect((embedding.positionEmbeddings != nil) == allocates)
     }
 }
