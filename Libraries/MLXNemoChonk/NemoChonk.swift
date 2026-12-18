@@ -252,15 +252,16 @@ final class NemoGDP: Module {
         else {
             return false
         }
-        return try inputProjection.prepare(
-            enabled: true, linears: [qProj, kProj, vProj, oGate, decayProj, betaProj]
-        ) { views in
-            try update(
-                modules: ModuleChildren(values: [
-                    "q_proj": .value(views[0]), "k_proj": .value(views[1]),
-                    "v_proj": .value(views[2]), "o_gate": .value(views[3]),
-                    "decay_proj": .value(views[4]), "beta_proj": .value(views[5]),
-                ]), verify: [])
+        // oQ4e stores decay and beta separately from the quantized QKV and gate.
+        var linears = [qProj, kProj, vProj, oGate]
+        if decayProj is QuantizedLinear && betaProj is QuantizedLinear {
+            linears += [decayProj, betaProj]
+        }
+        return try inputProjection.prepare(enabled: true, linears: linears) { views in
+            let names = ["q_proj", "k_proj", "v_proj", "o_gate", "decay_proj", "beta_proj"]
+            var modules = ModuleChildren()
+            for (name, view) in zip(names, views) { modules[name] = .value(view) }
+            try update(modules: modules, verify: [])
         }
     }
 
@@ -280,15 +281,23 @@ final class NemoGDP: Module {
             )
         }
         // Larger matmuls can change the reduction order when the output width changes.
-        if !training, x.dim(0) == 1, x.dim(1) == 1, let fused = inputProjection.fused {
+        if !training, x.dim(0) == 1, x.dim(1) == 1 || (checkpoint && x.dim(1) == 2),
+            let fused = inputProjection.fused
+        {
             let channels = conv1d.weight.dim(0)
             let end = channels + gdp.nVHeads * gdp.vHeadDim
-            let parts = split(fused(x), indices: [channels, end, end + gdp.nQkHeads], axis: -1)
+            let projected = projectRows(fused, x)
+            if projected.dim(-1) == end {
+                let parts = split(projected, indices: [channels], axis: -1)
+                return (parts[0], parts[1], decayProj(x), betaProj(x))
+            }
+            let parts = split(projected, indices: [channels, end, end + gdp.nQkHeads], axis: -1)
             return (parts[0], parts[1], parts[2], parts[3])
         }
         return (
-            concatenated([qProj(x), kProj(x), vProj(x)], axis: -1),
-            oGate(x), decayProj(x), betaProj(x)
+            concatenated(
+                [projectRows(qProj, x), projectRows(kProj, x), projectRows(vProj, x)], axis: -1),
+            projectRows(oGate, x), projectRows(decayProj, x), projectRows(betaProj, x)
         )
     }
 
@@ -306,18 +315,34 @@ final class NemoGDP: Module {
         let input = concatenated([history, qkv], axis: 1)
         cache?[0] = input[0..., t..., 0...]
         let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
-        if !training, t == 1, b == 1, dk == 128, dv == 64, r == 3, h > 1,
+        if !training, t == 1 || (t == 2 && checkpoint && cache != nil), b == 1, dk == 128, dv == 64,
+            r == 3, h > 1,
             gdp.convKernelSize == 4, Device.defaultDevice().deviceType == .gpu,
             input.dtype == conv1d.weight.dtype, input.dtype == gate.dtype,
             input.dtype == oNorm.dtype, decayInput.dtype == input.dtype,
-            dtBias.dtype == input.dtype, betaInput.dtype == input.dtype, state.dtype == .float32,
-            state.shape == [1, h, dv, dk], input.shape == [1, 4, h * (dk + r * (dk + dv))],
+            dtBias.dtype == input.dtype || dtBias.dtype == .float32, betaInput.dtype == input.dtype,
+            state.dtype == .float32,
+            state.shape == [1, h, dv, dk], input.shape == [1, t + 3, h * (dk + r * (dk + dv))],
             [.float32, .float16, .bfloat16].contains(input.dtype)
         {
-            let (y, next) = nemoDeltaDecode(
-                input: input, conv: conv1d.weight, gate: gate, decay: decayInput,
-                beta: betaInput, aLog: aLog, bias: dtBias, norm: oNorm, state: state,
-                eps: eps, floor: gdp.decay?.lowerBound.map { exp($0) } ?? 0)
+            func step(_ i: Int, _ previous: MLXArray) -> (MLXArray, MLXArray) {
+                let row = i ..< i + 1
+                return nemoDeltaDecode(
+                    input: t == 1 ? input : input[0..., i ..< i + 4], conv: conv1d.weight,
+                    gate: t == 1 ? gate : gate[0..., row],
+                    decay: t == 1 ? decayInput : decayInput[0..., row],
+                    beta: t == 1 ? betaInput : betaInput[0..., row], aLog: aLog,
+                    bias: dtBias, norm: oNorm, state: previous, eps: eps,
+                    floor: gdp.decay?.lowerBound.map { exp($0) } ?? 0)
+            }
+            let (y, next) = step(0, state)
+            if t == 2, let cache {
+                cache.saveSpeculativeCheckpoint(
+                    convState: input[0..., 1 ..< 4], recurrentState: next, advancedBy: 1)
+                let second = step(1, next)
+                cache[1] = second.1
+                return projectRows(oProj, concatenated([y, second.0], axis: 1))
+            }
             cache?[1] = next
             return oProj(y)
         }
@@ -484,33 +509,44 @@ private final class NemoIndexer: Module {
     }
 
     func keys(_ x: MLXArray, cache: NemoIndexerCache?) -> MLXArray {
-        let key = keyNorm(wk(x)).reshaped(x.dim(0), 1, x.dim(1), dsa.headDim)
+        let key = keyNorm(projectRows(wk, x)).reshaped(x.dim(0), 1, x.dim(1), dsa.headDim)
         return cache?.append(key) ?? key
     }
 
-    func callAsFunction(_ x: MLXArray, keys: MLXArray, mask: MLXArray?) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, keys: MLXArray) -> MLXArray {
         let b = x.dim(0)
         let t = x.dim(1)
         let n = keys.dim(2)
-        let q = wq(inputNorm(x)).reshaped(b, t, dsa.nHeads, dsa.headDim).swappedAxes(1, 2).asType(
-            .float32)
-        let w = (weights(x).asType(.float32) * pow(Float(dsa.headDim * dsa.nHeads), -0.5))
-            .swappedAxes(1, 2)[.ellipsis, .newAxis]
-        let kt = keys.asType(.float32).swappedAxes(-1, -2)
-        // Accumulate one index head at a time during prefill to bound score storage.
-        var scores: MLXArray
-        if t == 1 {
-            scores = (maximum(matmul(q, kt), 0) * w).sum(axis: 1, keepDims: true)
+        let q = wq(inputNorm(x)).reshaped(b, t, dsa.nHeads, dsa.headDim)
+        let w = weights(x).asType(.float32) * pow(Float(dsa.headDim * dsa.nHeads), -0.5)
+        let scores: MLXArray
+        if !training, let fused = nemoCausalIndexScores(q, keys, w) {
+            scores = fused
         } else {
-            func score(_ i: Int) -> MLXArray {
-                let range = i ..< i + 1
-                return maximum(matmul(q[0..., range], kt), 0) * w[0..., range]
-            }
-            scores = score(0)
-            for i in 1 ..< dsa.nHeads { scores = scores + score(i) }
+            scores = causalScores(q, keys, w)
         }
-        if let mask { scores = which(mask, scores, MLXArray(-Float.infinity)) }
         return argPartition(scores, kth: n - dsa.topK, axis: -1)[.ellipsis, (n - dsa.topK)...]
+    }
+
+    private func causalScores(_ queries: MLXArray, _ keys: MLXArray, _ weights: MLXArray)
+        -> MLXArray
+    {
+        let t = queries.dim(1)
+        let q = queries.swappedAxes(1, 2).asType(.float32)
+        let w = weights.swappedAxes(1, 2)[.ellipsis, .newAxis]
+        let kt = keys.asType(.float32).swappedAxes(-1, -2)
+        if t == 1 {
+            return (maximum(matmul(q, kt), 0) * w).sum(axis: 1, keepDims: true)
+        }
+        // Accumulate one index head at a time during prefill to bound score storage.
+        func score(_ i: Int) -> MLXArray {
+            let range = i ..< i + 1
+            return maximum(matmul(q[0..., range], kt), 0) * w[0..., range]
+        }
+        var scores = score(0)
+        for i in 1 ..< dsa.nHeads { scores = scores + score(i) }
+        let mask = createCausalMask(n: t, offset: keys.dim(2) - t)
+        return which(mask, scores, MLXArray(-Float.infinity))
     }
 }
 
@@ -536,9 +572,9 @@ private final class NemoAttention: Module {
     func callAsFunction(_ x: MLXArray, cache: CacheList?) -> MLXArray {
         let b = x.dim(0)
         let t = x.dim(1)
-        let q = qProj(x).reshaped(b, t, heads, dim).swappedAxes(1, 2)
-        var k = kProj(x).reshaped(b, 1, t, dim)
-        var v = vProj(x).reshaped(b, 1, t, dim)
+        let q = projectRows(qProj, x).reshaped(b, t, heads, dim).swappedAxes(1, 2)
+        var k = projectRows(kProj, x).reshaped(b, 1, t, dim)
+        var v = projectRows(vProj, x).reshaped(b, 1, t, dim)
         let topK = indexer.dsa.topK
         let scale = pow(Float(dim), -0.5)
         let indexCache = cache?[1] as? NemoIndexerCache
@@ -546,7 +582,28 @@ private final class NemoAttention: Module {
         let offset = kv?.offset ?? 0
         let n = offset + t
         let y: MLXArray
-        if n <= topK {
+        if t == 2 || (t == 1 && n > topK), let plain = kv as? KVCacheSimple {
+            let keys = indexer.keys(x, cache: indexCache)
+            (k, v) = plain.update(keys: k, values: v)
+            // A pair can straddle the sparse threshold. Match the visible prefix
+            // of each decode step, including ties at the selection boundary.
+            func attendRow(_ i: Int) -> MLXArray {
+                let row = i ..< (i + 1)
+                let length = offset + i + 1
+                let query = q[0..., 0..., row]
+                if length <= topK {
+                    return MLXFast.scaledDotProductAttention(
+                        queries: query, keys: k[0..., 0..., ..<length],
+                        values: v[0..., 0..., ..<length], scale: scale, mask: .none)
+                }
+                let indices = indexer(x[0..., row], keys: keys[0..., 0..., ..<length])
+                let rows = broadcast(indices.swappedAxes(2, 3), to: [b, 1, topK, dim])
+                return MLXFast.scaledDotProductAttention(
+                    queries: query, keys: takeAlong(k, rows, axis: 2),
+                    values: takeAlong(v, rows, axis: 2), scale: scale, mask: .none)
+            }
+            y = t == 1 ? attendRow(0) : concatenated([attendRow(0), attendRow(1)], axis: 2)
+        } else if n <= topK {
             // Every causal key fits. Save index keys for later decode without scoring them.
             if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }
             y = attentionWithCacheUpdate(
@@ -554,68 +611,52 @@ private final class NemoAttention: Module {
                 mask: t == 1 ? .none : .causal)
         } else {
             let keys = indexer.keys(x, cache: indexCache)
-            // Only a plain cache exposes rows for a sparse gather at decode.
             let plain = kv as? KVCacheSimple
             if let plain { (k, v) = plain.update(keys: k, values: v) }
-            if t <= 2, offset >= topK, plain != nil {
-                // Verify against the same visible prefix as decode. Even a masked future
-                // key can change which equal scores argPartition keeps at the cutoff.
-                func attendRow(_ i: Int) -> MLXArray {
-                    let row = i ..< (i + 1)
-                    let visible = keys[0..., 0..., ..<(offset + i + 1)]
-                    let indices = indexer(x[0..., row], keys: visible, mask: nil)
-                    let rows = broadcast(indices.swappedAxes(2, 3), to: [b, 1, topK, dim])
-                    return MLXFast.scaledDotProductAttention(
-                        queries: q[0..., 0..., row], keys: takeAlong(k, rows, axis: 2),
-                        values: takeAlong(v, rows, axis: 2), scale: scale, mask: .none)
-                }
-                y = t == 1 ? attendRow(0) : concatenated([attendRow(0), attendRow(1)], axis: 2)
-            } else {
-                // Native caches append each tile. Plain caches already hold the whole prefix.
-                let native = plain == nil ? kv : nil
-                func attend(_ range: Range<Int>, mask: MLXFast.ScaledDotProductAttentionMaskMode)
-                    -> MLXArray
-                {
-                    let rows = native == nil ? 0 ..< (offset + range.upperBound) : range
-                    return attentionWithCacheUpdate(
-                        queries: q[0..., 0..., range], keys: k[0..., 0..., rows],
-                        values: v[0..., 0..., rows], cache: native, scale: scale, mask: mask)
-                }
-                var parts = [MLXArray]()
-                let prefix = max(0, topK - offset)
-                if prefix > 0 { parts.append(attend(0 ..< prefix, mask: .causal)) }
-                // Limit each FP32 score tile to 32 MiB, or one row for very long inputs.
-                let tensorTiles =
-                    native == nil && !training && b == 1 && heads == 16
-                    && dim == 256 && topK <= 2048 && topK.isMultiple(of: 32)
-                    && n >= 2 * topK && nemoHasTensorOps
-                let scoreWidth = tensorTiles ? max(n, heads * topK) : n
-                let blockSize = max(1, min(512, (8 * 1024 * 1024) / b / scoreWidth))
-                for start in stride(from: prefix, to: t, by: blockSize) {
-                    let end = min(t, start + blockSize)
-                    let range = start ..< end
-                    let length = offset + end
-                    let causal = createCausalMask(n: range.count, offset: offset + start)
-                    let indices = indexer(
-                        x[0..., range], keys: keys[0..., 0..., ..<length], mask: causal)
-                    // The dense prefix guarantees at least topK visible rows for every query.
-                    if tensorTiles, length >= 2 * topK,
-                        let sparse = nemoSparseAttention(
-                            queries: q[0..., 0..., range], keys: k, values: v,
-                            indices: indices, scale: scale)
-                    {
-                        parts.append(sparse)
-                    } else {
-                        let selected = putAlong(
-                            MLXArray.zeros([b, 1, range.count, length], dtype: .bool),
-                            indices, values: MLXArray(true), axis: -1)
-                        parts.append(attend(range, mask: .array(selected & causal)))
-                    }
-                }
-                y = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+            // Native caches append each tile. Plain caches already hold the whole prefix.
+            let native = plain == nil ? kv : nil
+            func attend(_ range: Range<Int>, mask: MLXFast.ScaledDotProductAttentionMaskMode)
+                -> MLXArray
+            {
+                let rows = native == nil ? 0 ..< (offset + range.upperBound) : range
+                return attentionWithCacheUpdate(
+                    queries: q[0..., 0..., range], keys: k[0..., 0..., rows],
+                    values: v[0..., 0..., rows], cache: native, scale: scale, mask: mask)
             }
+            var parts = [MLXArray]()
+            let prefix = max(0, topK - offset)
+            if prefix > 0 { parts.append(attend(0 ..< prefix, mask: .causal)) }
+            // Limit each FP32 score tile to 32 MiB, or one row for very long inputs.
+            let tensorTiles =
+                native == nil && !training && b == 1 && heads == 16
+                && dim == 256 && topK <= 2048 && topK.isMultiple(of: 32)
+                && n >= 2 * topK && nemoHasTensorOps
+            let scoreWidth = tensorTiles ? max(n, heads * topK) : n
+            let blockSize = max(1, min(512, (8 * 1024 * 1024) / b / scoreWidth))
+            for start in stride(from: prefix, to: t, by: blockSize) {
+                let end = min(t, start + blockSize)
+                let range = start ..< end
+                let length = offset + end
+                let indices = indexer(
+                    x[0..., range], keys: keys[0..., 0..., ..<length])
+                // The dense prefix guarantees at least topK visible rows for every query.
+                if tensorTiles, length >= 2 * topK,
+                    let sparse = nemoSparseAttention(
+                        queries: q[0..., 0..., range], keys: k, values: v,
+                        indices: indices, scale: scale)
+                {
+                    parts.append(sparse)
+                } else {
+                    let causal = createCausalMask(n: range.count, offset: offset + start)
+                    let selected = putAlong(
+                        MLXArray.zeros([b, 1, range.count, length], dtype: .bool),
+                        indices, values: MLXArray(true), axis: -1)
+                    parts.append(attend(range, mask: .array(selected & causal)))
+                }
+            }
+            y = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
         }
-        return oProj(y.swappedAxes(1, 2).reshaped(b, t, heads * dim))
+        return projectRows(oProj, y.swappedAxes(1, 2).reshaped(b, t, heads * dim))
     }
 }
 
@@ -646,7 +687,7 @@ private final class NemoMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(squaredReLU(w1(x), limit: limit))
+        projectRows(w2, squaredReLU(projectRows(w1, x), limit: limit))
     }
 }
 
@@ -672,8 +713,9 @@ private final class NemoExperts: Module {
         var x = expandedDimensions(latent, axes: [-2, -3])
         var idx = indices
         var inverse: MLXArray?
-        // Match the internal MLXLMCommon shouldSortExpertRoutes thresholds.
-        let sorted = indices.size >= (w1 is QuantizedSwitchLinear ? 16 : 64)
+        // Verification must use the same gather as one row. For longer prompts,
+        // match MLXLMCommon's shouldSortExpertRoutes thresholds.
+        let sorted = indices.dim(1) > 2 && indices.size >= (w1 is QuantizedSwitchLinear ? 16 : 64)
         if sorted { (x, idx, inverse) = gatherSort(x: x, indices: indices) }
         x = squaredReLU(w1(x, idx, sortedIndices: sorted), limit: limit)
         x = w2(x, idx, sortedIndices: sorted)
@@ -705,7 +747,7 @@ private final class NemoMoE: Module {
     }
 
     func callAsFunction(_ x: MLXArray, shortcut: MLXArray) -> MLXArray {
-        let logits = gate(shortcut).asType(.float32)
+        let logits = projectRows(gate, shortcut).asType(.float32)
         let probs = sigmoid(logits)
         let selection = (moe.routerBiasSpace == "logit" ? logits : probs) + routerBiases
         let topExperts = moe.numExpertsPerTok
@@ -723,8 +765,8 @@ private final class NemoMoE: Module {
         }
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         weights = (weights * moe.routedScale).asType(shortcut.dtype)
-        let y = experts(down(shortcut), indices: indices)
-        return shared(x) + up(norm((y * weights[.ellipsis, .newAxis]).sum(axis: -2)))
+        let y = experts(projectRows(down, shortcut), indices: indices)
+        return shared(x) + projectRows(up, norm((y * weights[.ellipsis, .newAxis]).sum(axis: -2)))
     }
 }
 
@@ -912,7 +954,7 @@ private final class NemoPredictionHead: Module {
 
 /// A text-only NemoChonk model with recurrent and sparse attention blocks.
 /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
-public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
     @ModuleInfo private var mtp: NemoPredictionHead?
     private let model: NemoChonkModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -950,7 +992,7 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider, L
             return concatenated(
                 [lmHead(hidden[0..., 0 ..< 1]), lmHead(hidden[0..., 1...])], axis: 1)
         }
-        return lmHead(hidden)
+        return projectRows(lmHead, hidden)
     }
 
     package var hasPredictionHead: Bool { mtp != nil }

@@ -1,10 +1,11 @@
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
 import Testing
 
-@testable import MLXLLM
+@testable import MLXNemoChonk
 
 struct NemoChonkTests {
     static let configJSON = NemoChonkReferenceValues.configuration
@@ -91,6 +92,87 @@ struct NemoChonkTests {
     }
 
     @Test(
+        "Paired affine projections match two independent decode rows",
+        .enabled(if: Device.defaultDevice().deviceType == .gpu))
+    func pairedProjections() {
+        for bits in [4, 8] {
+            for width in [256, 8192] {
+                let linear = withRandomState(MLXRandom.RandomState(seed: 31)) {
+                    Linear(1024, width, bias: false)
+                }
+                linear.apply { $0.asType(.bfloat16) }
+                let layer = QuantizedLinear(linear, groupSize: 64, bits: bits, mode: .affine)
+                layer.train(false)
+                let x = MLXRandom.normal([1, 2, 1024], key: MLXRandom.key(8)).asType(.bfloat16)
+                let expected = concatenated([layer(x[0..., ..<1]), layer(x[0..., 1...])], axis: 1)
+                #expect(arrayEqual(projectRows(layer, x), expected).item(Bool.self))
+            }
+        }
+    }
+
+    @Test(
+        "With FP32 time biases, a verified pair has the same state as two decode steps",
+        .enabled(if: Device.defaultDevice().deviceType == .gpu))
+    func mixedPrecisionVerification() throws {
+        let json = Self.configJSON
+            .replacingOccurrences(of: "\"qk_head_dim\": 32", with: "\"qk_head_dim\": 128")
+            .replacingOccurrences(of: "\"v_head_dim\": 32", with: "\"v_head_dim\": 64")
+        let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let layer = withRandomState(MLXRandom.RandomState(seed: 37)) { NemoGDP(args) }
+        layer.apply { $0.asType(.bfloat16) }
+        try layer.update(
+            parameters: ModuleParameters.unflattened(["dt_bias": MLXArray([Float(0.3), -0.1])]),
+            verify: .noUnusedKeys)
+        quantize(model: layer) { path, _ -> (Int, Int, QuantizationMode)? in
+            ["q_proj", "k_proj", "v_proj", "o_gate", "o_proj"].contains(path)
+                ? (64, 4, .affine) : nil
+        }
+        layer.train(false)
+        try #require(try layer.prepareProjection())
+        let plain = MambaCache()
+        let verified = MambaCache()
+        for seed in 1 ... 3 {
+            let x = MLXRandom.normal([1, 2, args.hiddenSize], key: MLXRandom.key(UInt64(seed)))
+                .asType(.bfloat16)
+            let pair = layer(x, cache: verified, checkpoint: true)
+            let first = layer(x[0..., 0 ..< 1], cache: plain)
+            let accepted = plain.state
+            let second = layer(x[0..., 1...], cache: plain)
+            #expect(arrayEqual(pair, concatenated([first, second], axis: 1)).item(Bool.self))
+            for (a, b) in zip(plain.state, verified.state) {
+                #expect(arrayEqual(a, b).item(Bool.self))
+            }
+            try #require(verified.restoreSpeculativeCheckpoint())
+            for (a, b) in zip(accepted, verified.state) {
+                #expect(arrayEqual(a, b).item(Bool.self))
+            }
+            _ = layer(x[0..., 1...], cache: verified)
+        }
+    }
+
+    @Test(
+        "Tensor Ops index scores preserve the visible prefix across partial tiles",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func tensorIndexScores() throws {
+        let rows = 21
+        let columns = 255
+        let mask = createCausalMask(n: rows, offset: columns - rows)
+        let weights = MLXRandom.normal([1, rows, 4], key: MLXRandom.key(173)) * 0.04
+        for dtype in [DType.bfloat16, .float16] {
+            let q = MLXRandom.normal([1, rows, 4, 128], key: MLXRandom.key(171)).asType(dtype)
+            let k = MLXRandom.normal([1, 1, columns, 128], key: MLXRandom.key(172)).asType(dtype)
+            let scores = try #require(nemoCausalIndexScores(q, k, weights))
+            let dots = matmul(q.asType(.float32), k[0..., 0].asType(.float32).swappedAxes(-1, -2))
+            let expected = (maximum(dots, 0) * weights[.ellipsis, .newAxis])
+                .sum(axis: 2).expandedDimensions(axis: 1)
+            let error = which(mask, abs(scores - expected), MLXArray(0))
+            #expect(error.max().item(Float.self) < 1e-4)
+            #expect(((scores .== -Float.infinity) .== logicalNot(mask)).all().item(Bool.self))
+            #expect(nemoCausalIndexScores(q[0..., ..<1], k, weights[0..., ..<1]) == nil)
+        }
+    }
+
+    @Test(
         "Tensor Ops attention matches a causal mask with different keys per query",
         .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
     func tensorAttention() throws {
@@ -131,6 +213,9 @@ struct NemoChonkTests {
             )
             .replacingOccurrences(of: "\"head_dim\": 32,", with: "\"head_dim\": 256,")
             .replacingOccurrences(of: "\"topk\": 4", with: "\"topk\": 64")
+            .replacingOccurrences(of: "\"n_heads\": 2", with: "\"n_heads\": 4")
+            .replacingOccurrences(
+                of: "\"head_dim\": 256, \"norm_eps", with: "\"head_dim\": 128, \"norm_eps")
         let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
         let model = withRandomState(MLXRandom.RandomState(seed: 29)) { NemoChonkModel(args) }
         model.apply { $0.asType(.bfloat16) }
@@ -324,7 +409,7 @@ struct NemoChonkTests {
     func registeredModel() async throws {
         let model = try await LLMTypeRegistry.shared.createModel(
             configuration: Data(Self.configJSON.utf8), modelType: "nemochonk")
-        #expect(model is NemoChonkModel)
+        #expect(model is MLXLLM.NemoChonkModel)
         #expect(throws: KVCacheConfigurationError.self) {
             try model.newCache(parameters: GenerateParameters(maxKVSize: 64))
         }

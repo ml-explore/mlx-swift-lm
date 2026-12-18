@@ -1,9 +1,9 @@
 import CoreImage
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXNemoChonk
 
 private struct NanoVision: Decodable {
     let visionConfig: PixtralVisionConfiguration
@@ -135,15 +135,27 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
             throw VLMError.processing("Expected a single nonempty Mistral 5 prompt.")
         }
         let emit = state?[mtpEmitFlagKey] == true
-        if input.image == nil && !emit {
-            return try language.prepare(
-                LMInput(tokens: ids.reshaped(-1)), cache: cache, state: state, prefill: prefill)
+        let tokens = ids.reshaped(1, -1)
+        let shortText = input.image == nil && ids.size <= prefill.resolvedStepSize()
+        if shortText && !emit {
+            return .tokens(.init(tokens: ids.reshaped(-1)))
         }
-        let embeddings = language.embed(ids.reshaped(1, -1))
-        if let image = input.image { try insert(image, into: embeddings, ids: ids) }
+        let imageEmbeddings = try input.image.map { image in
+            let embeddings = language.embed(tokens)
+            try insert(image, into: embeddings, ids: ids)
+            return embeddings
+        }
+        func forward(_ range: Range<Int>) -> MLXArray {
+            let embeddings =
+                imageEmbeddings?[0..., range, 0...] ?? language.embed(tokens[0..., range])
+            return language.hidden(embeddings, cache: cache)
+        }
+        // Use the same prompt boundaries whether the drafter requests hidden states or not.
         var rows = [MLXArray]()
-        let processed = try prefill.forEachChunk(total: ids.size) { range in
-            let hidden = language.hidden(embeddings[0..., range, 0...], cache: cache)
+        let processed = try prefill.forEachChunk(
+            total: ids.size, reserving: shortText ? ids.size : 1
+        ) { range in
+            let hidden = forward(range)
             if emit {
                 rows.append(hidden)
                 asyncEval(hidden)
@@ -151,7 +163,7 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let last = language.hidden(embeddings[0..., processed..., 0...], cache: cache)
+        let last = forward(processed ..< ids.size)
         prefill.progress?(ids.size, ids.size)
         var output = LMOutput.State()
         if emit {

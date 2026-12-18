@@ -194,13 +194,14 @@ struct NemoChonkVisionTests {
         let model = try predictionModel()
         let plain = try model.newCache(parameters: nil)
         let verified = try model.newCache(parameters: nil)
-        let prompt = MLXArray([1, 2, 3, 4, 5]).reshaped(1, -1)
+        // The first verification pair crosses the four-key index threshold.
+        let prompt = MLXArray([1, 2, 3]).reshaped(1, -1)
         _ = model(prompt, cache: plain)
         _ = model(prompt, cache: verified)
         var state = LMOutput.State()
         state[mtpEmitFlagKey] = true
         state[mtpCacheCheckpointIndexKey] = 1
-        for token in 6 ... 9 {
+        for token in 4 ... 9 {
             _ = model(MLXArray([token]).reshaped(1, 1), cache: plain)
             let pair = LMInput.Text(tokens: MLXArray([token, 42]).reshaped(1, 2))
             _ = model(pair, cache: verified, state: state)

@@ -89,8 +89,8 @@ private let deltaDecodeKernel = MLXFast.metalKernel(
         threadgroup float factors[4];
         threadgroup float gated[64];
         if (tid == 0) {
-            float a = float(T(float(decay[h]) + float(bias[h])));
-            float dt = float(T(max(a, 0.f) + log1p(exp(-abs(a)))));
+            float a = float(DecayT(float(decay[h]) + float(bias[h])));
+            float dt = float(DecayT(max(a, 0.f) + log1p(exp(-abs(a)))));
             factors[0] = float(T(max(params[1], exp(-exp(float(aLog[h])) * dt))));
             for (int r = 0; r < 3; ++r) {
                 factors[1 + r] = float(T(1.f / (1.f + exp(-float(beta[r * H + h])))));
@@ -153,7 +153,7 @@ func nemoDeltaDecode(
     let heads = state.dim(1)
     let result = deltaDecodeKernel(
         [input, conv, gate, decay, beta, aLog, bias, norm, state, MLXArray([eps, floor])],
-        template: [("T", input.dtype), ("H", heads)],
+        template: [("T", input.dtype), ("DecayT", bias.dtype), ("H", heads)],
         grid: (heads * 256, 1, 1), threadGroup: (256, 1, 1),
         outputShapes: [gate.shape, state.shape], outputDTypes: [input.dtype, .float32])
     return (result[0], result[1])

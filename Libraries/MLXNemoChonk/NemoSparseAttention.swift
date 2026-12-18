@@ -87,3 +87,67 @@ func nemoSparseAttention(
     let probs = softmax(logits * scale, axis: -1).asType(queries.dtype)
     return multiply(probs, values, scores: false).swappedAxes(1, 2)
 }
+
+// Accumulate the four index heads in registers. Only the final causal scores
+// cross the memory boundary, even when the prefix is much longer than the tile.
+private let indexTile = MLXFast.metalKernel(
+    name: "nemo_index_tile", inputNames: ["q", "keys", "weights", "sizes"],
+    outputNames: ["out"],
+    source: """
+        using namespace mpp::tensor_ops;
+        constexpr auto desc = matmul2d_descriptor(
+            16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, metal::execution_simdgroup> op;
+        auto a = op.get_left_input_cooperative_tensor<T, T, float>();
+        auto b = op.get_right_input_cooperative_tensor<T, T, float>();
+        using Left = decltype(op.get_left_input_cooperative_tensor<T, T, float>());
+        using Right = decltype(op.get_right_input_cooperative_tensor<T, T, float>());
+        auto c = op.get_destination_cooperative_tensor<Left, Right, float>();
+        auto scores = op.get_destination_cooperative_tensor<Left, Right, float>();
+        const int rows = sizes[0], cols = sizes[1];
+        const int row = 16 * threadgroup_position_in_grid.y;
+        const int col = 32 * threadgroup_position_in_grid.x;
+        for (int i = 0; i < scores.get_capacity(); ++i) scores[i] = 0;
+        for (int h = 0; h < 4; ++h) {
+            for (int i = 0; i < c.get_capacity(); ++i) c[i] = 0;
+            for (int k = 0; k < 128; k += 32) {
+                for (int i = 0; i < a.get_capacity(); ++i) {
+                    auto p = a.get_multidimensional_index(i);
+                    int r = min(row + int(p[1]), rows - 1);
+                    a[i] = q[(r * 4 + h) * 128 + k + p[0]];
+                }
+                for (int i = 0; i < b.get_capacity(); ++i) {
+                    auto p = b.get_multidimensional_index(i);
+                    int j = min(col + int(p[0]), cols - 1);
+                    b[i] = keys[j * 128 + k + p[1]];
+                }
+                op.run(a, b, c);
+            }
+            for (int i = 0; i < c.get_capacity(); ++i) {
+                auto p = c.get_multidimensional_index(i);
+                int r = min(row + int(p[1]), rows - 1);
+                scores[i] += max(float(c[i]), 0.0f) * weights[r * 4 + h];
+            }
+        }
+        for (int i = 0; i < scores.get_capacity(); ++i) {
+            auto p = scores.get_multidimensional_index(i);
+            int r = row + p[1], j = col + p[0];
+            if (r < rows && j < cols)
+                out[r * cols + j] = j <= cols - rows + r ? float(scores[i]) : -INFINITY;
+        }
+        """,
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
+
+func nemoCausalIndexScores(_ q: MLXArray, _ keys: MLXArray, _ weights: MLXArray) -> MLXArray? {
+    let t = q.dim(1)
+    let n = keys.dim(2)
+    guard nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu,
+        t >= 16, n >= t, q.shape == [1, t, 4, 128], keys.shape == [1, 1, n, 128],
+        q.dtype == .bfloat16 || q.dtype == .float16, keys.dtype == q.dtype,
+        weights.shape == [1, t, 4], weights.dtype == .float32
+    else { return nil }
+    return indexTile(
+        [q, keys, weights, MLXArray([Int32(t), Int32(n)])], template: [("T", q.dtype)],
+        grid: ((n + 31) / 32 * 32, (t + 15) / 16, 1), threadGroup: (32, 1, 1),
+        outputShapes: [[1, 1, t, n]], outputDTypes: [.float32])[0]
+}
