@@ -244,6 +244,7 @@ public enum IntegrationTestModelIDs {
     public static let llm = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
     public static let vlm = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
     public static let lfm2 = "mlx-community/LFM2-2.6B-Exp-4bit"
+    public static let lfm3 = "LiquidAI/LFM3-1.7B-MLX-4bit"
     public static let glm4 = "mlx-community/GLM-4-9B-0414-4bit"
     public static let mistral3 = "mlx-community/Ministral-3-3B-Instruct-2512-4bit"
     public static let nemotron = "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit"
@@ -1397,7 +1398,9 @@ public enum ToolCallTests {
         )
     }
 
-    public static func nemotronEndToEndGeneration(container: LLModelContainer) async throws {
+    public static func nemotronEndToEndGeneration(
+        container: LLModelContainer, enableThinking: Bool = false
+    ) async throws {
         let input = UserInput(
             chat: [
                 .system(
@@ -1406,11 +1409,11 @@ public enum ToolCallTests {
                 .user("What's the weather in Tokyo?"),
             ],
             tools: [weatherToolSchema],
-            additionalContext: ["enable_thinking": false]
+            additionalContext: ["enable_thinking": enableThinking]
         )
 
         let (result, toolCalls) = try await generateWithTools(
-            container: container, input: input, maxTokens: 150)
+            container: container, input: input, maxTokens: enableThinking ? 300 : 150)
 
         print("Nemotron Output:", result)
         print("Nemotron Tool Calls:", toolCalls)
