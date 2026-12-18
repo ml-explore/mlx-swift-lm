@@ -64,6 +64,7 @@ Currently supported model types are:
 - GLM4
 - GLM4MOE
 - AceReason
+- NemoChonk Nano 95B-A7B (text only)
 - NemotronH
 
 See [llm-tool](../../Tools/llm-tool)

@@ -1,0 +1,458 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+
+struct NemoChonkTests {
+    static let configJSON = NemoChonkReferenceValues.configuration
+    static var tokens: MLXArray { MLXArray([3, 17, 5, 9, 22, 41, 8, 30, 12, 7]).reshaped(1, 10) }
+
+    static func makeModel() throws -> NemoChonkModel {
+        let config = try JSONDecoder().decode(
+            NemoChonkConfiguration.self, from: Data(configJSON.utf8))
+        try config.validateModelConfiguration()
+        let model = withRandomState(MLXRandom.RandomState(seed: 0)) { NemoChonkModel(config) }
+        eval(model)
+        return model
+    }
+
+    @Test("Six compatible GDP projections share storage and track parameter replacement")
+    func fusedInputProjection() throws {
+        let args = try JSONDecoder().decode(
+            NemoChonkConfiguration.self, from: Data(Self.configJSON.utf8))
+        let wide = NemoGDP(args)
+        quantize(model: wide, groupSize: 64, bits: 8)
+        #expect(try !wide.prepareProjection())
+        let layer = withRandomState(MLXRandom.RandomState(seed: 12)) { NemoGDP(args) }
+        layer.train(false)
+        #expect(try !layer.prepareProjection())
+        quantize(model: layer) { path, _ -> (Int, Int, QuantizationMode)? in
+            path.hasSuffix("_proj") || path == "o_gate" ? (64, 4, .affine) : nil
+        }
+        let input = MLXArray.ones([1, 1, args.hiddenSize])
+        let original = layer(input, cache: nil)
+        let prompt = MLXArray.ones([1, 4, args.hiddenSize])
+        let prefill = layer(prompt, cache: nil)
+        eval(original, prefill)
+        try #require(try layer.prepareProjection())
+        #expect(arrayEqual(original, layer(input, cache: nil)).item(Bool.self))
+        #expect(arrayEqual(prefill, layer(prompt, cache: nil)).item(Bool.self))
+        let scales = try #require((layer.vProj as? QuantizedLinear)?.scales)
+        try layer.update(
+            parameters: ModuleParameters.unflattened(["v_proj.scales": scales * 0.5]),
+            verify: .noUnusedKeys)
+        let updated = layer(input, cache: nil)
+        #expect(!arrayEqual(original, updated).item(Bool.self))
+        try #require(try layer.prepareProjection())
+        #expect(arrayEqual(updated, layer(input, cache: nil)).item(Bool.self))
+        try layer.update(
+            modules: ModuleChildren(values: [
+                "o_gate": .value(
+                    Linear(args.hiddenSize, args.gdp.nVHeads * args.gdp.vHeadDim, bias: false))
+            ]),
+            verify: .noUnusedKeys)
+        #expect(try !layer.prepareProjection())
+    }
+
+    @Test("DeltaProduct decode matches the reference across successive cache updates")
+    func fusedDecode() throws {
+        let json = Self.configJSON
+            .replacingOccurrences(of: "\"qk_head_dim\": 32", with: "\"qk_head_dim\": 128")
+            .replacingOccurrences(of: "\"v_head_dim\": 32", with: "\"v_head_dim\": 64")
+        let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        for dtype in [DType.float32, .bfloat16] {
+            let layer = withRandomState(MLXRandom.RandomState(seed: 17)) { NemoGDP(args) }
+            layer.apply { $0.asType(dtype) }
+            let reference = MambaCache()
+            let decode = MambaCache()
+            for step in 1 ... 6 {
+                let x = MLXRandom.normal([1, 1, args.hiddenSize], key: MLXRandom.key(UInt64(step)))
+                    .asType(dtype)
+                layer.train(true)
+                let expected = layer(x, cache: reference)
+                layer.train(false)
+                let actual = layer(x, cache: decode)
+                let history = try #require(decode[0])
+                let previous = try #require(reference[0])
+                #expect(arrayEqual(history, previous).item(Bool.self))
+                let state = try #require(decode[1])
+                let expectedState = try #require(reference[1])
+                let tolerance: Float = dtype == .float32 ? 1e-4 : 0.025
+                for (a, b) in [(actual, expected), (state, expectedState)] {
+                    let diff = a.asType(.float32) - b.asType(.float32)
+                    let rel = sqrt((diff * diff).sum() / (b * b).asType(.float32).sum())
+                    #expect(rel.item(Float.self) < tolerance, "\(dtype), step \(step)")
+                }
+            }
+        }
+    }
+
+    @Test(
+        "Tensor Ops attention matches a causal mask with different keys per query",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func tensorAttention() throws {
+        let indices = MLXArray(
+            (0 ..< 7).flatMap { i in
+                (0 ..< 64).map { j in Int32((j * 17 + i) % 128) }
+            }
+        ).reshaped(1, 1, 7, 64)
+        let mask = putAlong(
+            MLXArray.zeros([1, 1, 7, 134], dtype: .bool), indices,
+            values: MLXArray(true), axis: -1)
+        for dtype in [DType.float16, .bfloat16] {
+            let q = MLXRandom.normal([1, 16, 7, 256], key: MLXRandom.key(1)).asType(dtype)
+            let k = MLXRandom.normal([1, 1, 134, 256], key: MLXRandom.key(2)).asType(dtype)
+            let v = MLXRandom.normal([1, 1, 134, 256], key: MLXRandom.key(3)).asType(dtype)
+            let actual = try #require(
+                nemoSparseAttention(
+                    queries: q, keys: k, values: v, indices: indices, scale: 0.0625))
+            let expected = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: 0.0625, mask: .array(mask))
+            #expect(abs(actual - expected).max().item(Float.self) < 0.015)
+            #expect(
+                nemoSparseAttention(
+                    queries: q, keys: k, values: v, indices: indices[.ellipsis, ..<63],
+                    scale: 0.0625) == nil)
+        }
+    }
+
+    @Test(
+        "Tensor Ops prefill preserves causal selection across a cached prefix",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func tensorPrefill() throws {
+        let json = Self.configJSON
+            .replacingOccurrences(of: "\"num_hidden_layers\": 6", with: "\"num_hidden_layers\": 1")
+            .replacingOccurrences(of: "M-*EME", with: "*")
+            .replacingOccurrences(
+                of: "\"num_attention_heads\": 4", with: "\"num_attention_heads\": 16"
+            )
+            .replacingOccurrences(of: "\"head_dim\": 32,", with: "\"head_dim\": 256,")
+            .replacingOccurrences(of: "\"topk\": 4", with: "\"topk\": 64")
+        let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let model = withRandomState(MLXRandom.RandomState(seed: 29)) { NemoChonkModel(args) }
+        model.apply { $0.asType(.bfloat16) }
+        func run(training: Bool) throws -> MLXArray {
+            model.train(training)
+            let cache = try model.newCache(parameters: nil)
+            eval(model(MLXArray(0 ..< 63).reshaped(1, -1), cache: cache))
+            let logits = model(MLXArray(63 ..< 145).reshaped(1, -1), cache: cache)
+            eval(logits)
+            return logits.asType(.float32)
+        }
+        let reference = try run(training: true)
+        let diff = try run(training: false) - reference
+        let relative = sqrt((diff * diff).sum() / (reference * reference).sum())
+        #expect(relative.item(Float.self) < 0.02)
+    }
+
+    @Test("NemoChonk logits match mlx-lm before and after sparse selection")
+    func referenceLogits() throws {
+        let model = try Self.makeModel()
+        let parameters = model.parameters().flattened().sorted { $0.0 < $1.0 }
+        for dtype in [DType.float32, .bfloat16] {
+            var weights = [String: MLXArray]()
+            for (i, (name, param)) in parameters.enumerated() {
+                let key = MLXRandom.key(UInt64(i))
+                var w = MLXRandom.uniform(-0.125 ..< 0.125, param.shape, key: key)
+                if param.ndim == 1 && (name.hasSuffix("weight") || name.hasSuffix("o_norm")) {
+                    w = w + 1
+                }
+                weights[name] = w.asType(dtype)
+            }
+            try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+            let expected =
+                dtype == .float32
+                ? NemoChonkReferenceValues.float32 : NemoChonkReferenceValues.bfloat16
+            let tolerance: Float = dtype == .float32 ? MatmulPrecision.splitTolerance : 0.04
+            for (i, tokens) in NemoChonkReferenceValues.prompts.enumerated() {
+                let logits = model(MLXArray(tokens).reshaped(1, -1), cache: nil)
+                let actual = logits[0, -1, ..<expected[i].count].asType(.float32)
+                let error = abs(actual - MLXArray(expected[i])).max().item(Float.self)
+                #expect(error < tolerance, "\(dtype), prompt \(i)")
+            }
+        }
+    }
+
+    // Generate MLX_NEMOCHONK_REFERENCE with tools/nemochonk-reference.py
+    // --checkpoint "$MLX_NEMOCHONK_MODEL" --output "$MLX_NEMOCHONK_REFERENCE".
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MLX_NEMOCHONK_MODEL"] != nil))
+    func localCheckpointMatchesPython() throws {
+        let env = ProcessInfo.processInfo.environment
+        let path = try #require(env["MLX_NEMOCHONK_MODEL"])
+        let reference = try #require(env["MLX_NEMOCHONK_REFERENCE"])
+        let directory = URL(fileURLWithPath: path)
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: data)
+        try args.validateModelConfiguration()
+        let model = NemoChonkModel(args)
+        try loadWeights(
+            modelDirectory: directory, model: model,
+            perLayerQuantization: base.perLayerQuantization)
+        let arrays = try loadArrays(url: URL(fileURLWithPath: reference))
+        let tokens = try #require(arrays["tokens"])
+        let expected = try #require(arrays["logits"])
+        let cache = try model.newCache(parameters: nil)
+        let actual = model(tokens, cache: cache)[0..., -1, 0...].asType(.float32)
+        try #require(actual.shape == expected.shape)
+        let diff = actual - expected
+        let relativeError = sqrt((diff * diff).sum() / (expected * expected).sum())
+        #expect(relativeError.item(Float.self) < 0.02)
+    }
+
+    @Test("Index cache rejects keys with a different width than the saved configuration")
+    func invalidIndexWidth() throws {
+        let model = try Self.makeModel()
+        let cache = try model.newCache(parameters: nil)
+        let list = try #require(cache[1] as? CacheList)
+        let index = list[1]
+        let old = try type(of: index).restore(
+            state: [MLXArray.zeros([1, 1, 2, 32])], metaState: [""])
+        #expect(old.metaState == index.metaState)
+        #expect(throws: (any Error).self) {
+            try type(of: index).restore(
+                state: [MLXArray.zeros([1, 1, 2, 16])], metaState: index.metaState)
+        }
+    }
+
+    @Test("NemoChonk prefill and decode agree across the sparse attention threshold")
+    func chunkedMatchesFull() throws {
+        let model = try Self.makeModel()
+        let cache = try model.newCache(parameters: nil)
+        #expect(cache.count == 3)
+        let full = model(Self.tokens, cache: nil)
+        let chunks = [0 ..< 3, 3 ..< 8, 8 ..< 9, 9 ..< 10].map {
+            model(Self.tokens[0..., $0], cache: cache)
+        }
+        let joined = concatenated(chunks, axis: 1)
+        eval(full, joined)
+        #expect(abs(full - joined).max().item(Float.self) < MatmulPrecision.splitTolerance)
+    }
+
+    @Test("A sparse prefill tile boundary preserves the causal prefix")
+    func tiledPrefill() throws {
+        let model = try Self.makeModel()
+        let tokens = MLXArray(0 ..< 521).reshaped(1, -1) % 256
+        let full = model(tokens, cache: nil)
+        let cache = try model.newCache(parameters: nil)
+        let prefix = model(tokens[0..., ..<257], cache: cache)
+        let rest = model(tokens[0..., 257...], cache: cache)
+        let diff = full - concatenated([prefix, rest], axis: 1)
+        #expect(abs(diff).max().item(Float.self) < MatmulPrecision.splitTolerance)
+    }
+
+    @Test("Next-token projection preserves logits and the full cache prefix")
+    func nextTokenProjection() throws {
+        let model = try Self.makeModel()
+        quantize(model: model) { path, _ -> (Int, Int, QuantizationMode)? in
+            path == "lm_head" ? (64, 8, .affine) : nil
+        }
+        let tokens = MLXArray(0 ..< 192).reshaped(1, -1)
+        let full = model(tokens, cache: nil)
+        let cache = try model.newCache(parameters: nil)
+        let next = model.nextTokenLogits(.init(tokens: tokens), cache: cache, state: nil).logits
+        #expect(next.dim(1) < tokens.dim(1))
+        #expect(arrayEqual(next[0, -1], full[0, -1]).item(Bool.self))
+        let list = try #require(cache[1] as? CacheList)
+        #expect(list[0].offset == tokens.dim(1))
+        #expect(list[1].offset == tokens.dim(1))
+    }
+
+    @Test("Single-token routing keeps biased selection separate from sigmoid weights")
+    func decodeRouting() throws {
+        for space in ["score", "logit"] {
+            let json = Self.configJSON.replacingOccurrences(of: "score", with: space)
+            let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+            let model = withRandomState(MLXRandom.RandomState(seed: 0)) { NemoChonkModel(args) }
+            let bias = MLXArray([Float(1), 0, -1, 0, 0.5, 0, -0.5, 0])
+            try model.update(
+                parameters: ModuleParameters.unflattened([
+                    "model.layers.1.mlp.router_biases": bias,
+                    "model.layers.2.mlp.router_biases": bias,
+                ]), verify: .noUnusedKeys)
+            let token = Self.tokens[0..., ..<1]
+            model.train(true)
+            let expected = model(token, cache: nil)
+            eval(expected)
+            model.train(false)
+            let actual = model(token, cache: nil)
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
+    @Test("Quantized KV and index keys stay aligned across sparse prefill and decode")
+    func quantizedCache() throws {
+        let model = try Self.makeModel()
+        var cache = try model.newCache(parameters: nil)
+        eval(model(Self.tokens[0..., ..<3], cache: cache))
+        maybeQuantizeKVCache(cache: &cache, kvBits: 8, kvGroupSize: 32)
+        let list = try #require(cache[1] as? CacheList)
+        try #require(list[0] is QuantizedKVCache)
+        #expect(list[1] is any AuxiliaryKVCache)
+        let other = cache.map { $0.copy() }
+        let chunk = model(Self.tokens[0..., 3 ..< 9], cache: cache)
+        let last = model(Self.tokens[0..., 9...], cache: cache)
+        let steps = (3 ..< 10).map { model(Self.tokens[0..., $0 ..< ($0 + 1)], cache: other) }
+        let diff = concatenated([chunk, last], axis: 1) - concatenated(steps, axis: 1)
+        #expect(abs(diff).max().item(Float.self) < MatmulPrecision.splitTolerance)
+        #expect(list[0].offset == 10)
+        #expect(list[1].offset == 10)
+    }
+
+    @Test("DeltaProduct matches the CPU recurrence for multiple tokens and reflections")
+    func deltaProductFallback() {
+        func run() -> (MLXArray, MLXArray) {
+            let q = MLXArray(0 ..< 96).asType(.float32).reshaped(1, 3, 1, 32) / 256
+            let k = MLXArray(0 ..< 192).asType(.float32).reshaped(1, 6, 1, 32) / 1024
+            let v = MLXArray(0 ..< 24).asType(.float32).reshaped(1, 6, 1, 4) / 32
+            let result = nemoDeltaProduct(
+                q: q, k: k, v: v, decay: MLXArray.ones([1, 3, 1]) * 0.75,
+                beta: MLXArray.ones([1, 6, 1]) * 0.5, state: MLXArray.ones([1, 1, 4, 32]))
+            eval(result.0, result.1)
+            return result
+        }
+        let (expected, state) = Device.withDefaultDevice(.cpu) { run() }
+        let (actual, next) = run()
+        #expect(abs(actual - expected).max().item(Float.self) < 1e-5)
+        #expect(abs(next - state).max().item(Float.self) < 1e-5)
+    }
+
+    @Test("NemoChonk registers as a text model and rejects a bounded cache")
+    func registeredModel() async throws {
+        let model = try await LLMTypeRegistry.shared.createModel(
+            configuration: Data(Self.configJSON.utf8), modelType: "nemochonk")
+        #expect(model is NemoChonkModel)
+        #expect(throws: KVCacheConfigurationError.self) {
+            try model.newCache(parameters: GenerateParameters(maxKVSize: 64))
+        }
+    }
+
+    @Test("Appending past a buffer boundary preserves the prefix after trimming")
+    func indexCacheGrowth() throws {
+        let model = try Self.makeModel()
+        let cache = try model.newCache(parameters: nil)
+        let list = try #require(cache[1] as? CacheList)
+        // Fill one allocation step, trim one token, then grow into the next step.
+        let step = 256
+        let kept = step - 1
+        _ = model(MLXArray.zeros([1, step], dtype: .int32), cache: cache)
+        let prefix = list[1].state[0][.ellipsis, ..<kept, 0...]
+        eval(prefix)
+        #expect(list.trim(1) == 1)
+        _ = model(Self.tokens, cache: cache)
+        #expect(list[1].offset == kept + Self.tokens.dim(1))
+        #expect(arrayEqual(list[1].state[0][.ellipsis, ..<kept, 0...], prefix).item(Bool.self))
+    }
+
+    @Test("Sparse index keys survive a prompt cache round trip and trim independently")
+    func indexCacheRoundTrip() throws {
+        let model = try Self.makeModel()
+        let cache = try model.newCache(parameters: nil)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nemo-\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        _ = model(Self.tokens[0..., ..<9], cache: cache)
+        try savePromptCache(url: url, cache: cache)
+        let (restored, _) = try loadPromptCache(url: url)
+        let list = try #require(restored[1] as? CacheList)
+        #expect(list[1] is any AuxiliaryKVCache)
+        #expect(list[1].state.map { $0.shape } == [[1, 1, 9, 32]])
+        let copy = list[1].copy()
+        #expect(copy.trim(3) == 3)
+        #expect(copy.offset == 6)
+        #expect(list[1].offset == 9)
+
+        let next = Self.tokens[0..., 9...]
+        let expected = model(next, cache: cache)
+        let actual = model(next, cache: restored)
+        #expect(arrayEqual(actual, expected).item(Bool.self))
+        #expect(list[1].offset == 10)
+    }
+
+    @Test("NemoChonk rejects unsupported head counts and malformed block patterns")
+    func invalidConfiguration() throws {
+        let config = Self.configJSON
+        for (invalid, field) in [
+            (config.replacingOccurrences(of: "M-*EME", with: "M--EME"), "hybrid_layer_pattern"),
+            (
+                config.replacingOccurrences(of: "\"n_v_heads\": 2", with: "\"n_v_heads\": 1"),
+                "n_v_heads"
+            ),
+            (
+                config.replacingOccurrences(
+                    of: "\"num_experts_per_tok\": 2", with: "\"num_experts_per_tok\": 9"),
+                "num_experts_per_tok"
+            ),
+        ] {
+            let args = try JSONDecoder().decode(
+                NemoChonkConfiguration.self, from: Data(invalid.utf8))
+            do {
+                try args.validateModelConfiguration()
+                Issue.record("Accepted invalid \(field)")
+            } catch ModelFactoryError.invalidConfiguration(let reason) {
+                #expect(reason.contains(field))
+            }
+        }
+    }
+
+    @Test("NemoChonk routes quantized experts with the checkpoint's names")
+    func quantizedExperts() throws {
+        for (bits, group, mode) in [
+            (2, 32, QuantizationMode.affine), (3, 64, .affine), (4, 32, .mxfp4),
+        ] {
+            let json = Self.configJSON.replacingOccurrences(
+                of: "\"expert_latent_dim\": 32", with: "\"expert_latent_dim\": 64")
+            let config = try JSONDecoder().decode(
+                NemoChonkConfiguration.self, from: Data(json.utf8))
+            let model = withRandomState(MLXRandom.RandomState(seed: 0)) { NemoChonkModel(config) }
+            quantize(model: model) { path, _ -> (Int, Int, QuantizationMode)? in
+                if path.contains("switch_mlp") { return (group, bits, mode) }
+                if path.hasSuffix("q_proj") || path == "lm_head" || path == "model.embed_tokens" {
+                    return (64, 8, .affine)
+                }
+                return nil
+            }
+            let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+            #expect(weights["model.layers.1.mlp.switch_mlp.w1.scales"] != nil)
+            #expect(weights["model.layers.2.mlp.switch_mlp.w2.scales"] != nil)
+            let output = model(Self.tokens, cache: nil)
+            #expect(output.shape == [1, 10, 256])
+            #expect(abs(output).max().item(Float.self).isFinite)
+            let cache = try model.newCache(parameters: nil)
+            eval(model(Self.tokens, cache: cache))
+            let next = model(Self.tokens[0..., ..<1], cache: cache)
+            #expect(abs(next).max().item(Float.self).isFinite)
+        }
+    }
+
+    @Test("NemoChonk applies decay once per token and reads after the last reflection")
+    func deltaProduct() {
+        let q = MLXArray.ones([1, 2, 1, 32])
+        let k = MLXArray.eye(32)[..<3]
+        let keys = concatenated([k, k], axis: 0).reshaped(1, 6, 1, 32)
+        let values = MLXArray([Float(2), 4, 6, 8, 10, 12]).reshaped(1, 6, 1, 1)
+        let (y, state) = nemoDeltaProduct(
+            q: q, k: keys, v: values, decay: MLXArray.ones([1, 2, 1]) * 0.5,
+            beta: MLXArray.ones([1, 6, 1]) * 0.5, state: MLXArray.zeros([1, 1, 1, 32]))
+        // Basis keys give s = 0.25 * previous + 0.5 * value. Queries sum the three entries.
+        #expect(y.asArray(Float.self) == [6, 16.5])
+        #expect(state[0, 0, 0, ..<3].asArray(Float.self) == [4.25, 5.5, 6.75])
+    }
+
+    @Test("NemoChonk keeps recurrent state separate across batches and heads")
+    func recurrentState() {
+        let q = MLXArray.ones([2, 1, 2, 128])
+        let k = MLXArray.zeros([2, 3, 2, 128])
+        let v = MLXArray.ones([2, 3, 2, 64])
+        let decay = MLXArray([Float(1), 0.5, 0.25, 0.125]).reshaped(2, 1, 2)
+        let initial = MLXArray.ones([2, 2, 64, 128])
+        let (output, state) = nemoDeltaProduct(
+            q: q, k: k, v: v, decay: decay, beta: MLXArray.ones([2, 3, 2]), state: initial)
+        #expect(abs(state - decay.reshaped(2, 2, 1, 1)).max().item(Float.self) == 0)
+        #expect(abs(output - decay[.ellipsis, .newAxis] * 128).max().item(Float.self) == 0)
+    }
+}

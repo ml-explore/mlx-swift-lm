@@ -107,6 +107,7 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `jamba` | Jamba |
 | `apertus` | Apertus |
 | `nanochat` | NanoChat |
+| `nemochonk` | NemoChonk Nano 95B-A7B (text only, no MTP) |
 | `nemotron_h` | Nemotron H |
 | `afmoe` | AfMoE |
 | `bailing_moe` | Bailing MoE |
