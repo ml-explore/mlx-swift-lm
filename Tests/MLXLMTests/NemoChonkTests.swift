@@ -399,6 +399,19 @@ struct NemoChonkTests {
         }
     }
 
+    @Test("Expert-only MXFP4 leaves dense NemoChonk blocks unchanged")
+    func expertOnlyQuantization() throws {
+        let model = try Self.makeModel()
+        quantize(model: model) { path, _ -> (Int, Int, QuantizationMode)? in
+            path.contains("switch_mlp") ? (32, 4, .mxfp4) : nil
+        }
+        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        #expect(weights["model.layers.0.linear_attn.q_proj.weight"] != nil)
+        #expect(weights["model.layers.0.linear_attn.q_proj.scales"] == nil)
+        #expect(weights["model.layers.1.mlp.switch_mlp.w1.scales"] != nil)
+        #expect(abs(model(Self.tokens, cache: nil)).max().item(Float.self).isFinite)
+    }
+
     @Test("NemoChonk routes quantized experts with the checkpoint's names")
     func quantizedExperts() throws {
         for (bits, group, mode) in [

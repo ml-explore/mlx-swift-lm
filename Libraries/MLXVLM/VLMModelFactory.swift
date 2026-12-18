@@ -105,6 +105,7 @@ public enum VLMTypeRegistry {
         "smolvlm": create(SmolVLM2Configuration.self, SmolVLM2.init),
         "fastvlm": create(FastVLMConfiguration.self, FastVLM.init),
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
+        "mistral_large5": { try NemoChonkVLM(data: $0) },
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
         "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
@@ -152,6 +153,9 @@ public enum VLMProcessorTypeRegistry {
             SmolVLMProcessorConfiguration.self, SmolVLMProcessor.init),
         "FastVLMProcessor": create(
             FastVLMProcessorConfiguration.self, FastVLMProcessor.init),
+        "NemoChonkProcessor": { data, tokenizer in
+            try NemoChonkProcessor(data: data, tokenizer: tokenizer)
+        },
         "PixtralProcessor": create(
             PixtralProcessorConfiguration.self, PixtralProcessor.init),
         "Mistral3Processor": create(
@@ -599,6 +603,10 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    if processorType == "NemoChonkProcessor" {
+        return VLMProcessorConfiguration(
+            data: context.configurationData, processorType: processorType)
     }
     // LFM2-VL image settings can span both files.
     if processorType == "Lfm2VlProcessor",

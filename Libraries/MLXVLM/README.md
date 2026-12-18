@@ -586,3 +586,11 @@ An image or video request then throws `OnDemandComponentError.unavailable(.visio
 Use `componentLoading: .immediate` to load vision together with the language model,
 including when converting a checkpoint. The model memory report includes the
 vision component after it loads.
+
+## Mistral 5 Nano
+
+Use VLMModelFactory with the MLX Community NemoChonk Nano oQ3e or oQ4e
+checkpoint (model type `mistral_large5`). The processor expands each image
+in place, and the model combines Pixtral features with the text embeddings.
+The loader skips the optional MTP weights. The original consolidated Mistral
+files and Flash use different layouts.

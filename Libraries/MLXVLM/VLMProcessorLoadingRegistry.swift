@@ -73,6 +73,7 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
         Inkling2ProcessorLoadingResolver(),
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
+            "mistral_large5": "NemoChonkProcessor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
             "diffusion_gemma": "DiffusionGemma4Processor",
         ]),

@@ -294,6 +294,12 @@ internal enum PixtralVision {
                 sin: positionEmbeddings.sin
             )
 
+            if mask == nil {
+                let output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: keys, values: values, scale: scale, mask: .none)
+                return oProj(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
+            }
+
             // Scaled dot product attention
             var attnWeights = MLX.matmul(queries, keys.transposed(0, 1, 3, 2)) * scale
 
@@ -392,7 +398,9 @@ internal enum PixtralVision {
             self.patchPositionalEmbedding = RotaryEmbedding(config)
         }
 
-        func callAsFunction(_ x: MLXArray, outputHiddenStates: Bool = false) -> (
+        func callAsFunction(
+            _ x: MLXArray, outputHiddenStates: Bool = false, singleImage: Bool = false
+        ) -> (
             MLXArray, [MLXArray]?
         ) {
             // x is expected in NHWC format: (batch, height, width, channels)
@@ -424,11 +432,15 @@ internal enum PixtralVision {
             // Generate block attention mask (supports multiple images in batch)
             let patchesPerImage = patchHeight * patchWidth
 
-            let mask = PixtralVision.generateBlockAttentionMask(
-                patchCounts: Array(repeating: patchesPerImage, count: batch),
-                batchSize: batch,
-                dtype: patchEmbeds.dtype
-            )
+            // A single image needs no quadratic block mask.
+            let mask =
+                singleImage && batch == 1
+                ? nil
+                : PixtralVision.generateBlockAttentionMask(
+                    patchCounts: Array(repeating: patchesPerImage, count: batch),
+                    batchSize: batch,
+                    dtype: patchEmbeds.dtype
+                )
 
             var encoderStates: [MLXArray]? = outputHiddenStates ? [patchEmbeds] : nil
             var h = patchEmbeds
