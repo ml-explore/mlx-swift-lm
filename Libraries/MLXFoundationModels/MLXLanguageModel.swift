@@ -1105,9 +1105,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 tools: toolSpecs,
                                 additionalContext: toolAwareContext))
 
+                        let toolCallFormat = context.configuration.toolCallFormat ?? .json
                         let toolCallingGrammar =
                             try SchemaConverter.encodeToolCallingGrammar(
-                                tools: requiredToolDefinitions
+                                tools: requiredToolDefinitions,
+                                format: toolCallFormat
                             )
                         // The inner JSON envelope is still needed separately to
                         // seed `CompletionReserve` -- the wrapper tokens
@@ -1144,7 +1146,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             modelID: modelID,
                             tokenizer: context.tokenizer
                         )
-                        let closingBias = bias.closing
+                        let closingBias =
+                            toolCallFormat == .xmlFunction ? bias.xmlFunctionClosing : bias.closing
                         let structuralReserve = CompletionReserve.estimate(
                             schemaJSON: toolCallingEnvelopeJSON,
                             tokenizer: context.tokenizer
@@ -1241,11 +1244,20 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         GuidedGenerationDiagnosticSink.current?.recordBuffer(
                             outputBuffer, incompleteOutput: incomplete)
 
-                        await emitRequiredToolCallEvent(
-                            outputBuffer: outputBuffer,
-                            toolCallsEntryID: toolCallsEntryID,
-                            channel: channel
-                        )
+                        if toolCallFormat == .xmlFunction {
+                            await emitRequiredXMLFunctionToolCalls(
+                                outputBuffer: outputBuffer,
+                                toolSpecs: toolSpecs,
+                                toolCallsEntryID: toolCallsEntryID,
+                                channel: channel
+                            )
+                        } else {
+                            await emitRequiredToolCallEvent(
+                                outputBuffer: outputBuffer,
+                                toolCallsEntryID: toolCallsEntryID,
+                                channel: channel
+                            )
+                        }
 
                         if let generatedTokenCount {
                             // Output total spans both phases (reasoning + envelope);
@@ -2030,9 +2042,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 for await generation in stream {
                     try Task.checkCancellation()
                     guard case .token(let token) = generation else { continue }
-                    for segment in collector.ingest(token) {
+                    // Required mode has no response text; an implicit end such as
+                    // `<tool_call>` is handed back to the grammar instead.
+                    for case .reasoning(let text) in collector.ingest(token) {
                         await Self.send(
-                            segment, responseEntryID: responseEntryID,
+                            .reasoning(text), responseEntryID: responseEntryID,
                             reasoningEntryID: reasoningEntryID, channel: channel)
                     }
                     if collector.shouldStopAfterReasoning {
@@ -2056,12 +2070,34 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             _ = await task.value
             Stream.gpu.synchronize()
 
-            for segment in collector.finalize() {
+            for case .reasoning(let text) in collector.finalize() {
                 await Self.send(
-                    segment, responseEntryID: responseEntryID,
+                    .reasoning(text), responseEntryID: responseEntryID,
                     reasoningEntryID: reasoningEntryID, channel: channel)
             }
-            return (collector.reasoningTokenIDs, closed)
+            var tokenIDs = collector.reasoningTokenIDs
+            if closed {
+                tokenIDs.removeLast(
+                    Self.implicitEndTokenCount(
+                        tokenIDs, config: config, tokenizer: context.tokenizer))
+            }
+            return (tokenIDs, closed)
+        }
+
+        /// How many trailing tokens spell an implicit end delimiter such as
+        /// `<tool_call>`, which the grammar writes itself; 0 after `</think>`.
+        static func implicitEndTokenCount(
+            _ tokenIDs: [Int], config: ReasoningConfig, tokenizer: any Tokenizer
+        ) -> Int {
+            guard !config.implicitEndDelimiters.isEmpty, !tokenIDs.isEmpty else { return 0 }
+            let longest = config.implicitEndDelimiters.map(\.count).max() ?? 0
+            for count in 1 ... min(longest, tokenIDs.count) {
+                let tail = tokenizer.decode(tokenIds: Array(tokenIDs.suffix(count)))
+                if config.implicitEndDelimiters.contains(where: { tail.hasSuffix($0) }) {
+                    return count
+                }
+            }
+            return 0
         }
 
         /// Parses a required-mode tool-calling envelope JSON object and emits
@@ -2111,6 +2147,33 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 arguments: argumentsJSON,
                 entryID: toolCallsEntryID,
                 into: channel)
+        }
+
+        /// Parses required-mode `.xmlFunction` output with the model's own parser
+        /// and emits every call it holds.
+        private func emitRequiredXMLFunctionToolCalls(
+            outputBuffer: String,
+            toolSpecs: [[String: any Sendable]],
+            toolCallsEntryID: String,
+            channel: LanguageModelExecutorGenerationChannel
+        ) async {
+            let processor = ToolCallProcessor(format: .xmlFunction, tools: toolSpecs)
+            _ = processor.processChunk(outputBuffer)
+            processor.processEOS()
+            let calls = processor.toolCalls
+            GuidedGenerationDiagnosticSink.current?.recordParse(
+                parsedAsToolCall: !calls.isEmpty, parsedName: calls.first?.function.name)
+            for call in calls {
+                guard let arguments = try? JSONEncoder().encode(call.function.arguments) else {
+                    continue
+                }
+                await Self.emitToolCall(
+                    id: call.id ?? UUID().uuidString,
+                    name: call.function.name,
+                    arguments: String(decoding: arguments, as: UTF8.self),
+                    entryID: toolCallsEntryID,
+                    into: channel)
+            }
         }
 
         /// Strips Qwen-style `<tool_call>\n...\n</tool_call>` wrapper markers

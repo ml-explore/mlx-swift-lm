@@ -124,4 +124,12 @@ struct ClosingTokenBiasTests {
         #expect(values[0] == 0.0)
         #expect(values[1] == 100.0)  // tier 2 still applies
     }
+
+    @Test("XML function closers replace the JSON set")
+    func xmlFunctionClosers() {
+        let tok = ListTokenizer(tokens: ["</parameter>", "}", "</tool_call>", "\"", "<EOS>"])
+        let bias = ClosingTokenBias.compute(
+            tokenizer: tok, eosTokenId: 4, closers: ClosingTokenBias.xmlFunctionClosers)
+        #expect(bias.asArray(Float.self) == [100.0, 0.0, 100.0, 0.0, 200.0])
+    }
 }

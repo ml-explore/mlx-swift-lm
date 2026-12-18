@@ -208,4 +208,43 @@ struct GrammarErrorMappingTests {
     }
 }
 
+/// Decodes each id to a fixed piece of text.
+private struct PieceTokenizer: Tokenizer {
+    let pieces: [Int: String]
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        tokenIds.map { pieces[$0] ?? "" }.joined()
+    }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { pieces[id] }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+@Suite("Required tool reasoning hand-off")
+struct ImplicitEndTokenCountTests {
+    private let tokenizer = PieceTokenizer(pieces: [
+        1: "plan", 2: "</think>", 3: "<tool_call>", 4: "<tool", 5: "_call>",
+    ])
+
+    @Test func countsTheTokensThatSpellAnImplicitEnd() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let config = QwenReasoningProtocol.tagged
+        let count = { (ids: [Int]) in
+            MLXLanguageModel.Executor.implicitEndTokenCount(
+                ids, config: config, tokenizer: tokenizer)
+        }
+        #expect(count([1, 3]) == 1)
+        #expect(count([1, 4, 5]) == 2)
+        #expect(count([1, 2]) == 0)
+        #expect(count([3, 1, 2]) == 0)
+        #expect(count([]) == 0)
+    }
+}
+
 #endif  // FoundationModelsIntegration && canImport(FoundationModels)
