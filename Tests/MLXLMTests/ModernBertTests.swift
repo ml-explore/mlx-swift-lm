@@ -305,4 +305,63 @@ struct ModernBertTests {
             #expect(cosine(output[0, 0], reference[0, 0]) >= minimumCosine)
         }
     }
+
+    /// A float32 model with random weights from fixed keys: local layers see 4 tokens on each
+    /// side, and layer `layers - 1` is global when `layers` is 4, local when it is 3.
+    private func randomModel(layers: Int) throws -> ModernBertModel {
+        let config: [String: Any] = [
+            "model_type": "modernbert", "vocab_size": 64, "hidden_size": 64,
+            "intermediate_size": 64, "num_hidden_layers": layers, "num_attention_heads": 2,
+            "local_attention": 8, "global_attn_every_n_layers": 3,
+        ]
+        let model = ModernBertModel(
+            try JSONDecoder().decode(
+                ModernBertConfiguration.self,
+                from: JSONSerialization.data(withJSONObject: config)))
+        let weights = model.parameters().flattened().sorted { $0.0 < $1.0 }.enumerated().map {
+            index, entry in
+            let (name, value) = entry
+            return (
+                name,
+                value.ndim == 2
+                    ? MLXRandom.normal(value.shape, scale: 0.1, key: MLXRandom.key(UInt64(index)))
+                    : value
+            )
+        }
+        try model.update(
+            parameters: .unflattened(Dictionary(uniqueKeysWithValues: weights)), verify: .all)
+        return model
+    }
+
+    @Test(
+        "The last layer computes one position like the full pass",
+        arguments: [3, 4])
+    func lastLayerPosition(layers: Int) throws {
+        let model = try randomModel(layers: layers)
+        let ids = MLXArray((0 ..< 24).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
+        let full = model.encode(ids, attentionMask: nil) { _ in }
+        for position in [0, 3, 12, 22, 23] {
+            let one = model.encode(ids, attentionMask: nil, position: position) { _ in }
+            #expect(one.shape == [1, 1, 64])
+            #expect(
+                relNorm(one[0, 0], full[0, position]) <= float32Tolerance, "position \(position)")
+        }
+    }
+
+    @Test(
+        "Left padding longer than the local window changes only the rounding",
+        arguments: [3, 4])
+    func leftPadding(layers: Int) throws {
+        let model = try randomModel(layers: layers)
+        let long = (0 ..< 24).map { Int32($0 * 7 % 64) }
+        let short = (0 ..< 9).map { Int32($0 * 5 % 64 + 1) }
+        let ids = MLXArray(long + Array(repeating: 0, count: 15) + short, [2, 24])
+        let mask = MLXArray((0 ..< 48).map { $0 < 24 || $0 >= 39 }, [2, 24])
+        let batch = model.encode(ids, attentionMask: mask) { _ in }
+        let alone = model.encode(MLXArray(short, [1, 9]), attentionMask: nil) { _ in }
+        #expect(relNorm(batch[1, 15...], alone[0]) <= float32Tolerance)
+        let one = model.encode(ids, attentionMask: mask, position: 22) { _ in }
+        #expect(relNorm(one[1, 0], alone[0, 7]) <= float32Tolerance)
+        #expect(relNorm(one[0, 0], batch[0, 22]) <= float32Tolerance)
+    }
 }

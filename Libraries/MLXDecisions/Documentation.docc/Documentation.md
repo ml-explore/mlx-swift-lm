@@ -50,7 +50,7 @@ vision tower. `capabilities` still lists images, and a request with images throw
 
 ## Checking A Checkpoint
 
-`supports(_:)` reads only `config.json` and routes it as `loadContainer(from:using:)` does:
+`supports(_:)` checks `config.json` and, for ModernBERT, `decision_config.json`.
 
 ```swift
 if try DecisionModelFactory.shared.supports(directory) {
@@ -92,7 +92,8 @@ Each question has a name, unique within the request. There are three kinds of qu
 
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
-- **Score** rates on 2 to 10 levels, lowest first. The model reads the level descriptions.
+- **Score** rates on 2 to 10 levels for d1, or 2 to 255 for GLiDE, lowest first. The model
+  reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
 
@@ -221,12 +222,13 @@ MLX also keeps freed buffers in a cache, which counts toward the process's memor
 `Memory.cacheLimit` in iOS apps and in long-running macOS processes, as the example apps do
 with 20 MB.
 
-Both models batch questions by length. A batch starts with the longest question left, then
-takes the next longest ones while they fit the budget and are at least half as long as the
-first. So one long question does not pad many short ones. Answers still come back in request
-order. In float32 the batch a question runs in changes its probabilities only by rounding,
-about 1e-5 for d1-3B and 2e-5 for d1-omni-600M. In bfloat16 it moves d1-3B probabilities by
-up to about 0.05, and d1-omni-600M probabilities by up to about 0.2.
+All three models batch questions by length. A batch starts with the longest question left,
+then takes the next longest ones while they fit the budget and are at least half as long as
+the first. So one long question does not pad many short ones. Answers still come back in
+request order. In float32 the batch a question runs in changes its probabilities only by
+rounding, about 1e-5 for d1-3B, 2e-5 for d1-omni-600M and 1e-6 for GLiDE-0.4B. In bfloat16 it
+moves d1-3B probabilities by up to about 0.05, d1-omni-600M probabilities by up to about 0.2,
+and GLiDE-0.4B probabilities by up to about 0.01.
 
 d1-3B reads the state and images once, then continues each question from that cached prefix.
 When they hold over 2,048 tokens, or more than the budget when it is lower, it reads them in
@@ -274,8 +276,7 @@ the reload. The buffers a request allocates while it runs are not part of `memor
 
 - `unsupportedMedia`: the model does not read images, or audio.
 - `noQuestions`, `duplicateQuestionName`.
-- `unsupportedQuestionKind`, `tooFewCriteria`, `tooManyScoreLevels` (both models accept at
-  most 10 levels), `emptyLabel`, `duplicateLabel`.
+- `unsupportedQuestionKind`, `tooFewCriteria`, `tooManyScoreLevels`, `emptyLabel`, `duplicateLabel`.
 - `missingState`: there is no state, image, or audio.
 - `invalidExecutionOption`: the token budget is not positive.
 - `invalidImage`, `invalidAudio`: an image URL is not a file or `data:` URL, or an audio URL
@@ -303,10 +304,17 @@ decision model.
 |---|---|---|---|
 | [LiquidAI/d1-3B](https://huggingface.co/LiquidAI/d1-3B) | `model_type` `lfm2_vl` with an `auto_map.AutoModel` that ends in `D1Model` | text, JSON, images | bfloat16 |
 | [LiquidAI/d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | `model_type` `d1_omni` | text, JSON, images or audio | float32 |
+| [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
 
-Both models answer choice, score, and bool questions. The factory selects a model by
-`config.json`, not by repository name, so conversions made with `mlx_vlm.convert` load the
-same way, quantized ones included. LiquidAI publishes MLX conversions:
+All three models answer choice, score, and bool questions.
+
+GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
+It renders one prompt per question using the checkpoint's option codes. A prompt over
+7,999 tokens keeps the first 1,024 and last 6,973 content tokens between CLS and SEP.
+GLiDE supports up to 255 options per question.
+Its yes/no question type maps to `.bool`, with probabilities in false, true order.
+
+LiquidAI publishes MLX conversions:
 `LiquidAI/d1-3B-MLX-4bit`, `LiquidAI/d1-3B-MLX-8bit` and `LiquidAI/d1-3B-MLX-fp16`, and
 `LiquidAI/d1-omni-600M-MLX-8bit` and `LiquidAI/d1-omni-600M-MLX-fp16`.
 

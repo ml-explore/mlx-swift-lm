@@ -83,13 +83,13 @@ public final class DecisionModelFactory: Sendable {
 
     /// Whether `directory` holds a decision checkpoint this factory loads.
     ///
-    /// Reads only `config.json` and routes it as `loadContainer(from:using:)` does. A `true`
-    /// result does not promise that loading succeeds: weights and the tokenizer are read
-    /// later.
+    /// Reads `config.json` and, for ModernBERT, `decision_config.json` to select a model.
+    /// Loading also requires compatible weights and a tokenizer.
     ///
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
-    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed.
+    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
+    ///   ModernBERT `decision_config.json` is present but malformed.
     public func supports(_ directory: URL) throws -> Bool {
         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
     }
@@ -101,6 +101,13 @@ public final class DecisionModelFactory: Sendable {
     ) async throws -> DecisionContainer {
         let descriptor = try loadDescriptor(resolved)
         switch descriptor.architecture {
+        case .glide:
+            guard let config = descriptor.glide else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try GLiDE(configurationData: $0, config: config) }
         case .d1:
             let (model, tokenizer) = try await loadD1(
                 resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
@@ -177,8 +184,9 @@ public final class DecisionModelFactory: Sendable {
         -> DecisionDescriptor
     {
         let url = resolved.modelDirectory.appending(component: "config.json")
+        var descriptor: DecisionDescriptor
         do {
-            return try JSONDecoder.json5().decode(
+            descriptor = try JSONDecoder.json5().decode(
                 DecisionDescriptor.self, from: Data(contentsOf: url))
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
@@ -187,6 +195,20 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if descriptor.modelType == "modernbert" {
+            let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
+            // Optional: a ModernBERT checkpoint without it is not a GLiDE decision model.
+            if let data = try? Data(contentsOf: sidecar) {
+                do {
+                    descriptor.glide = try JSONDecoder().decode(
+                        GLiDEConfiguration.self, from: data)
+                } catch let error as DecodingError {
+                    throw ModelFactoryError.configurationDecodingError(
+                        sidecar.lastPathComponent, resolved.name, error)
+                }
+            }
+        }
+        return descriptor
     }
 }
 
@@ -195,18 +217,22 @@ enum DecisionArchitecture: Sendable, Equatable {
     case d1
     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
     case d1Omni
+    case glide
 }
 
-/// The `config.json` fields that select a decision architecture.
+/// The configuration fields that select a decision architecture.
 struct DecisionDescriptor: Decodable, Sendable {
     var modelType: String
     var autoModel: String?
+    var glide: GLiDEConfiguration?
 
-    /// The architecture to load, as mlx-vlm's `get_model_and_args` routes it.
+    /// The decision architecture to load.
     var architecture: DecisionArchitecture? {
         switch modelType {
         case "lfm2_vl", "lfm2-vl":
             autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
+        case "modernbert":
+            glide?.supported == true ? .glide : nil
         case "d1_omni":
             .d1Omni
         default:
