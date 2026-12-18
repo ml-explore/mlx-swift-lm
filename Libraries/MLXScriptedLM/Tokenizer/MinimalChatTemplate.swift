@@ -43,17 +43,22 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
     public var nonAtomicMarkers: Set<String>
     /// Renders `tool_calls`, or `nil` for the `<|tool_call|>` JSON form.
     public let toolCallRenderer: ScriptedToolCallRenderer?
+    /// Renders media content parts, or `nil` to reject them.
+    public let media: MediaPlaceholders?
 
     /// - Parameter toolCallFormat: one of ``ScriptedToolCallRenderer/supportedFormats``.
     ///   Its tags join the markers, so `nonAtomicMarkers` can name them too.
     /// - Parameter markers: atomic marker tokens
     /// - Parameter nonAtomicMarkers: multi-token markers
+    /// - Parameter media: placeholders for media content parts, such as
+    ///   ``MediaPlaceholders/qwenVL`` for a Qwen-VL processor. Their markers join the markers.
     public init(
         markers: Markers = .init(), nonAtomicMarkers: Set<String> = [],
-        toolCallFormat: ToolCallFormat? = nil
+        toolCallFormat: ToolCallFormat? = nil, media: MediaPlaceholders? = nil
     ) {
         self.markers = markers
         self.nonAtomicMarkers = nonAtomicMarkers
+        self.media = media
         self.toolCallRenderer = toolCallFormat.map { format in
             guard let renderer = ScriptedToolCallRenderer(format: format) else {
                 preconditionFailure("no scripted renderer for tool call format \(format)")
@@ -65,7 +70,7 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
     public var toolCallFormat: ToolCallFormat? { toolCallRenderer?.format }
 
     private var allMarkers: [String] {
-        markers.all + (toolCallRenderer?.specialTokens ?? [])
+        markers.all + (toolCallRenderer?.specialTokens ?? []) + (media?.specialTokens ?? [])
     }
 
     public var specialTokens: [String] {
@@ -97,7 +102,7 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
             let role = message["role"] as? String ?? ""
             segments.append(try roleMarker(role))
 
-            let content = ScriptedTemplateMessage.content(of: message)
+            let content = try ScriptedTemplateMessage.content(of: message, media: media)
             if !content.isEmpty {
                 segments.append(content)
             }

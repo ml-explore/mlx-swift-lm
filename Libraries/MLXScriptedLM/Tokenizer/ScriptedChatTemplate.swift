@@ -55,6 +55,39 @@ public enum ScriptedTemplateError: Error, Equatable {
 
 /// Message helpers shared by template implementations.
 public enum ScriptedTemplateMessage {
+    /// String content, or a content-parts array rendered in order: `text` parts as their
+    /// text and media parts as `media`'s placeholders.
+    ///
+    /// Throws ``ScriptedTemplateError/unsupported(_:)`` for a media part with no placeholder,
+    /// rather than dropping the media.
+    public static func content(
+        of message: [String: any Sendable], media: MediaPlaceholders?
+    ) throws -> String {
+        let parts: [[String: any Sendable]]
+        switch message["content"] {
+        case let text as String: return text
+        case let value as [[String: any Sendable]]: parts = value
+        case let value as [[String: String]]:
+            parts = value.map { $0.mapValues { $0 as any Sendable } }
+        default: return ""
+        }
+        return try parts.map { part in
+            let type = part["type"] as? String ?? "text"
+            let placeholder: String? =
+                switch type {
+                case "text": part["text"] as? String ?? ""
+                case "image": media?.image
+                case "video": media?.video
+                case "audio": media?.audio
+                default: nil
+                }
+            guard let placeholder else {
+                throw ScriptedTemplateError.unsupported("\(type) content")
+            }
+            return placeholder
+        }.joined()
+    }
+
     /// String content, or the concatenated `text` fields of a content-parts array.
     public static func content(of message: [String: any Sendable]) -> String {
         switch message["content"] {

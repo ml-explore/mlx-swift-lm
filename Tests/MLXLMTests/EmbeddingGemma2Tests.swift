@@ -1137,16 +1137,19 @@ extension EmbeddingGemma2Tests {
             directory: directory, configuration: configuration, precision: precision)
     }
 
-    private static var imagePixels: MLXArray {
+    private static var imagePixels: MaterializedArray {
         MLXArray((0 ..< 3 * 16 * 16).map { Float($0 % 251) / 250 }, [1, 3, 16, 16])
+            .materialized()
     }
 
-    private static var audioFrames: MLXArray {
+    private static var audioFrames: MaterializedArray {
         MLXArray((0 ..< 44 * 8).map { Float(sin(Double($0) * 0.17)) }, [44, 8])
+            .materialized()
     }
 
-    private static var audioSamples: MLXArray {
+    private static var audioSamples: MaterializedArray {
         MLXArray((0 ..< 1760).map { Float(sin(Double($0) * 0.17)) })
+            .materialized()
     }
 
     private static func textVector(_ model: EmbeddingGemma2) -> MLXArray {
@@ -1222,7 +1225,7 @@ extension EmbeddingGemma2Tests {
         #expect(await embeddings.evict([.vision, .audio]).isEmpty)
         let text = try await embeddings.embed(.init(text: "Swift"), task: .searchQuery)
         let image = try await embeddings.embed(
-            .init(images: [.array(Self.imagePixels[0])]), task: .document)
+            .init(images: [.array(Self.imagePixels[0].materialized())]), task: .document)
         let audio = try await embeddings.embed(
             .init([.audio(.array(Self.audioSamples))]), task: .document)
 
@@ -1232,7 +1235,8 @@ extension EmbeddingGemma2Tests {
         #expect(try await embeddings.embed(.init(text: "Swift"), task: .searchQuery) == text)
         #expect(
             try await embeddings.embed(
-                .init(images: [.array(Self.imagePixels[0])]), task: .document) == image)
+                .init(images: [.array(Self.imagePixels[0].materialized())]), task: .document)
+                == image)
         #expect(await embeddings.evict([.vision, .audio]) == [.vision, .audio])
         #expect(
             try await embeddings.embed(
@@ -1359,7 +1363,7 @@ extension EmbeddingGemma2Tests {
         private let lock = NSLock()
         private var modules: [ModelComponent: Set<ObjectIdentifier?>] = [:]
         func record(_ module: Module?, for component: ModelComponent) {
-            lock.withLock {
+            _ = lock.withLock {
                 modules[component, default: []].insert(module.map(ObjectIdentifier.init))
             }
         }

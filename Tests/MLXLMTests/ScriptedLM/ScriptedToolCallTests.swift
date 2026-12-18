@@ -289,7 +289,7 @@ struct ScriptedToolCallSessionTests {
 
     static let formats = ScriptedToolCallRenderer.supportedFormats
 
-    static func scenario(_ format: ToolCallFormat) throws -> ScriptedScenario {
+    static func scenario(_ format: ToolCallFormat) throws -> ScriptedScenario<Gemma3TextModel> {
         try ScriptedScenario(
             transcript: transcript, template: MinimalChatTemplate(toolCallFormat: format)
         ) {

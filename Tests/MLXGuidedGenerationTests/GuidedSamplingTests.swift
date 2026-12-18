@@ -193,7 +193,7 @@ struct GuidedSamplingTests {
 
     /// A sampler that ignores the mask is an error, not a successful stop.
     @Test func samplerChoosingAnExcludedTokenThrows() throws {
-        try Stream.withNewDefaultStream(device: .cpu) {
+        _ = Stream.withNewDefaultStream(device: .cpu) {
             #expect(throws: GrammarError.self) {
                 _ = try generate(sampler: ConstantSampler(token: 255))
             }

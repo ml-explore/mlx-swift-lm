@@ -53,6 +53,7 @@ let prompt = try tokenizer.applyChatTemplate(
 - ``ScriptedTemplateMessage``
 - ``ScriptedTemplateError``
 - ``ScriptedToolCallRenderer``
+- ``MediaPlaceholders``
 
 ### Scripted Models
 
@@ -61,12 +62,22 @@ let prompt = try tokenizer.applyChatTemplate(
 - ``TranscriptError``
 - ``Transcript/Edit``
 - ``ScriptedToolDispatcher``
+- ``Transcript/User``
 - ``ScriptedLogitsModel``
+- ``ScriptedMargin``
 - ``TurnScripts``
 - ``ForwardCallLog``
 - ``ForwardCall``
 - ``ForwardingLanguageModel``
 - ``ScriptedInputProcessor``
+
+### Media
+
+- ``ScriptedImage``
+- ``ScriptedVideo``
+- ``ScriptedAudio``
+- ``ScriptedColor``
+- ``ScriptedMediaError``
 
 ### Model Support
 
