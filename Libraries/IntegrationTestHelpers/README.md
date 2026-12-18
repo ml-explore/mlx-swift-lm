@@ -36,9 +36,9 @@ xcodebuild test \
   -only-testing:IntegrationTestingTests/ModelLoadingSuite/RerankerModelIntegrationTests
 ```
 
-The decision model tests download LiquidAI d1-3B (6.2 GB), d1-omni-600M (2.3 GB) and Fastino
-GLiDE-0.4B (0.8 GB), so they are skipped unless `MLX_RUN_DECISION_INTEGRATION=1`. With
-`xcodebuild`, prefix the variable with `TEST_RUNNER_`:
+The decision model tests download LiquidAI d1-3B (6.2 GB), d1-2B in 8-bit (2.2 GB) and
+d1-omni-600M (2.3 GB), and Fastino GLiDE-0.4B (0.8 GB), so they are skipped unless
+`MLX_RUN_DECISION_INTEGRATION=1`. With `xcodebuild`, prefix the variable with `TEST_RUNNER_`:
 
 ```bash
 TEST_RUNNER_MLX_RUN_DECISION_INTEGRATION=1 xcodebuild test \
@@ -51,12 +51,16 @@ TEST_RUNNER_MLX_RUN_DECISION_INTEGRATION=1 xcodebuild test \
 
 They load the models through `DecisionModelFactory` and check the README examples (a
 support ticket, the two cats photo, and for d1-omni a speech clip) against reference
-probabilities on the same pinned checkpoints: d1-3B's PyTorch reference and mlx-vlm for
-d1-omni. The photo and the clip come from pinned Hugging Face datasets. Each checkpoint runs
-in the precision it ships in:
+probabilities on the same pinned checkpoints: the PyTorch references of d1-3B and d1-2B,
+mlx-vlm for d1-omni, and Fastino's code for GLiDE. The photo and the clip come from pinned
+Hugging Face datasets. Each checkpoint runs in the precision it ships in, except d1-2B, which
+runs its 8-bit conversion:
 
 - d1-omni-600M (float32) must match to 1e-4, and to 0.02 for the photo, because Core Image
   decodes JPEG a few levels away from libjpeg-turbo.
+- d1-2B (8-bit) reads text only. Three text requests must match the float32 reference to
+  0.02 (0.0054 measured), and their token counts must be equal. It uses the LFM3 tokenizer,
+  so it does not load with swift-transformers before 1.4.0.
 - d1-3B (bfloat16) must match to 0.05. swift-transformers before 1.4.0, which the test
   project still allows, encodes some d1-3B text differently from Hugging Face tokenizers, for
   example a word followed by `"\n\n"`, so the d1-3B token counts are not compared.

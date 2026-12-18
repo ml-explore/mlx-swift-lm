@@ -48,6 +48,9 @@ reads it. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads
 vision tower. `capabilities` still lists images, and a request with images throws
 `OnDemandComponentError.unavailable(.vision)`.
 
+d1-2B reads text and JSON states only for now: images and video are not read yet.
+`capabilities` lists no media, and a request with images throws `unsupportedMedia`.
+
 ## Checking A Checkpoint
 
 `supports(_:)` checks `config.json` and, for ModernBERT, `decision_config.json`.
@@ -62,7 +65,8 @@ if try DecisionModelFactory.shared.supports(directory) {
 A checkpoint that is not a supported decision model returns `false`; a missing or malformed
 configuration throws. A `true` result does not promise that loading succeeds, because weights
 and the tokenizer are read later. `VLMModelFactory` also loads a d1-3B checkpoint, as a chat
-model, so ask this factory first when you sort model folders by kind.
+model, and throws for a d1-2B checkpoint, so ask this factory first when you sort model
+folders by kind.
 
 ## Asking Questions
 
@@ -97,10 +101,14 @@ Each question has a name, unique within the request. There are three kinds of qu
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
 
-d1-3B reads each option's description, or the label with `_` read as a space when there is
-no description. d1-omni reads `label: description`, or the label alone. After audio, as in
-its training, d1-omni numbers the options and reads each description, or the label when
-there is none. It also ignores `whenTrue` and `whenFalse` after audio.
+d1-3B and d1-2B read each option's description, or the label with `_` read as a space when
+there is no description. d1-omni reads `label: description`, or the label alone. After audio,
+as in its training, d1-omni numbers the options and reads each description, or the label
+when there is none. It also ignores `whenTrue` and `whenFalse` after audio.
+
+d1-2B reads up to 16 questions together in one sequence, in request order, and an answer
+depends on the other questions in its sequence. In float32, one score level had probability
+0.25 when asked with two other questions and 0.38 when asked alone.
 
 To build questions at run time, create a ``DecisionRequest`` from an array of named questions:
 
@@ -160,7 +168,7 @@ Images are read in order. An image can be:
 The library does not download media. Download remote files first: other URLs throw
 `invalidImage` before the request waits for the model.
 
-The models read the stored 8-bit pixels of sRGB and untagged images, as transformers'
+d1-3B and d1-omni read the stored 8-bit pixels of sRGB and untagged images, as transformers'
 `load_image` does. Images with another RGB color profile, such as Display P3, Adobe RGB, or a
 camera profile, are converted to sRGB first, while `load_image` reads their stored values (see
 Precision). d1-3B first scales each image down to at most 1024 × 1024 pixels in area
@@ -197,8 +205,9 @@ Answers come back in request order. `response["name"]` finds one by its question
 
 `confidence` is the probability of the most probable option. Probabilities are not rounded.
 `response.inputTokens` counts input positions as the model's reference counts them. d1-3B
-counts the shared state and images once. d1-omni counts the image or audio prefix again for
-each question, although it reads a shared prefix once.
+counts the shared state and images once. d1-2B counts the state once for every 16 questions.
+d1-omni counts the image or audio prefix again for each question, although it reads a shared
+prefix once.
 
 ## Token Budget
 
@@ -222,10 +231,10 @@ MLX also keeps freed buffers in a cache, which counts toward the process's memor
 `Memory.cacheLimit` in iOS apps and in long-running macOS processes, as the example apps do
 with 20 MB.
 
-All three models batch questions by length. A batch starts with the longest question left,
-then takes the next longest ones while they fit the budget and are at least half as long as
-the first. So one long question does not pad many short ones. Answers still come back in
-request order. In float32 the batch a question runs in changes its probabilities only by
+d1-3B, d1-omni and GLiDE batch questions by length. A batch starts with the longest question
+left, then takes the next longest ones while they fit the budget and are at least half as
+long as the first. So one long question does not pad many short ones. Answers still come back
+in request order. In float32 the batch a question runs in changes its probabilities only by
 rounding, about 1e-5 for d1-3B, 2e-5 for d1-omni-600M and 1e-6 for GLiDE-0.4B. In bfloat16 it
 moves d1-3B probabilities by up to about 0.05, d1-omni-600M probabilities by up to about 0.2,
 and GLiDE-0.4B probabilities by up to about 0.01.
@@ -242,6 +251,11 @@ d1-omni also limits the text of each question: at most 896 tokens after images, 
 audio, and never more than 16,384 minus the media prefix. It shortens long instructions and
 options, and cuts a long state on the right. This happens without an error. d1-3B does not
 cut the text.
+
+d1-2B does not use the budget. It reads each sequence of up to 16 questions in one pass, and
+a request with more questions reads the state again for each sequence. It does not cut the
+text. One sequence of 16,384 tokens took about 2 GB above the model, on the 8-bit and on the
+bfloat16 weights.
 
 Requests from several tasks run one at a time. Cancelling a task stops its request between
 batches and throws `CancellationError`.
@@ -270,6 +284,9 @@ await decider.evict([.vision])
 Eviction does not clear the MLX buffer cache, and the checkpoint files must stay readable for
 the reload. The buffers a request allocates while it runs are not part of `memory()`.
 
+The 8-bit d1-2B holds 1.84 GB after loading. It does not read its vision tower, so it has
+nothing to evict.
+
 ## Errors
 
 `predict` throws `DecisionError`. The container checks these before the model runs:
@@ -295,18 +312,23 @@ The models throw these:
 
 The container throws `invalidProbabilities` if a model returns malformed probabilities.
 
+d1-2B does not throw for the text of a special token, such as `<|im_end|>`, in a state or a
+question. It breaks the token with a zero-width space, as its reference does.
+
 Loading throws `DecisionError.unsupportedModel` for a checkpoint that is not a supported
-decision model.
+decision model. A d1-2B checkpoint does not load without `calibration.json`: the model divides
+its option scores by the temperature in that file.
 
 ## Supported Models
 
 | Checkpoint | `config.json` | Inputs | Weights |
 |---|---|---|---|
 | [LiquidAI/d1-3B](https://huggingface.co/LiquidAI/d1-3B) | `model_type` `lfm2_vl` with an `auto_map.AutoModel` that ends in `D1Model` | text, JSON, images | bfloat16 |
+| [LiquidAI/d1-2B](https://huggingface.co/LiquidAI/d1-2B) | `model_type` `lfm3_vl` with `D1Model` in `architectures` or at the end of `auto_map.AutoModel`, and `d1_attention` `set` | text, JSON | bfloat16 |
 | [LiquidAI/d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | `model_type` `d1_omni` | text, JSON, images or audio | float32 |
 | [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
 
-All three models answer choice, score, and bool questions.
+All four models answer choice, score, and bool questions.
 
 GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
 It renders one prompt per question using the checkpoint's option codes. A prompt over
@@ -315,16 +337,18 @@ GLiDE supports up to 255 options per question.
 Its yes/no question type maps to `.bool`, with probabilities in false, true order.
 
 LiquidAI publishes MLX conversions:
-`LiquidAI/d1-3B-MLX-4bit`, `LiquidAI/d1-3B-MLX-8bit` and `LiquidAI/d1-3B-MLX-fp16`, and
+`LiquidAI/d1-3B-MLX-4bit`, `LiquidAI/d1-3B-MLX-8bit` and `LiquidAI/d1-3B-MLX-fp16`,
+`LiquidAI/d1-2B-MLX-4bit`, `LiquidAI/d1-2B-MLX-8bit` and `LiquidAI/d1-2B-MLX-fp16`, and
 `LiquidAI/d1-omni-600M-MLX-8bit` and `LiquidAI/d1-omni-600M-MLX-fp16`.
 
 On an iPhone, use `LiquidAI/d1-3B-MLX-4bit` (2.4 GB). The bfloat16 d1-3B (6.2 GB) does not
 fit in an app's memory, even with the increased memory limit entitlement. The float32
 d1-omni-600M (2.3 GB) runs there; `LiquidAI/d1-omni-600M-MLX-8bit` (0.7 GB) is a smaller
-download.
+download. d1-2B is 3.8 GB in bfloat16 or float16, 2.2 GB in 8-bit and 1.4 GB in 4-bit.
 
 d1-3B is an LFM2.5-VL fine-tune. `VLMModelFactory` loads it as an LFM2-VL model, so it also
-works for chat.
+works for chat. d1-2B has the `model_type` of LFM3-VL but is published as a decision model:
+`VLMModelFactory` throws for it. Load it with ``DecisionModelFactory``.
 
 ## Precision
 
@@ -337,11 +361,14 @@ The models run in the precision of the checkpoint's weights.
   If it fails with "Permission denied" because the Hugging Face cache is read-only, copy the
   model snapshot to a writable directory, make its files writable with `chmod -R u+w`, and
   pass that directory as `--hf-path`.
+- d1-2B ships in bfloat16, which moves probabilities by up to about 0.01 from float32. float16
+  and 8-bit conversions stay as close; 4-bit moves probabilities by up to about 0.1 and
+  changed the top answer of 1 of 40 text questions, so prefer float16 or 8-bit.
 - d1-omni-600M ships in float32. float16 and 8-bit move probabilities by up to about 0.15;
   bfloat16 and 4-bit change more top answers, so prefer float16 or 8-bit.
 - In float32, on text and on sRGB or untagged PNG images, d1-3B matches its PyTorch reference
-  within 1e-5 in probability (2e-6 measured). The tests hold d1-omni-600M to 1e-4 of
-  mlx-vlm.
+  within 1e-5 in probability (2e-6 measured), and so does d1-2B on text (3e-6 measured). The
+  tests hold d1-omni-600M to 1e-4 of mlx-vlm.
 - Images with an RGB color profile other than sRGB are converted to sRGB, while the Python
   references read their stored values, so answers about such photos can differ from Python's.
 - JPEG files, MPO and Ultra HDR included, decode through Core Image, up to about 4 levels away
@@ -351,7 +378,8 @@ The models run in the precision of the checkpoint's weights.
 - swift-transformers before 1.4.0 encodes some d1-3B text differently from Python's
   `tokenizers`, for example a word followed by a blank line, which every d1-3B choice and
   score prompt contains. This can change answers. Use 1.4.0 or later, which has the fixes
-  (huggingface/swift-transformers#397 and #398).
+  (huggingface/swift-transformers#397 and #398). d1-2B uses the LFM3 tokenizer and does not
+  load with an earlier version.
 - 16 kHz mono PCM files decode to the samples mlx-vlm reads. Files at other rates are
   resampled by AVFoundation, not scipy, and stereo is mixed by AVFoundation, not averaged.
   On 44.1 and 48 kHz speech this moved probabilities by about 0.005 (median) and at most 0.11,

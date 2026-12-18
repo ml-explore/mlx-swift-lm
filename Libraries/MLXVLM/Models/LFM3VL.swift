@@ -14,6 +14,8 @@ struct LFM3VLConfiguration: Decodable, Sendable {
     let projectorSize: Int
     let projectorBias: Bool
     let projectorEps: Float
+    /// True for a LiquidAI d1 checkpoint: a decision model on LFM3-VL weights.
+    let isDecisionModel: Bool
 
     enum CodingKeys: String, CodingKey {
         case text = "text_config"
@@ -25,6 +27,12 @@ struct LFM3VLConfiguration: Decodable, Sendable {
         case projectorBias = "projector_bias"
         case projectorEps = "projector_layer_norm_eps"
         case activation = "projector_hidden_act"
+        case architectures
+        case autoMap = "auto_map"
+    }
+
+    private enum AutoMapKeys: String, CodingKey {
+        case autoModel = "AutoModel"
     }
 
     init(from decoder: Decoder) throws {
@@ -38,6 +46,12 @@ struct LFM3VLConfiguration: Decodable, Sendable {
         projectorBias = try c.decode(Bool.self, forKey: .projectorBias)
         projectorEps = try c.decode(Float.self, forKey: .projectorEps)
         let activation = try c.decode(String.self, forKey: .activation)
+        // A d1 checkpoint names its class in either place; mlx-vlm reads both.
+        let architectures = (try? c.decodeIfPresent([String].self, forKey: .architectures)) ?? []
+        let autoMap = try? c.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
+        let autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
+        isDecisionModel =
+            architectures.contains("D1Model") || autoModel?.hasSuffix("D1Model") == true
         guard activation == "gelu", downsample == vision.mergeSize,
             downsample <= Int.max / downsample / vision.hiddenSize,
             projectorSize > 0, projectorEps.isFinite, projectorEps > 0,
@@ -68,8 +82,8 @@ final class LFM3VisionProjector: Module {
     }
 }
 
-final class LFM3VLLanguageModel: Module {
-    let model: LFM3ModelInner
+package final class LFM3VLLanguageModel: Module {
+    package let model: LFM3ModelInner
     @ModuleInfo(key: "lm_head") var head: Linear?
 
     init(_ c: LFM3Configuration) {
@@ -79,7 +93,7 @@ final class LFM3VLLanguageModel: Module {
         }
     }
 
-    func logits(_ hidden: MLXArray) -> MLXArray {
+    package func logits(_ hidden: MLXArray) -> MLXArray {
         model.projectLogits(hidden, lmHead: head)
     }
 }
@@ -94,19 +108,21 @@ final class LFM3VLVision: Module {
     }
 }
 
-final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
+package final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
     let config: LFM3VLConfiguration
-    @ModuleInfo(key: "language_model") var languageModel: LFM3VLLanguageModel
+    @ModuleInfo(key: "language_model") package var languageModel: LFM3VLLanguageModel
     @ModuleInfo(key: "vision_tower") private var vision: LFM3VisionModel?
     @ModuleInfo(key: "multi_modal_projector") private var projector: LFM3VisionProjector?
     private let onDemandVision: OnDemandComponent<LFM3VLVision>
 
     var vocabularySize: Int { config.text.vocabularySize }
-    var kvHeads: [Int] { config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads } }
-    var kvCacheStart: KVCacheStart { .deferred }
-    var loraLayers: [Module] { languageModel.model.layers }
-    var toolCallFormat: ToolCallFormat? { .xmlFunction }
-    var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    package var kvHeads: [Int] {
+        config.text.layerTypes.map { $0 == .conv ? 0 : config.text.kvHeads }
+    }
+    package var kvCacheStart: KVCacheStart { .deferred }
+    package var loraLayers: [Module] { languageModel.model.layers }
+    package var toolCallFormat: ToolCallFormat? { .xmlFunction }
+    package var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 
     init(_ c: LFM3VLConfiguration) {
         config = c
@@ -117,7 +133,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         onDemandVision = OnDemandComponent(.vision) { LFM3VLVision(c) }
     }
 
-    func validate(tokenizer: any Tokenizer) throws {
+    package func validate(tokenizer: any Tokenizer) throws {
         try LFM3ModelInner.validate(tokenizer: tokenizer)
         for (token, id) in [("<|image|>", config.imageToken), ("<|video|>", config.videoToken)] {
             guard tokenizer.convertTokenToId(token) == id,
@@ -129,15 +145,15 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         }
     }
 
-    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+    package func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.model.newCache(parameters: parameters)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    package func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         languageModel.logits(languageModel.model(inputs, cache: cache))
     }
 
-    func prepare(
+    package func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
@@ -204,7 +220,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         return .logits(.init(logits: logits))
     }
 
-    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+    package func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try checkpoint.mapNames { name in
             var name = name.hasPrefix("model.") ? String(name.dropFirst(6)) : name
             if name.hasPrefix("language_model."), name != "language_model.model",
@@ -221,7 +237,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         return checkpoint
     }
 
-    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+    package func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var result = weights
         if config.text.tieWordEmbeddings {
             for key in result.keys where key.hasPrefix("language_model.lm_head.") {
@@ -240,11 +256,11 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
 }
 
 extension LFM3VL: ModelComponentsProviding {
-    var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    package var modelComponents: [ModelComponent: [CheckpointComponent]] {
         [.vision: .modules("vision_tower", "multi_modal_projector")]
     }
 
-    var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+    package var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 }
 
 extension LFM3VL: PreparedInputSplitting {
@@ -252,7 +268,9 @@ extension LFM3VL: PreparedInputSplitting {
     /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
     /// each frame on its own, so dropping cached images leaves the rest unchanged.
     /// Positions come from the cache offset, so the suffix continues where the cache ends.
-    func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
+    package func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
         QwenVL.splitPreparedInput(
             input,
             droppingFirst: prefixTokenCount,
