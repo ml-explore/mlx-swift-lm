@@ -7,6 +7,9 @@
 /// terminator.
 struct StopStringFilter {
     let stopStrings: [String]
+    /// The stop strings with a character of several scalars, such as "\r\n", which comparing
+    /// characters alone can miss.
+    let multiScalarStopStrings: Set<String>
     var buffer = ""
     var stopped = false
 
@@ -17,6 +20,8 @@ struct StopStringFilter {
             }
             return $0.count > $1.count
         }
+        multiScalarStopStrings = Set(
+            self.stopStrings.filter { $0.unicodeScalars.count != $0.count })
     }
 
     var isEnabled: Bool {
@@ -40,10 +45,11 @@ struct StopStringFilter {
             return (text.isEmpty ? nil : text, true)
         }
 
+        let scalars = buffer.unicodeScalars
         let suffixLength = longestStopPrefixSuffixLength(in: buffer)
-        let emitEnd = buffer.index(buffer.endIndex, offsetBy: -suffixLength)
-        let text = String(buffer[..<emitEnd])
-        buffer = String(buffer[emitEnd...])
+        let emitEnd = scalars.index(scalars.endIndex, offsetBy: -suffixLength)
+        let text = String(scalars[..<emitEnd])
+        buffer = String(scalars[emitEnd...])
         return (text.isEmpty ? nil : text, false)
     }
 
@@ -59,7 +65,13 @@ struct StopStringFilter {
     private func earliestStopRange(in text: String) -> Range<String.Index>? {
         var earliest: Range<String.Index>?
         for stopString in stopStrings {
-            guard let range = text.range(of: stopString) else {
+            // A stop string can sit inside a character of the text, as "\n" does in "\r\n",
+            // where comparing characters does not find it. Comparing scalars does, so the text
+            // stops at the same place however it was split into chunks.
+            let ranges = [
+                text.range(of: stopString), Self.scalarRange(of: stopString, in: text),
+            ].compactMap { $0 }
+            guard let range = ranges.min(by: { $0.lowerBound < $1.lowerBound }) else {
                 continue
             }
             if let current = earliest {
@@ -73,18 +85,45 @@ struct StopStringFilter {
         return earliest
     }
 
+    /// The first place the scalars of `stopString` appear in `text`.
+    private static func scalarRange(of stopString: String, in text: String) -> Range<String.Index>?
+    {
+        let scalars = text.unicodeScalars
+        let pattern = Array(stopString.unicodeScalars)
+        guard let first = pattern.first, scalars.count >= pattern.count else { return nil }
+        var start = scalars.startIndex
+        let lastStart = scalars.index(scalars.endIndex, offsetBy: -pattern.count)
+        while start <= lastStart {
+            if scalars[start] == first {
+                let end = scalars.index(start, offsetBy: pattern.count)
+                if scalars[start ..< end].elementsEqual(pattern) { return start ..< end }
+            }
+            start = scalars.index(after: start)
+        }
+        return nil
+    }
+
+    /// The number of trailing Unicode scalars of `text` that could begin a stop string.
+    ///
+    /// Characters compare under canonical equivalence, as `earliestStopRange` matches, but
+    /// "\r\n" is one character, so its "\r" alone is found only by comparing scalars.
     private func longestStopPrefixSuffixLength(in text: String) -> Int {
+        let scalars = text.unicodeScalars
         var longest = 0
         for stopString in stopStrings {
-            let maxLength = Swift.min(text.count, stopString.count - 1)
-            guard maxLength > longest else {
-                continue
+            let maxCharacters = Swift.min(text.count, stopString.count - 1)
+            for length in stride(from: maxCharacters, to: 0, by: -1)
+            where text.suffix(length) == stopString.prefix(length) {
+                longest = Swift.max(longest, text.suffix(length).unicodeScalars.count)
+                break
             }
-            for length in stride(from: maxLength, through: longest + 1, by: -1) {
-                if text.suffix(length) == stopString.prefix(length) {
-                    longest = length
-                    break
-                }
+            guard multiScalarStopStrings.contains(stopString) else { continue }
+            let stopScalars = stopString.unicodeScalars
+            let maxScalars = Swift.min(scalars.count, stopScalars.count - 1)
+            for length in stride(from: maxScalars, through: longest + 1, by: -1)
+            where scalars.suffix(length).elementsEqual(stopScalars.prefix(length)) {
+                longest = length
+                break
             }
         }
         return longest

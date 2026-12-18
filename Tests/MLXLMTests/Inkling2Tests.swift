@@ -1171,6 +1171,35 @@ private final class InklingTestTokenizer: Tokenizer, @unchecked Sendable {
     ) throws -> [Int] { [] }
 }
 
+// MARK: - Time that grows with the output
+
+final class InklingPayloadCostTests: XCTestCase {
+
+    /// The tokens of a tool frame are appended in amortized constant time: 16 times the
+    /// tokens take about 16 times as long, not 256.
+    func testToolPayloadGrowsLinearly() throws {
+        let tokenizer = InklingTestTokenizer()
+        let open = tokenizer.ids("<|message_model|>", "tool", "<|content_invoke_tool_json|>")
+        let payload = tokenizer.id("a")
+        func seconds(_ count: Int) throws -> Double {
+            var best = Double.infinity
+            for _ in 0 ..< 3 {
+                var decoder = try XCTUnwrap(
+                    ToolCallFormat.inkling.makeProtocolTokenStreamDecoder(
+                        tokenizer: tokenizer, tools: nil, stopStrings: []))
+                for token in open { _ = decoder.push(token) { _ in true } }
+                let start = Date.timeIntervalSinceReferenceDate
+                for _ in 0 ..< count { _ = decoder.push(payload) { _ in true } }
+                best = min(best, Date.timeIntervalSinceReferenceDate - start)
+            }
+            return best
+        }
+        let short = try seconds(4_096)
+        let long = try seconds(65_536)
+        XCTAssertLessThan(long / short, 64, "4096 tokens: \(short) s, 65536 tokens: \(long) s")
+    }
+}
+
 /// Releases nothing until `finish()`, as a detokenizer may for a context-dependent suffix.
 private struct HoldingDetokenizer: StreamingDetokenizer {
     let tokenizer: any Tokenizer

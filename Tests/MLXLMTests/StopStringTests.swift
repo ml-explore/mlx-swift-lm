@@ -169,6 +169,65 @@ final class StopStringTests: XCTestCase {
         XCTAssertNil(filter.finish())
     }
 
+    /// "\r\n" is a single Character, so a "\r" ending one chunk must be held as a scalar.
+    /// "\r\n" is one character, so a "\n" stop inside it was found only when the two arrived in
+    /// separate chunks.
+    func testStopInsideACharacterDoesNotDependOnChunking() {
+        for (stop, text) in [
+            ("\n", "a\r\n b"), ("\r", "a\r\n b"), ("e\u{301}", "xe\u{301}\u{301}y"),
+        ] {
+            var whole = StopStringFilter(stopStrings: [stop])
+            let wholeResult = whole.process(text)
+            var split = StopStringFilter(stopStrings: [stop])
+            var splitText = ""
+            var splitStopped = false
+            for scalar in text.unicodeScalars where !splitStopped {
+                let result = split.process(String(scalar))
+                splitText += result.text ?? ""
+                splitStopped = result.stopped
+            }
+            XCTAssertTrue(wholeResult.stopped, "\(stop.debugDescription) in one chunk")
+            XCTAssertTrue(splitStopped, "\(stop.debugDescription) scalar by scalar")
+            XCTAssertEqual(
+                wholeResult.text.map { Array($0.unicodeScalars) },
+                splitText.isEmpty ? nil : Array(splitText.unicodeScalars), stop.debugDescription)
+        }
+    }
+
+    func testCarriageReturnLineFeedStopsWhenSplitAcrossChunks() {
+        var filter = StopStringFilter(stopStrings: ["\r\n"])
+
+        let first = filter.process("ab\r")
+        let second = filter.process("\ncd")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertFalse(first.stopped)
+        XCTAssertNil(second.text)
+        XCTAssertTrue(second.stopped)
+    }
+
+    func testHeldCarriageReturnIsReleasedWhenTheStopDoesNotFollow() {
+        var filter = StopStringFilter(stopStrings: ["\r\n"])
+
+        let first = filter.process("ab\r")
+        let second = filter.process("cd")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertEqual(second.text, "\rcd")
+        XCTAssertFalse(second.stopped)
+    }
+
+    /// The stop matches under canonical equivalence, so the held text must too.
+    func testDecomposedTextIsHeldForAComposedStopString() {
+        var filter = StopStringFilter(stopStrings: ["\u{E9}x"])
+
+        let first = filter.process("ab" + "e\u{301}")
+        let second = filter.process("x")
+
+        XCTAssertEqual(first.text, "ab")
+        XCTAssertTrue(second.stopped)
+    }
+
     func testEmptyStopStringsAreIgnored() {
         var filter = StopStringFilter(stopStrings: [""])
 

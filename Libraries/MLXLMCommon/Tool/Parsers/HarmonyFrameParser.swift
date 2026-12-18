@@ -145,6 +145,8 @@ package struct HarmonyFrameParser: Sendable {
                 }
                 return steps
             }
+            // Release the state's copy first, so the append does not copy the whole payload.
+            state = .idle
             payload.append(token)
             state = .body(header: header, payload: payload)
             return [.payload(header: header, token: token)]
