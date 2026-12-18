@@ -29,6 +29,7 @@ full reference, with the precision notes.
 
 | Checkpoint | Inputs | Size |
 |------------|--------|------|
+| `OmniJev/OneJev1.6-0.8B` (bfloat16) | text, JSON, images | 1.7 GB |
 | `LiquidAI/d1-3B` (bfloat16) | text, JSON, images | 6.2 GB |
 | `LiquidAI/d1-3B-MLX-4bit` | text, JSON, images | 2.4 GB |
 | `LiquidAI/d1-omni-600M` (float32) | text, JSON, images or audio | 2.3 GB |
@@ -41,6 +42,7 @@ full reference, with the precision notes.
   Avoid 4-bit d1-omni conversions: they change many answers.
 - For d1 the factory routes by `config.json`, so any `mlx_vlm.convert` conversion loads.
   `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model.
+- Keep OneJev’s `decision_config.json` beside `config.json` so the factory recognizes it.
 
 ## Loading
 
@@ -63,8 +65,8 @@ let readsAudio = decider.capabilities.media.contains(.audio)  // false for d1-3B
 
 `loadContainer(from: directoryURL, using:)` loads a model directory that is already on disk.
 `try DecisionModelFactory.shared.supports(directoryURL)` checks `config.json`, and for
-ModernBERT also `decision_config.json`, to tell whether that directory holds a decision
-checkpoint the factory loads.
+ModernBERT or Qwen3.5 also `decision_config.json`, to tell whether that directory holds a
+decision checkpoint the factory loads.
 
 ## Asking Questions
 
@@ -92,7 +94,7 @@ if case .choice(let team) = response["team"]?.value {
 
 - Answers keep the order of the `questions:` literal. Names must be unique.
 - Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels
-  for d1, or 2 to 255 for GLiDE, lowest first.
+  for d1, 2 to 255 for GLiDE, or up to 256 on OneJev, lowest first.
 - To build questions at run time, pass `DecisionRequest(state:questions:images:audio:)` with an
   array of `DecisionRequest.NamedQuestion` to `predict(_:options:)`.
 
@@ -127,6 +129,7 @@ reference counts them.
   processes. Without a limit, MLX's buffer cache can hold gigabytes of freed memory.
 - `try await decider.memory()` returns a `ModelMemory`: the model's tensor buffers, plus each
   on-demand component that has loaded. `DecisionContainer` is a `ModelMemoryReporting`.
+- OneJev loads 1.5 GB for text. The first image adds 0.2 GB, released by `await decider.evict([.vision])`.
 - d1-3B reads its vision tower with the first request that has images (0.85 GB on the 8-bit
   checkpoint) and keeps it. `await decider.evict([.vision])` releases it; the next request
   with images reads it again, so keep the checkpoint files in place.

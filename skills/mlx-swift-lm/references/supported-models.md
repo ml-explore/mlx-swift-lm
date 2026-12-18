@@ -195,6 +195,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 |------------|-------------|
 | `lfm2_vl`, `lfm2-vl` with `auto_map.AutoModel` ending in `D1Model` | LiquidAI d1-3B: decisions about text, JSON, and images. `VLMModelFactory` loads it as a plain LFM2-VL chat model. |
 | `modernbert` with GLiDE encoder metadata in `decision_config.json` | `fastino/GLiDE-0.4B` answers questions about text and JSON. Requires `readout.safetensors`. |
+| `qwen3_5` with `onejev-slot-v2` in `decision_config.json` | OmniJev OneJev1.6-0.8B for text, JSON and images. |
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
