@@ -215,6 +215,44 @@ struct PrefillParametersTests {
         #expect(log.events.last == [6, 6])
     }
 
+    @Test("prefill limit rejects before mutating a reused cache")
+    func limitRejectsBeforePrefill() throws {
+        enum Rejected: Error, Equatable { case limit }
+        let log = ProgressLog()
+        var (model, parameters, cache) = try Self.recordingPrefill(log)
+        _ = try TokenIterator(
+            input: Self.prompt(20), model: model, cache: cache, parameters: parameters)
+        log.events.removeAll()
+        parameters.prefill.outputLimit = { cached, incoming in
+            #expect(cached == 20)
+            #expect(incoming == 6)
+            throw Rejected.limit
+        }
+        let storage = KVCacheStorage(cache, plan: try parameters.kvCachePlan())
+        #expect(throws: Rejected.limit) {
+            try TokenIterator(
+                input: Self.prompt(6), model: model, cacheStorage: storage,
+                parameters: parameters, checkpointsAt: [3])
+        }
+        #expect(storage.processedTokenCount == 20)
+        #expect(!log.events.contains { $0.count == 2 })
+    }
+
+    @Test("prefill limit counts sequence positions, not batch elements")
+    func limitCountsLogicalSequencePositions() throws {
+        enum Rejected: Error, Equatable { case limit }
+        var parameters = GenerateParameters()
+        parameters.prefill.outputLimit = { cached, incoming in
+            #expect(cached == 0)
+            #expect(incoming == 3)
+            throw Rejected.limit
+        }
+        let input = LMInput(tokens: MLXArray([Int32(1), 2, 3, 4, 5, 6]).reshaped(2, 3))
+        #expect(throws: Rejected.limit) {
+            try TokenIterator(input: input, model: Self.makeModel(), parameters: parameters)
+        }
+    }
+
     @Test("a checkpoint pauses prefill, which still reports as one")
     func checkpointKeepsOnePrefillReport() throws {
         let log = ProgressLog()
@@ -283,10 +321,18 @@ struct PrefillParametersTests {
             input: Self.prompt(20), model: draftModel, cache: draftCache, parameters: parameters)
 
         log.events.removeAll()
-        _ = try SpeculativeTokenIterator(
+        var limited = parameters
+        limited.prefill.outputLimit = { cached, incoming in
+            log.events.append([cached, incoming, 1])
+            return 1
+        }
+        var iterator = try SpeculativeTokenIterator(
             input: Self.prompt(6), mainModel: mainModel, draftModel: draftModel,
-            mainCache: mainCache, draftCache: draftCache, parameters: parameters,
+            mainCache: mainCache, draftCache: draftCache, parameters: limited,
             numDraftTokens: 2)
         #expect(log.events.filter { $0.count == 1 } == [[20]])
+        #expect(log.events.filter { $0.count == 3 } == [[20, 6, 1]])
+        #expect(iterator.next() != nil)
+        #expect(iterator.next() == nil)
     }
 }

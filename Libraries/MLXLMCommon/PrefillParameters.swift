@@ -55,6 +55,12 @@ public struct PrefillParameters: Sendable {
     /// that writes all of its input or none of it, and checks cancellation itself.
     package var checksCancellation = true
 
+    /// Called once alongside ``prefix``, before the selected iterator prefills.
+    /// Receives cached and incoming cache positions. Throw to reject prefill,
+    /// or return a positive output limit that can only lower the existing cap.
+    /// Return `nil` to leave the existing cap unchanged.
+    public var outputLimit: (@Sendable (_ cached: Int, _ incoming: Int) throws -> Int?)?
+
     /// Strategy dividing the prompt into prefill forwards.
     public enum Chunking: Sendable {
         /// The fewest equal chunks that respect the step-size ceiling, so no
@@ -79,12 +85,14 @@ public struct PrefillParameters: Sendable {
         stepSize: Int? = nil,
         chunking: Chunking = .balanced,
         progress: (@Sendable (_ processed: Int, _ total: Int) -> Void)? = nil,
-        prefix: (@Sendable (_ positions: Int) -> Void)? = nil
+        prefix: (@Sendable (_ positions: Int) -> Void)? = nil,
+        outputLimit: (@Sendable (_ cached: Int, _ incoming: Int) throws -> Int?)? = nil
     ) {
         self.stepSize = stepSize
         self.chunking = chunking
         self.progress = progress
         self.prefix = prefix
+        self.outputLimit = outputLimit
     }
 
     /// The step size used when neither ``stepSize`` nor a model default applies.
@@ -173,6 +181,20 @@ public struct PrefillParameters: Sendable {
 }
 
 extension PrefillParameters {
+    private struct InvalidOutputLimit: LocalizedError {
+        var errorDescription: String? { "The prefill output limit must be positive." }
+    }
+
+    /// Reports the prefix and resolves the output cap before any prefill pass.
+    func begin(cached: Int, input: LMInput.Text, maxTokens: Int?) throws -> Int? {
+        prefix?(cached)
+        guard let limit = try outputLimit?(cached, input.cacheSequenceLength) else {
+            return maxTokens
+        }
+        guard limit > 0 else { throw InvalidOutputLimit() }
+        return min(maxTokens ?? limit, limit)
+    }
+
     /// These parameters for one pass of a prefill split in two, so the passes report as one.
     ///
     /// `offset` positions precede the pass in a prefill of `total`. The caller reports
@@ -180,6 +202,7 @@ extension PrefillParameters {
     package func pass(after offset: Int, of total: Int) -> PrefillParameters {
         var pass = self
         pass.prefix = nil
+        pass.outputLimit = nil
         if let progress {
             pass.progress = { processed, _ in progress(offset + processed, total) }
         }
