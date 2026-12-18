@@ -19,7 +19,7 @@ import MLX
 ///   - halfWindow: How many positions each query sees on either side, or nil for all.
 ///   - keyMask: Boolean `[batch, 1, 1, length]`, true for real keys, or nil without padding.
 /// - Returns: The attention output, with the shape of `queries`.
-func bidirectionalAttention(
+package func bidirectionalAttention(
     queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
     halfWindow: Int?, keyMask: MLXArray?
 ) -> MLXArray {
@@ -63,14 +63,14 @@ private let windowBlockLength = 32
 
 /// Whether the CPU runs this window in blocks: from twice a block's key span. On an M1 with a half
 /// window of 64, blocks gained nothing at 256 tokens and were faster at 320.
-func usesWindowBlocks(length: Int, halfWindow: Int) -> Bool {
+package func usesWindowBlocks(length: Int, halfWindow: Int) -> Bool {
     // The first check keeps huge half windows away from the multiplication.
     halfWindow < length && length >= 2 * (windowBlockLength + 2 * halfWindow)
 }
 
 /// Window attention in blocks of `windowBlockLength` queries, each against its own keys and
 /// `halfWindow` more on either side, so the work grows with the length instead of its square.
-func blockedWindowAttention(
+package func blockedWindowAttention(
     queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, halfWindow: Int,
     keyMask: MLXArray?
 ) -> MLXArray {
