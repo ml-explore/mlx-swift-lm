@@ -152,7 +152,7 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     /// Bytes that can begin a signal or context and therefore disqualify a
     /// chunk from the pass-through fast path.
-    private static let interestingBytes: Set<UInt8> = [
+    static let interestingBytes: Set<UInt8> = [
         0x3C,  // <
         0x5B,  // [
         0x7B,  // {

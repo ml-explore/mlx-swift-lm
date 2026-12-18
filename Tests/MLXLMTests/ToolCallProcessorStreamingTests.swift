@@ -240,4 +240,90 @@ struct ToolCallProcessorStreamingTests {
             #expect(result.rejections.isEmpty)
         }
     }
+
+    @Test("A frame opener inside a broken frame's argument stays data", arguments: [false, true])
+    func openerInsideBrokenFrame(ordered: Bool) {
+        let inner = "<tool_call><function=weather></function></tool_call>"
+        let xmlOpen = "<tool_call><function=write_file><parameter=content>"
+        let jsonBody = #"{"name":"write_file","arguments":{"content":""#
+        let jsonOpen = "<tool_call>" + jsonBody
+        let brokenXML =
+            "<tool_call><function=weather><parameter=city>a</parameter>b</parameter></function></tool_call>"
+        let brokenJSON = #"<tool_call>{"name":"a","arguments":{}</tool_call>"#
+        let inputs: [(ToolCallFormat, String)] = [
+            (.xmlFunction, xmlOpen + "Usage: " + inner + " Then ..."),
+            (.xmlFunction, xmlOpen + "Close with </tool_call>\n" + inner + " Then ..."),
+            (
+                .xmlFunction,
+                xmlOpen + "a</parameter>b " + inner + " c</parameter></function></tool_call>"
+            ),
+            (
+                .xmlFunction,
+                "<tool_call><function=write file><parameter=content>Usage: </tool_call>" + inner
+                    + " Then ..."
+            ),
+            (.json, jsonOpen + "Usage: " + Self.json + " Then ..."),
+            (.json, jsonOpen + "Close with </tool_call> " + Self.json + " Then ..."),
+            (
+                .xmlFunction,
+                brokenXML + "\n" + Self.xml + "\n<think>consider " + Self.xml + " now</think>"
+            ),
+            (.json, brokenJSON + Self.json + jsonBody + "Usage: " + Self.json + " Then ..."),
+            (.json, brokenJSON + Self.json + " Example: `" + Self.json + "` done"),
+        ]
+        for (format, text) in inputs {
+            for tools in [nil, Self.tools] {
+                for chunks in [[text], text.map(String.init)] {
+                    let result = process(chunks, format: format, tools: tools, ordered: ordered)
+                    let label = "\(text), tools: \(tools != nil), chunks: \(chunks.count)"
+                    #expect(result.calls.isEmpty, "\(label)")
+                    #expect(result.rejections == [.malformedSyntax], "\(label)")
+                    #expect(result.text.isEmpty, "\(label)")
+                }
+            }
+        }
+    }
+
+    @Test(
+        "A held frame that parses still needs its close tag and a closed argument",
+        arguments: [false, true])
+    func openerAfterUnclosedCompletePayload(ordered: Bool) {
+        let text =
+            "<tool_call><function=weather><parameter=city>Paris</parameter></function>"
+            + " <tool_call><function=weather></function></tool_call>"
+            + " end</parameter></function></tool_call>"
+        for tools in [nil, Self.tools] {
+            let result = process([text], tools: tools, ordered: ordered)
+            #expect(result.calls == [Self.function])
+        }
+        // The GLM parser accepts the first piece, though its string is open.
+        let glm =
+            #"<tool_call>{"name":"write_file","arguments":{"content":"use <arg_key>k</arg_key>"#
+            + "<arg_value>v</arg_value> then </tool_call><tool_call>weather\n"
+            + #"{"city":"Rome"}</tool_call> Then ..."#
+        #expect(process([glm], format: .glm4, tools: Self.tools, ordered: ordered).calls.isEmpty)
+    }
+
+    @Test("A broken held frame is not searched for another call syntax", arguments: [false, true])
+    func brokenHeldFrameIsNotRecovered(ordered: Bool) {
+        let broken =
+            "<tool_call><function=write_file><parameter=content><|tool_call>call:weather{}<tool_call|>"
+            + "</parameter>b</parameter></function></tool_call>"
+        let result = process([broken + "\n" + Self.xml], tools: Self.tools, ordered: ordered)
+        #expect(result.calls == [Self.function])
+        #expect(result.rejections.count == 1)
+    }
+
+    @Test(
+        "A truncated last frame is rejected beside the frames before it", arguments: [false, true])
+    func truncatedLastHeldFrame(ordered: Bool) {
+        let broken =
+            "<tool_call><function=weather><parameter=city>a</parameter>b</parameter></function></tool_call>"
+        let text = broken + "\n" + Self.xml + "\n<tool_call><function=weather><parameter=city>Par"
+        for tools in [nil, Self.tools] {
+            let result = process([text], tools: tools, ordered: ordered)
+            #expect(result.calls == [Self.function])
+            #expect(result.rejections == [.malformedSyntax, .incompleteOutput])
+        }
+    }
 }

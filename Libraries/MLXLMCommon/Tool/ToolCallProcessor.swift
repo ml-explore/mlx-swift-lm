@@ -331,7 +331,8 @@ public class ToolCallProcessor {
     }
 
     /// Handles each held `<tool_call>` frame on its own, so a frame that never
-    /// closes is rejected instead of dropped. Returns `nil` when no frame parses.
+    /// closes is rejected instead of dropped. Returns `nil` when no frame parses,
+    /// or when a `<tool_call>` in the held text may be argument data.
     private func processHeldToolCallFrames(_ buffered: String) -> String? {
         let startTag = ToolCallFrameScanner.startTag
         guard usesStructuralToolCallFrame, state == .collectingToolCall,
@@ -345,13 +346,21 @@ public class ToolCallProcessor {
                 return (frame: String(piece[..<end]), trailing: String(piece[end...]))
             }
         let calls = frames.map { parser.parse(content: $0.frame, tools: tools) }
-        guard calls.contains(where: { $0 != nil }) else { return nil }
+        // The next `<tool_call>` starts a frame only when the frame before it
+        // stops at its close tag, outside an argument, with plain text after.
+        guard calls.contains(where: { $0 != nil }),
+            frames.dropLast().allSatisfy({ piece in
+                piece.frame.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .hasSuffix(ToolCallFrameScanner.endTag)
+                    && !ToolCallFrameScanner.endsInsideArgument(piece.frame)
+                    && !piece.trailing.utf8.contains(
+                        where: TextToolCallRecoveryScanner.interestingBytes.contains)
+            })
+        else { return nil }
         var visible = ""
         for ((frame, trailing), call) in zip(frames, calls) {
             if let call {
                 appendToolCall(call, rawText: frame)
-            } else if let call = recoveryScanner?.recoverCompletePayload(frame) {
-                collectRecoveryEvents(acceptedCandidates: [appendToolCall(call, rawText: frame)])
             } else {
                 appendRejectedToolCall(
                     frame.contains(ToolCallFrameScanner.endTag)

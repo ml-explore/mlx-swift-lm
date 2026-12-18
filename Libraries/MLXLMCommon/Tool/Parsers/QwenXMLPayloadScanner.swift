@@ -333,4 +333,29 @@ enum ToolCallFrameScanner {
         }
         return text.range(of: endTag).map(\.upperBound)
     }
+
+    /// Whether the payload stops inside a parameter value or JSON string, where a later
+    /// `<tool_call>` may be data. `text` must begin with `<tool_call>`.
+    static func endsInsideArgument(_ text: String) -> Bool {
+        let payload = text.dropFirst(startTag.count).drop(while: \.isWhitespace)
+        guard payload.first == "{" else {
+            guard
+                let open = payload.range(
+                    of: QwenXMLPayloadScanner.parameterOpen, options: .backwards)
+            else { return false }
+            return !payload[open.upperBound...].contains(QwenXMLPayloadScanner.parameterClose)
+        }
+        var inString = false
+        var isEscaped = false
+        for character in payload {
+            if isEscaped {
+                isEscaped = false
+            } else if character == "\\" {
+                isEscaped = inString
+            } else if character == "\"" {
+                inString.toggle()
+            }
+        }
+        return inString
+    }
 }
