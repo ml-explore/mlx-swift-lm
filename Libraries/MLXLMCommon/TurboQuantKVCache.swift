@@ -649,6 +649,20 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed)
         cache.state = state
         cache.metaState = metaState
+        // The metadata has no group size; the stored keys give it. Eight-bit keys pack
+        // four values into each 32-bit word.
+        if let words = cache.affKeyW, let scales = cache.affKeyScales {
+            guard words.ndim > 0, scales.ndim > 0 else {
+                throw KVCacheError(message: "Corrupt TurboQuantKVCache: key group size")
+            }
+            let packed = words.dim(-1) * 4
+            guard scales.dim(-1) > 0, packed % scales.dim(-1) == 0,
+                [32, 64, 128].contains(packed / scales.dim(-1))
+            else {
+                throw KVCacheError(message: "Corrupt TurboQuantKVCache: key group size")
+            }
+            cache.keyGroupSize = packed / scales.dim(-1)
+        }
         return cache
     }
 
@@ -1917,6 +1931,10 @@ public func maybeTurboQuantizeKVCache(
             }
             return quantized
         }
+
+        // Keys and values are coded at one head size, so a layer whose values are
+        // narrower than its keys (MLA) stays in full precision.
+        if let headDims, headDims.key != headDims.value { return simple }
 
         // Affine-K mode (keyBits == 8) quantizes keys in groups, resolve the
         // group size against this layer's head dimension up front so the
