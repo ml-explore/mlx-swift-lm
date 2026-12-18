@@ -478,4 +478,41 @@ struct ContinuationAssertions {
             }
         }
     }
+
+    /// A decode step after an image prefill runs the fused `RoPE` at cache offset plus rope
+    /// delta. It must match the same token prefilled with the image in one forward, which
+    /// builds its M-RoPE cos/sin from position ids. The prompt is shorter than one prefill
+    /// window, so that forward takes the position-id path. The paths split the attention and
+    /// round cos/sin differently, so they agree to `splitTolerance`, not bitwise; the image
+    /// makes the rope delta nonzero, so a decode that ignored it would miss by far more.
+    func assertImageDecode<M: LanguageModel>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 5)) {
+            let image = image()
+            let prefix = concatenated([textTokens(10), imageRun(), textTokens(8)], axis: 1)
+            let next = textTokens(1, seed: 9)
+
+            let decodeCache = try model.newCache(parameters: nil)
+            let (_, state) = try lastLogits(
+                model.prepare(
+                    LMInput(text: .init(tokens: prefix), image: image),
+                    cache: decodeCache, state: nil, prefill: PrefillParameters()))
+            let decoded = model(
+                LMInput.Text(tokens: next), cache: decodeCache, state: state
+            ).logits[0..., -1, 0...]
+
+            let fullCache = try model.newCache(parameters: nil)
+            let (full, _) = try lastLogits(
+                model.prepare(
+                    LMInput(
+                        text: .init(tokens: concatenated([prefix, next], axis: 1)), image: image),
+                    cache: fullCache, state: nil, prefill: PrefillParameters()))
+
+            eval(decoded, full)
+            XCTAssertLessThanOrEqual(
+                maxAbsDiff(decoded, full), MatmulPrecision.splitTolerance,
+                "image decode step diverged from the full prefill", file: file, line: line)
+        }
+    }
 }

@@ -341,8 +341,16 @@ func gatedDeltaOps(
 /// in mlx core. Otherwise it runs a per-step fallback, which is slower than
 /// `gatedDeltaKernel`.
 private func hasFastGatedDelta(q: MLXArray, v: MLXArray, mask: MLXArray?) -> Bool {
-    guard mask == nil, q.dim(3) == 128, v.dim(3) == 128 else { return false }
-    switch (q.dim(2), v.dim(2)) {
+    mask == nil
+        && hasFastGatedDelta(
+            keyHeads: q.dim(2), keyDim: q.dim(3), valueHeads: v.dim(2), valueDim: v.dim(3))
+}
+
+package func hasFastGatedDelta(keyHeads: Int, keyDim: Int, valueHeads: Int, valueDim: Int)
+    -> Bool
+{
+    guard keyDim == 128, valueDim == 128 else { return false }
+    switch (keyHeads, valueHeads) {
     case (16, 16), (16, 32), (16, 48), (16, 64), (24, 24), (32, 32): return true
     default: return false
     }

@@ -44,10 +44,8 @@ struct LFM3VLConfiguration: Decodable, Sendable {
             imageToken >= 0, imageToken < text.vocabularySize,
             videoToken >= 0, videoToken < text.vocabularySize, imageToken != videoToken
         else {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Invalid LFM3-VL projector or media token configuration"))
+            throw ModelFactoryError.invalidConfiguration(
+                "Invalid LFM3-VL projector or media token configuration")
         }
     }
 }
@@ -163,7 +161,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         guard ids.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else {
             throw VLMError.processing("LFM3-VL token ID is outside the vocabulary")
         }
-        var embeddings = languageModel.model.embed(tokens)
+        let embeddings = languageModel.model.embed(tokens)
         func insert(pixels: MLXArray?, frames: [THW]?, token: Int) throws {
             let indices = ids.indices.filter { ids[$0] == token }
             guard let pixels else {
