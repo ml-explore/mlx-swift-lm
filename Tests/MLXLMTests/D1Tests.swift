@@ -1085,7 +1085,13 @@ struct D1Tests {
         #expect(try await decider.memory() == textOnly)
         let reloaded = try await decider.predict(
             state: nil, questions: ["route": route], images: [image])
-        #expect(reloaded.answers == first.answers)
+        // Tests running alongside can change kernel scheduling, so allow float noise.
+        #expect(reloaded.answers.map(\.name) == first.answers.map(\.name))
+        #expect(reloaded.answers.map(\.value) == first.answers.map(\.value))
+        #expect(
+            maxAbsDiff(
+                reloaded.answers.map(\.probabilities), first.answers.map(\.probabilities))
+                <= 1e-5)
         // A reload can get buffers of another size from the allocator.
         #expect(try await decider.memory().components.map(\.kind) == [.vision])
     }
