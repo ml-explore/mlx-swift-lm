@@ -176,7 +176,8 @@ func convertParameterValue(
         let properties = parameters["properties"] as? [String: any Sendable]
     else { return value }
     return ToolArgumentNormalization.normalize(
-        .string(value), schema: properties[paramName] as? [String: any Sendable]
+        .string(value), schema: properties[paramName] as? [String: any Sendable],
+        defs: parameters["$defs"] as? [String: any Sendable]
     ).sendableValue
 }
 

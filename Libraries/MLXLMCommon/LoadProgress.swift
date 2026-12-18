@@ -78,17 +78,19 @@ public struct LoadProgressHandlers: Sendable {
 
 extension GenericModelFactory {
 
-    /// ``_load(configuration:tokenizerLoader:)`` reporting the progress of the load --
+    /// ``_load(configuration:tokenizerLoader:pipeline:)`` reporting the progress of the load --
     /// the reading of the weights -- to `progress.weights`.
     ///
     /// Collect progress around the whole load, including checkpoint reads and evaluation.
-    func _load(
+    package func _load(
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader,
-        progress: LoadProgressHandlers
+        progress: LoadProgressHandlers,
+        pipeline: PipelineConfiguration? = nil
     ) async throws -> sending ContextType {
         guard let weightsHandler = progress.weights else {
-            return try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+            return try await _load(
+                configuration: configuration, tokenizerLoader: tokenizerLoader, pipeline: pipeline)
         }
 
         let reporter = ModelLoadProgressReporter(
@@ -100,7 +102,9 @@ extension GenericModelFactory {
             try await MLX.withLoadProgressHandler(
                 { reporter.update($0) },
                 {
-                    try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+                    try await _load(
+                        configuration: configuration, tokenizerLoader: tokenizerLoader,
+                        pipeline: pipeline)
                 }
             )
         }

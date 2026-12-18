@@ -83,7 +83,12 @@ struct AttentionFreePromptCacheTests {
         #expect(loaded.map(\.offset) == [7])
         #expect(metadata.isEmpty)
 
-        try savePromptCache(url: second, cache: loaded)
-        #expect(try loadPromptCache(url: second).0.map(\.offset) == [7])
+        let tokens = Array(1 ... 7)
+        let callerMetadata = ["model": "mamba2"]
+        try savePromptCache(url: second, cache: loaded, metadata: callerMetadata, tokens: tokens)
+        let snapshot = try loadPromptCacheSnapshot(url: second)
+        #expect(snapshot.cache.map(\.offset) == [7])
+        #expect(snapshot.tokens == tokens)
+        #expect(snapshot.metadata == callerMetadata)
     }
 }

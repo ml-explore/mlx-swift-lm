@@ -93,7 +93,7 @@ public protocol KVCache: Evaluatable {
 
     /// Maximum number of newest positions that can be removed with an exact rewind.
     ///
-    /// Unlike ``isTrimmable``, this can describe a bounded rewind into retained history.
+    /// Unlike ``/MLXLMCommon/KVCache/isTrimmable``, this can describe a bounded rewind into retained history.
     var maxTrimCount: Int { get }
 
     /// Predict whether this cache can still be trimmed after appending `positions`.
@@ -1740,7 +1740,11 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 try promptCacheInteger(metaState[0], className: "ChunkedKVCache")
             }
-        _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let startPosition = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+        let tokenCount = state.first?.dim(2) ?? 0
+        guard startPosition >= 0, tokenCount <= Int.max - startPosition else {
+            throw KVCacheError(message: "Corrupt prompt cache: invalid ChunkedKVCache position.")
+        }
 
         let cache = ChunkedKVCache(chunkSize: chunkSize)
         if !state.isEmpty {
@@ -1759,14 +1763,14 @@ public class ChunkedKVCache: KVCacheSimple {
     }
 
     public func maybeTrimFront() {
-        guard let keys = self.keys,
-            let chunkSize = chunkSize,
-            keys.dim(2) >= chunkSize
+        let count = maxTrimCount
+        guard let keys, let values, let chunkSize, chunkSize >= 0, count > chunkSize
         else { return }
 
-        startPosition += keys.dim(2) - chunkSize
-        self.keys = keys[.ellipsis, (-chunkSize)..., 0...]
-        self.values = values?[.ellipsis, (-chunkSize)..., 0...]
+        let first = count - chunkSize
+        self.keys = keys[.ellipsis, first ..< count, 0...]
+        self.values = values[.ellipsis, first ..< count, 0...]
+        startPosition += first
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1814,9 +1818,22 @@ public class ChunkedKVCache: KVCacheSimple {
         )
     }
 
+    public override var state: [MLXArray] {
+        get {
+            guard let window = currentKeyValues() else { return [] }
+            return [window.keys, window.values]
+        }
+        set {
+            super.state = newValue
+            offset += startPosition
+        }
+    }
+
+    public override var maxTrimCount: Int { offset - startPosition }
+
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        let trimmed = min(offset - startPosition, n)
+        let trimmed = min(maxTrimCount, n)
         offset -= trimmed
         return trimmed
     }
@@ -1846,7 +1863,9 @@ public class ChunkedKVCache: KVCacheSimple {
             } else {
                 self.chunkSize = Int(newValue[0])
             }
+            let tokenCount = maxTrimCount
             self.startPosition = Int(newValue[1]) ?? 0
+            offset = startPosition + tokenCount
         }
     }
 }
@@ -2105,6 +2124,11 @@ public class MambaCache: ArraysCache {
         super.init(size: 2, leftPadding: leftPadding)
     }
 
+    /// A recurrent cache of `size` slots, every one rewound with the checkpoint.
+    package init(size: Int) {
+        super.init(size: size)
+    }
+
     /// Save the recurrent state at the last unconditionally committed token
     /// inside a speculative verification pass.
     package func saveSpeculativeCheckpoint(
@@ -2112,8 +2136,14 @@ public class MambaCache: ArraysCache {
         recurrentState: MLXArray,
         advancedBy tokenCount: Int
     ) {
+        saveSpeculativeCheckpoint(states: [convState, recurrentState], advancedBy: tokenCount)
+    }
+
+    /// Save every slot at the last unconditionally committed token inside a
+    /// speculative verification pass.
+    package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
         speculativeCheckpoint = SpeculativeCheckpoint(
-            state: [convState, recurrentState],
+            state: states,
             offset: offset,
             leftPadding: leftPadding.map { $0 - tokenCount },
             lengths: lengths.map { $0 - tokenCount })
@@ -2653,12 +2683,22 @@ struct KVCacheError: Error, LocalizedError {
 /// features differ too, since it is encoded alone rather than beside the cached one; Qwen2-VL,
 /// Qwen2.5-VL, Qwen3-VL, and GLM-OCR isolate each image and are unaffected.
 ///
+/// A snapshot can also carry the tokens its cache represents. Attached with
+/// ``ChatSession/attachCache(_:)`` to a session that holds the transcript, they let the
+/// session re-render the conversation and reuse the cache up to the first token that differs.
+///
 /// The cache instances are mutable reference types. Transfer a snapshot to one session or copy the
 /// caches before constructing multiple sessions from it.
 public struct PromptCacheSnapshot {
     public let cache: [KVCache]
     public let metadata: [String: String]
     public let state: LMOutput.State?
+
+    /// The tokens the cache represents, in order, or `nil` when they are unknown.
+    ///
+    /// A prompt reuses the cache only as far as it reproduces these tokens, so without them a
+    /// cache can continue only as a fragment.
+    public let tokens: [Int]?
 
     /// Pair a cache with the model state that belongs with it.
     ///
@@ -2669,10 +2709,17 @@ public struct PromptCacheSnapshot {
     ///   - cache: the KV cache
     ///   - metadata: optional caller metadata to carry alongside it
     ///   - state: the model state captured with the cache, if the model produced any
-    public init(cache: [KVCache], metadata: [String: String] = [:], state: LMOutput.State? = nil) {
+    ///   - tokens: the tokens the cache represents, if known
+    public init(
+        cache: [KVCache],
+        metadata: [String: String] = [:],
+        state: LMOutput.State? = nil,
+        tokens: [Int]? = nil
+    ) {
         self.cache = cache
         self.metadata = metadata
         self.state = state
+        self.tokens = tokens
     }
 }
 
@@ -2683,15 +2730,20 @@ public struct PromptCacheSnapshot {
 ///   - cache: The model cache state
 ///   - metadata: Optional metadata to save along with cache state
 ///   - state: Optional model state associated with the cache
-/// - Throws: if `metadata` uses a reserved key such as `__mlx_lm_position`
+///   - tokens: Optional tokens the cache represents, restored as ``PromptCacheSnapshot/tokens``
+/// - Throws: if `metadata` uses a reserved key for cache position or tokens.
 public func savePromptCache(
     url: URL,
     cache: [KVCache],
     metadata: [String: String] = [:],
-    state: LMOutput.State? = nil
+    state: LMOutput.State? = nil,
+    tokens: [Int]? = nil
 ) throws {
     guard metadata[promptCachePositionKey] == nil else {
         throw KVCacheError(message: "User metadata uses the reserved prompt cache position key")
+    }
+    guard metadata[promptCacheTokensKey] == nil else {
+        throw KVCacheError(message: "User metadata uses the reserved prompt cache tokens key")
     }
     let stateArrays = try promptCacheStateArrays(state, userMetadata: metadata)
     guard stateArrays.isEmpty || !cache.isEmpty else {
@@ -2728,6 +2780,9 @@ public func savePromptCache(
     for (key, value) in metadata {
         flattenedMetadata["1.\(key)"] = value
     }
+    if let tokens {
+        flattenedMetadata["1.\(promptCacheTokensKey)"] = try promptCacheTokensValue(tokens)
+    }
 
     // Flatten cache_classes as "2.i" (third element of cache_metadata)
     for (i, className) in cacheClasses.enumerated() {
@@ -2742,6 +2797,17 @@ public func savePromptCache(
         stateArrays, flattenedData: &flattenedData, flattenedMetadata: &flattenedMetadata)
 
     try save(arrays: flattenedData, metadata: flattenedMetadata, url: url)
+}
+
+/// Save a prompt cache snapshot to a file, the inverse of ``loadPromptCacheSnapshot(url:)``.
+///
+/// - Parameters:
+///   - url: The URL to the `.safetensors` file
+///   - snapshot: The cache, metadata, model state and tokens to save
+public func savePromptCache(url: URL, snapshot: PromptCacheSnapshot) throws {
+    try savePromptCache(
+        url: url, cache: snapshot.cache, metadata: snapshot.metadata, state: snapshot.state,
+        tokens: snapshot.tokens)
 }
 
 /// Load a prompt cache from a file, without model state.
@@ -2789,6 +2855,7 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
     let storedUserMetadata = unflattenedMetadata[1] as? [String: String] ?? [:]
     let (state, userMetadata) = try loadPromptCacheState(
         arrays: &arrays, metadata: storedUserMetadata)
+    let (tokens, callerMetadata) = try loadPromptCacheTokens(metadata: userMetadata)
     let storedCacheClasses = unflattenedMetadata[2] as? [String] ?? []
     let cacheClasses = try loadPromptCacheClasses(storedCacheClasses, hasState: state != nil)
 
@@ -2811,8 +2878,9 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
         caches.append(cache)
     }
 
-    let callerMetadata = try restorePromptCachePosition(of: caches, from: userMetadata)
-    return PromptCacheSnapshot(cache: caches, metadata: callerMetadata, state: state)
+    let restoredMetadata = try restorePromptCachePosition(of: caches, from: callerMetadata)
+    return PromptCacheSnapshot(
+        cache: caches, metadata: restoredMetadata, state: state, tokens: tokens)
 }
 
 /// The position of a cache without attention layers, whose arrays do not record it.
@@ -2958,6 +3026,42 @@ private let promptCacheStateTensorPrefix = "__mlx_lm_state_tensor_"
 // Derived so the format version lives in exactly one place.
 private let promptCacheStateClassPrefix =
     "__mlx_lm_state_v\(promptCacheStateFormatVersion)__:"
+
+/// Encodes prompt cache tokens as base64 of little-endian `Int32`s, which decode far faster
+/// than JSON.
+///
+/// Metadata rather than a tensor keeps the file readable by Python `mlx_lm`, which builds its
+/// cache list from every tensor in the file but passes unknown metadata through to the caller.
+private func promptCacheTokensValue(_ tokens: [Int]) throws -> String {
+    let values = try tokens.map { token in
+        guard let value = Int32(exactly: token) else {
+            throw KVCacheError(message: "Prompt cache token \(token) does not fit in 32 bits")
+        }
+        return value.littleEndian
+    }
+    return values.withUnsafeBytes { Data($0) }.base64EncodedString()
+}
+
+private func loadPromptCacheTokens(
+    metadata: [String: String]
+) throws -> ([Int]?, [String: String]) {
+    var metadata = metadata
+    guard let value = metadata.removeValue(forKey: promptCacheTokensKey) else {
+        return (nil, metadata)
+    }
+    let width = MemoryLayout<Int32>.size
+    guard let data = Data(base64Encoded: value), data.count.isMultiple(of: width) else {
+        throw KVCacheError(message: "Invalid prompt cache tokens")
+    }
+    let tokens = data.withUnsafeBytes { bytes in
+        stride(from: 0, to: bytes.count, by: width).map {
+            Int(Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self)))
+        }
+    }
+    return (tokens, metadata)
+}
+
+private let promptCacheTokensKey = "__mlx_lm_prompt_tokens"
 
 /// Reconstruct a single cache from its class name, state arrays, and metaState.
 ///
@@ -3193,7 +3297,8 @@ package func rewindSpeculativePromptCache(
     guard numTokens > 0,
         cache.allSatisfy({ entry in
             if entry.isTrimmable {
-                return entry.offset >= numTokens
+                // A cache list holds its offsets in its children.
+                return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
             // A recurrent checkpoint records one atomic verify step. Models
