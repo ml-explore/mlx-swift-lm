@@ -322,6 +322,33 @@ let next = await session.fork(history: [])
 let reply = try await next.respond(to: "What is the weather like?")
 ```
 
+To free the memory of an idle conversation, detach its cache. The session keeps its
+transcript, and attaching the cache again, even in a new session over the same history,
+resumes the conversation without prefilling it. The snapshot carries the tokens its cache
+represents, so it can be saved to disk and restored in a later launch.
+
+```swift
+if let promptCache = await session.detachCache() {
+    try savePromptCache(url: fileURL, snapshot: promptCache)
+}
+
+let resumed = ChatSession(modelContainer, history: history)
+try await resumed.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+```
+
+A new conversation shares only the instructions and the tools. `preambleCache()` copies the
+cache as it stood after them, so a new session, also in a later launch, prefills only its
+messages. The session keeps its own cache.
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(modelContainer, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
 ## 5. Secondary Workflow: VLM Inference
 
 ### Image Input Types

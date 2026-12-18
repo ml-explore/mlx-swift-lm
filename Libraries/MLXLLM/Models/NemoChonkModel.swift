@@ -19,7 +19,7 @@ extension NemoChonkModel: LLMModel, LLMInputMediaPolicyProviding {
         if let message = promptValidationError(input.text, cache: cache) {
             throw NemoChonkTextInputError(message: message)
         }
-        return try prepareTextPrompt(input.text, cache: cache, state: state, prefill: prefill)
+        return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
     }
 }
 
