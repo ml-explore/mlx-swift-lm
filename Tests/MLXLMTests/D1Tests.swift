@@ -4,12 +4,12 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import MLX
-import MLXLMCommon
 import MLXNN
 import Testing
 import UniformTypeIdentifiers
 
 @testable import MLXDecisions
+@testable import MLXLMCommon
 @testable import MLXVLM
 
 // Ports of `TestD1DecisionModel` in mlx-vlm `tests/test_extraction_models.py`.
@@ -165,11 +165,6 @@ private let route = DecisionQuestion.choice("Route", options: ["A", "B"])
 private let quality = DecisionQuestion.score("Rate", levels: ["low", "mid", "high"])
 private let finished = DecisionQuestion.bool("Finished")
 
-private func maxAbsDifference(_ a: [[Double]], _ b: [[Double]]) -> Double {
-    precondition(a.map(\.count) == b.map(\.count))
-    return zip(a.joined(), b.joined()).map { abs($0 - $1) }.max() ?? 0
-}
-
 private func container(_ model: D1, tokenizer: any Tokenizer) -> DecisionContainer {
     DecisionModelContainer(model: model, tokenizer: tokenizer).decisionContainer(modelID: "test/d1")
 }
@@ -295,7 +290,7 @@ struct D1Tests {
             [[0, 2], [1]], logProbabilities: [0: -3, 2: -1, 1: -2])
         let pooledBool = D1Prompt.readout(
             [[3, 4], [5]], logProbabilities: [3: -4, 4: -0.5, 5: -1.5])
-        #expect(maxAbsDifference([pooledChoice, pooledBool], [expected, expected]) < 1e-12)
+        #expect(maxAbsDiff([pooledChoice, pooledBool], [expected, expected]) < 1e-12)
     }
 
     @Test("Missing answer tokens throw, after every alias is found")
@@ -511,12 +506,12 @@ struct D1Tests {
             let (chunked, _) = try model.probabilities(
                 state: nil, questions: questions, images: images, tokenizer: tokenizer,
                 tokenBudget: 1)
-            #expect(maxAbsDifference(chunked, together) < 1e-5)
+            #expect(maxAbsDiff(chunked, together) < 1e-5)
             for (index, question) in questions.enumerated() {
                 let (alone, aloneRead) = try model.probabilities(
                     state: nil, questions: [question], images: images, tokenizer: tokenizer)
                 #expect(aloneRead == inputs.trunk.count + inputs.branches[index].count)
-                #expect(maxAbsDifference(alone, [together[index]]) < 1e-5)
+                #expect(maxAbsDiff(alone, [together[index]]) < 1e-5)
             }
         }
     }
@@ -798,14 +793,14 @@ struct D1Tests {
             let (chunked, chunkedRead) = try model.probabilities(
                 state: state, questions: questions, tokenizer: tokenizer, tokenBudget: 1)
             #expect(chunkedRead == read)
-            #expect(maxAbsDifference(chunked, together) < 1e-5)
+            #expect(maxAbsDiff(chunked, together) < 1e-5)
 
             for (question, probabilities) in zip(questions, together) {
                 let (alone, aloneRead) = try model.probabilities(
                     state: state, questions: [question], tokenizer: tokenizer)
                 let single = encode(prefix + (try suffix(question)))
                 #expect(aloneRead == single.count)
-                #expect(maxAbsDifference(alone, [probabilities]) < 1e-5)
+                #expect(maxAbsDiff(alone, [probabilities]) < 1e-5)
             }
         }
     }
@@ -831,11 +826,11 @@ struct D1Tests {
             #expect(together.map(\.count) == [2, 2, 2, 3])
             let (reversed, _) = try model.probabilities(
                 state: state, questions: questions.reversed(), tokenizer: tokenizer)
-            #expect(maxAbsDifference(reversed.reversed(), together) < 1e-5)
+            #expect(maxAbsDiff(reversed.reversed(), together) < 1e-5)
             for (question, probabilities) in zip(questions, together) {
                 let (alone, _) = try model.probabilities(
                     state: state, questions: [question], tokenizer: tokenizer)
-                #expect(maxAbsDifference(alone, [probabilities]) < 1e-5)
+                #expect(maxAbsDiff(alone, [probabilities]) < 1e-5)
             }
         }
     }
@@ -1060,6 +1055,110 @@ struct D1Tests {
             #expect(model.imageSettings == expected)
             #expect(type(of: model.base) == LFM2VL.self)
         }
+    }
+
+    // MARK: Memory
+
+    @Test("The vision tower loads with the first image, counts as memory and can be evicted")
+    func visionTowerLoadsWithTheFirstImage() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let decider = try await DecisionModelFactory.shared.loadContainer(
+            from: directory, using: Loader())
+        let image = testPicture().userImage
+
+        let textOnly = try await decider.memory()
+        #expect(textOnly.model > 0)
+        #expect(textOnly.components.isEmpty)
+        _ = try await decider.predict(state: "A B", questions: ["route": route])
+        #expect(try await decider.memory() == textOnly)
+        #expect(await decider.evict([.vision]).isEmpty)
+
+        let first = try await decider.predict(
+            state: nil, questions: ["route": route], images: [image])
+        let withVision = try await decider.memory()
+        #expect(withVision.model == textOnly.model)
+        #expect(withVision.components.map(\.kind) == [.vision])
+        #expect(withVision.total > textOnly.total)
+
+        #expect(await decider.evict([.vision, .audio]) == [.vision])
+        #expect(try await decider.memory() == textOnly)
+        let reloaded = try await decider.predict(
+            state: nil, questions: ["route": route], images: [image])
+        // Tests running alongside can change kernel scheduling, so allow float noise.
+        #expect(reloaded.answers.map(\.name) == first.answers.map(\.name))
+        #expect(reloaded.answers.map(\.value) == first.answers.map(\.value))
+        #expect(
+            maxAbsDiff(
+                reloaded.answers.map(\.probabilities), first.answers.map(\.probabilities))
+                <= 1e-5)
+        // A reload can get buffers of another size from the allocator.
+        #expect(try await decider.memory().components.map(\.kind) == [.vision])
+    }
+
+    @Test("D1 declares the LFM2-VL components at its own module paths")
+    func componentsFollowTheModuleTree() throws {
+        let model = try tinyD1()
+        let modules = Set(model.namedModules().map(\.0))
+        let vision = try #require(model.modelComponents[.vision])
+        #expect(vision.map(\.name) == model.base.modelComponents[.vision]?.map(\.name))
+        #expect(vision.count == 2)
+        #expect(vision.allSatisfy { modules.contains($0.destination) })
+    }
+
+    @Test("The first image loads the vision tower off the Swift concurrency pool")
+    func visionTowerLoadsOffTheConcurrencyPool() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
+            resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/d1",
+            tokenizerLoader: Loader())
+        let holder = try #require(model.onDemandComponents.first)
+        let base = model.base
+        let gate = NSLock()
+        var queue = ""
+        holder.setSource(
+            .init(
+                urls: [directory.appending(component: "model.safetensors")],
+                namespaces: base.modelComponents[.vision]!.flatMap(\.namespaces),
+                perLayerQuantization: nil,
+                prepare: { checkpoint in
+                    gate.withLock { queue = String(cString: __dispatch_queue_get_label(nil)) }
+                    return try base.prepareCheckpoint(checkpoint)
+                }))
+
+        // An image that cannot be read fails before the tower is read.
+        await #expect(throws: DecisionError.self) {
+            try await container(model, tokenizer: tokenizer).predict(
+                state: nil, questions: ["route": route],
+                images: [.url(URL(fileURLWithPath: "/nonexistent/cat.png"))])
+        }
+        #expect(!holder.isLoaded)
+
+        _ = try await container(model, tokenizer: tokenizer).predict(
+            state: nil, questions: ["route": route], images: [testPicture().userImage])
+        #expect(holder.isLoaded)
+        #expect(
+            gate.withLock { queue.hasPrefix("com.apple.root.") && !queue.contains("cooperative") })
+    }
+
+    @Test("A model loaded without its vision tower answers text and rejects images")
+    func excludedVisionRejectsImages() async throws {
+        let (directory, _) = try tinyCheckpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var resolved = ResolvedModelConfiguration(directory: directory)
+        resolved.excludedComponents = [.vision]
+        let (model, tokenizer) = try await DecisionModelFactory.shared.loadD1(
+            resolved: resolved, modelID: "test/d1", tokenizerLoader: Loader())
+        let decider = container(model, tokenizer: tokenizer)
+
+        _ = try await decider.predict(state: "A B", questions: ["route": route])
+        await #expect(throws: OnDemandComponentError.self) {
+            try await decider.predict(
+                state: nil, questions: ["route": route], images: [testPicture().userImage])
+        }
+        #expect(try await decider.memory().components.isEmpty)
+        #expect(await decider.evict([.vision]).isEmpty)
     }
 }
 
@@ -1341,7 +1440,7 @@ struct D1ParityTests {
             let expected = zip(questions, c.probabilities).map { question, p in
                 question.kind == .bool ? Array(p.reversed()) : p
             }
-            let difference = maxAbsDifference(output.probabilities, expected)
+            let difference = maxAbsDiff(output.probabilities, expected)
             print("d1-3B \(c.tag): max |dp| \(difference)")
             #expect(difference <= c.tolerance, "\(c.tag)")
             #expect(output.inputTokens == c.inputTokens, "\(c.tag)")

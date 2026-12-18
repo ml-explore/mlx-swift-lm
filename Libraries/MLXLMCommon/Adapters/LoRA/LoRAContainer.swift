@@ -137,6 +137,10 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         model: LanguageModel,
         configuration: LoRAConfiguration = .init()
     ) throws -> LoRAContainer {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "LoRA adapters are not supported on a pipeline-parallel model.")
+        }
         guard let lora = model as? LoRAModel else {
             throw ModelAdapterError.incompatibleModelType
         }
@@ -185,6 +189,10 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     ///   `Linear` subclass the adapters cannot reproduce, or an `UpdateError` if a weight has no
     ///   place in the model or the wrong shape. The model is unchanged when this throws.
     public func load(into model: LanguageModel) throws {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "LoRA adapters are not supported on a pipeline-parallel model.")
+        }
         guard let lora = model as? LoRAModel else {
             throw ModelAdapterError.incompatibleModelType
         }
@@ -226,6 +234,10 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     ///
     /// - Throws: the errors of ``load(into:)``.
     public func fuse(with model: LanguageModel) throws {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "LoRA adapters are not supported on a pipeline-parallel model.")
+        }
         guard let lora = model as? LoRAModel else {
             throw ModelAdapterError.incompatibleModelType
         }
@@ -242,6 +254,9 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     ///
     /// This method reverts each adapted layer to its original linear layer, if possible.
     public func unload(from model: LanguageModel) {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            return
+        }
         guard let lora = model as? LoRAModel else {
             return  // Don't throw an error because nothing was likely applied before
         }

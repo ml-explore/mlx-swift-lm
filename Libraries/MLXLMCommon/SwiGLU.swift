@@ -7,3 +7,9 @@ package func swiGLU(_ gate: MLXArray, _ x: MLXArray) -> MLXArray {
     guard gate.dtype == x.dtype else { return silu(gate) * x }
     return compiledSiluProduct(gate, x)
 }
+
+/// `geluApproximate(gate) * x` via `compiledGeluApproximateProduct`, with the same dtype rule.
+package func geGLU(_ gate: MLXArray, _ x: MLXArray) -> MLXArray {
+    guard gate.dtype == x.dtype else { return geluApproximate(gate) * x }
+    return compiledGeluApproximateProduct(gate, x)
+}

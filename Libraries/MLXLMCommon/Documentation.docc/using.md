@@ -282,6 +282,31 @@ reports `.planned`, with no realized cache progress. This does not mean the
 conversation is empty: applications must still budget for replaying its history.
 Keep active conversations and pending tool follow-ups warm when possible.
 
+To resume a conversation warm instead, move its cache out and attach it again when
+the conversation resumes. Between the two, the cache can live on disk, even across
+launches:
+
+```swift
+if let promptCache = await session.detachCache() {
+    try savePromptCache(url: fileURL, snapshot: promptCache)
+}
+
+try await session.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+```
+
+A new conversation shares only the instructions and the tools with the others.
+``ChatSession/preambleCache()`` copies the cache as it stood after them, so a new
+session, also in a later launch, prefills only its messages:
+
+```swift
+if let preamble = await session.preambleCache() {
+    try savePromptCache(url: preambleURL, snapshot: preamble)
+}
+
+let next = ChatSession(model, instructions: instructions, tools: tools)
+try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
 Evict cached on-demand components through their model container:
 
 ```swift

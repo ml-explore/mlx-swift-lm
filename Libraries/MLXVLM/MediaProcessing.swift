@@ -83,8 +83,12 @@ public enum MediaProcessing {
     }
 
     /// Resample the image using Lanczos interpolation.
+    ///
+    /// The result's extent is `size` at the origin, whatever the origin of `image`.
     static public func resampleLanczos(_ image: CIImage, to size: CGSize) -> CIImage {
-        // Create a bicubic scale filter
+        // The filter scales the extent's origin too and the crop below is at zero.
+        let image = image.transformed(
+            by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
 
         let yScale = size.height / image.extent.height
         let xScale = size.width / image.extent.width
@@ -111,9 +115,11 @@ public enum MediaProcessing {
     /// - Parameters:
     ///   - image: The image to resample
     ///   - size: The target size
-    /// - Returns: The resampled image
+    /// - Returns: The resampled image, with its extent at the origin whatever the origin of `image`
     public static func resampleBicubic(_ image: CIImage, to size: CGSize) -> CIImage {
-        // Create a bicubic scale filter
+        // The filter scales the extent's origin too and the crop below is at zero.
+        let image = image.transformed(
+            by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
 
         let yScale = size.height / image.extent.height
         let xScale = size.width / image.extent.width
