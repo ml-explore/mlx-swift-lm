@@ -818,6 +818,21 @@ struct DecisionModelFactoryTests {
         #expect(actual.answers.map(\.name) == ["route", "urgency"])
     }
 
+    @Test func oneJevRequiresBothQwenAndTheSlotMarker() throws {
+        for type in ["qwen3_5", "qwen3"] {
+            let directory = try temporaryModelDirectory(config: #"{"model_type":"\#(type)"}"#)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let factory = DecisionModelFactory.shared
+            #expect(try !factory.supports(directory))
+            let marker = directory.appending(component: "decision_config.json")
+            for format in ["unknown", "onejev-slot-v2"] {
+                try Data(#"{"format_id":"\#(format)"}"#.utf8).write(to: marker)
+                let expected = type == "qwen3_5" && format == "onejev-slot-v2"
+                #expect(try factory.supports(directory) == expected)
+            }
+        }
+    }
+
     @Test func supportsRoutesTheConfigurationAsLoadingDoes() async throws {
         let cases: [(config: String, supported: Bool)] = [
             (tinyConfigJSON(#""auto_map": {"AutoModel": "modeling_d1.D1Model"},"#), true),

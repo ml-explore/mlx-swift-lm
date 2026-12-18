@@ -190,7 +190,9 @@ enum D1Prompt {
 
     /// Branch batches, longest first, each in request order: at most `budget` padded tokens,
     /// trunk included, and no branch padded past twice its length.
-    static func chunks(lengths: [Int], trunk: Int, budget: Int) -> [[Int]] {
+    static func chunks(
+        lengths: [Int], trunk: Int, budget: Int, maxRows: Int = .max, maxWidth: Int = .max
+    ) -> [[Int]] {
         var order = lengths.indices.sorted {
             lengths[$0] != lengths[$1] ? lengths[$0] > lengths[$1] : $0 < $1
         }[...]
@@ -198,7 +200,8 @@ enum D1Prompt {
         while let first = order.first {
             let longest = lengths[first]
             var size = 1
-            while size < order.count, (size + 1) * (trunk + longest) <= budget,
+            while size < order.count, size < maxRows, longest <= maxWidth,
+                (size + 1) * (trunk + longest) <= budget,
                 2 * lengths[order[order.startIndex + size]] >= longest
             {
                 size += 1
@@ -257,7 +260,7 @@ struct D1Inputs {
 ///
 /// ``DecisionModelFactory`` wraps the `LFM2VL` that `VLMModelFactory` loads for `lfm2_vl`
 /// checkpoints whose `auto_map.AutoModel` ends in `D1Model`.
-final class D1: Module, DecisionModel {
+final class D1: Module, DecisionModel, DecisionBackboneProviding {
     /// The LFM2-VL model, a child module so that `train(false)` reaches it.
     let base: LFM2VL
 
@@ -435,64 +438,12 @@ final class D1: Module, DecisionModel {
         let cache = try base.newCache(parameters: nil)
         _ = try trunkStates(cache: cache)
         eval(cache)
-        var out = [MLXArray]()
-        let chunks = D1Prompt.chunks(
-            lengths: branches.map(\.count), trunk: trunk.count, budget: tokenBudget)
-        for chunk in chunks {
-            try Task.checkCancellation()
-            let rows = chunk.map { branches[$0] }
-            let width = rows.map(\.count).max() ?? 0
-            let padded = MLXArray(
-                rows.flatMap { row in
-                    row.map { Int32($0) } + Array(repeating: 0, count: width - row.count)
-                }, [rows.count, width])
-            let hidden = base.hiddenStates(
-                tokens: padded, embeddings: nil, cache: Self.tile(cache, count: rows.count))
-            let last = MLXArray(rows.map { Int32($0.count - 1) })
-            let z = logz(hidden[MLXArray(Int32(0) ..< Int32(rows.count)), last])
-            eval(z)
-            out.append(z)
-        }
-        // Chunks follow length, so put the rows back in branch order.
-        var rowOfBranch = [Int32](repeating: 0, count: branches.count)
-        for (row, branch) in chunks.joined().enumerated() {
-            rowOfBranch[branch] = Int32(row)
-        }
-        return concatenated(out, axis: 0).take(MLXArray(rowOfBranch), axis: 0)
+        return try DecisionBatch.scoreBranches(
+            branches, trunk: trunk.count, cache: cache, tokenBudget: tokenBudget,
+            hiddenStates: { base.hiddenStates(tokens: $0, embeddings: nil, cache: $1) },
+            score: logz)
     }
 
-    /// Fresh caches holding `count` copies of the trunk's state. Conv layers stay
-    /// `MambaCache`, which the LFM2 conv layer requires.
-    static func tile(_ cache: [KVCache], count: Int) -> [KVCache] {
-        func repeated(_ x: MLXArray) -> MLXArray {
-            broadcast(x, to: [count] + x.shape.dropFirst())
-        }
-        return cache.map { source -> KVCache in
-            if let conv = source as? MambaCache {
-                let copy = MambaCache()
-                copy[0] = conv[0].map(repeated)
-                return copy
-            }
-            let copy = KVCacheSimple()
-            copy.state = source.state.map(repeated)
-            return copy
-        }
-    }
-}
-
-extension D1: ModelComponentsProviding {
-    /// The components of the LFM2-VL model, at their paths in this model.
-    var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        base.modelComponents.mapValues { parts in
-            parts.map {
-                CheckpointComponent(
-                    name: $0.name, namespaces: $0.namespaces, destination: "base.\($0.destination)",
-                    excludedNamespaces: $0.excludedNamespaces)
-            }
-        }
-    }
-
-    var onDemandComponents: [AnyOnDemandComponent] { base.onDemandComponents }
 }
 
 /// Run image decoding or layout code for a decision model, reporting its failures as
