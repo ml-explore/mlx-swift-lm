@@ -127,6 +127,37 @@ struct ToolArgumentNormalizationTests {
         #expect(ToolArgumentNormalization.normalize(normalized, tools: tools(schema)) == normalized)
     }
 
+    @Test("Local $defs references are followed, as nested @Generable types write them")
+    func definitionReferences() {
+        typealias Schema = [String: any Sendable]
+        let traveler: Schema = [
+            "type": "object",
+            "properties": [
+                "age": ["type": "integer"] as Schema,
+                "passport": ["$ref": "#/$defs/Passport"] as Schema,
+            ] as Schema,
+        ]
+        let passport: Schema = [
+            "type": "object", "properties": ["number": ["type": "string"] as Schema] as Schema,
+        ]
+        let parameters: Schema = [
+            "type": "object",
+            "properties": ["traveler": ["$ref": "#/$defs/Traveler"] as Schema] as Schema,
+            "$defs": ["Traveler": traveler, "Passport": passport] as Schema,
+        ]
+        let tools: [[String: any Sendable]] = [
+            ["function": ["name": "book", "parameters": parameters] as [String: any Sendable]]
+        ]
+        let processor = ToolCallProcessor(format: .xmlFunction, tools: tools)
+        _ = processor.processChunk(
+            "<tool_call>\n<function=book>\n<parameter=traveler>\n{\"age\": \"30\", \"passport\": {\"number\": \"007\"}}\n</parameter>\n</function>\n</tool_call>"
+        )
+        processor.processEOS()
+        #expect(
+            processor.toolCalls.first?.function.arguments["traveler"]
+                == .object(["age": .int(30), "passport": .object(["number": .string("007")])]))
+    }
+
     @Test("Permissive schema validation never bypasses name authorization or syntax")
     func authorization() {
         for recovery in ToolCallRecoveryPolicy.allCases {

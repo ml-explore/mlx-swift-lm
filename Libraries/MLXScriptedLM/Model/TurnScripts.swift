@@ -53,16 +53,20 @@ public struct TurnScripts: Sendable, Equatable {
     /// Other token ids that stop generation, such as a model configuration's `eosTokenIds`.
     public let stopTokens: Set<Int>
 
+    /// Other token ids the model must not emit after a script, such as tool call and
+    /// reasoning tags that a parser would act on.
+    public let blockedTokens: Set<Int>
+
     /// Tokens the model must not emit inside a turn where the script has no token: the stop
-    /// tokens and the first marker token. Either one would end the turn early or start the
-    /// next one. Stop strings are not covered.
+    /// tokens, the first marker token, and ``blockedTokens``. A stop token or marker would
+    /// end the turn early or start the next one. Stop strings are not covered.
     public var blockedUnscriptedTokens: Set<Int> {
-        stopTokens.union([turnMarker[0], endOfSequence].compactMap { $0 })
+        stopTokens.union(blockedTokens).union([turnMarker[0], endOfSequence].compactMap { $0 })
     }
 
     public init(
         scripts: [[Int]], turnMarker: [Int], promptEndings: [[Int]?]? = nil,
-        endOfSequence: Int? = nil, stopTokens: Set<Int> = []
+        endOfSequence: Int? = nil, stopTokens: Set<Int> = [], blockedTokens: Set<Int> = []
     ) {
         precondition(!turnMarker.isEmpty, "turnMarker must not be empty")
         let promptEndings = promptEndings ?? Array(repeating: nil, count: scripts.count)
@@ -73,6 +77,7 @@ public struct TurnScripts: Sendable, Equatable {
         self.promptEndings = promptEndings
         self.endOfSequence = endOfSequence
         self.stopTokens = stopTokens
+        self.blockedTokens = blockedTokens
     }
 
     /// The scripted token at `cursor`, or `nil` when the turn has no script or it is used up.

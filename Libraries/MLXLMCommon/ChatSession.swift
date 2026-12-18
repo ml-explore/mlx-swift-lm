@@ -261,6 +261,11 @@ public final class ChatSession {
                 }
             }
 
+            /// The checkpoint matching `length` that `tokens` starts with.
+            func checkpoint(prefixing tokens: [Int], length: Int) -> Checkpoint? {
+                all.first { $0.tokens.count == length && tokens.starts(with: $0.tokens) }
+            }
+
             /// Drops each checkpoint that `tokens` no longer starts with.
             mutating func keep(prefixing tokens: [Int]) {
                 if let preamble, !tokens.starts(with: preamble.tokens) { self.preamble = nil }
@@ -363,7 +368,13 @@ public final class ChatSession {
                 withResults.text.tokens.asArray(Int.self), withNext.text.tokens.asArray(Int.self)
             ).prefix { $0 == $1 }.map(\.0)
 
-            let checkpoint = checkpoints.longest(prefixing: stable)
+            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
+            let localCheckpoint = checkpoints.longest(prefixing: stable)
+            let localMaxTrimCount = cache.cache.map(\.maxTrimCount).min() ?? 0
+            let (syncedMaxTrimCount, syncedCheckpointLength) = ChatSession.coordinatedCacheLimits(
+                stage: pipelineStage,
+                maxTrimCount: localMaxTrimCount,
+                checkpointLength: localCheckpoint?.tokens.count)
             let decision = policy.decide(
                 turn: PromptCacheTurn(
                     promptTokens: stable,
@@ -376,8 +387,8 @@ public final class ChatSession {
                     cachedTokens: cachedTokens,
                     processedTokenCount: cache.processedTokenCount,
                     mainCacheIsAligned: cache.processedTokenCount == cachedTokens.count,
-                    maxTrimCount: cache.cache.map(\.maxTrimCount).min() ?? 0,
-                    checkpointLength: checkpoint?.tokens.count))
+                    maxTrimCount: syncedMaxTrimCount,
+                    checkpointLength: syncedCheckpointLength))
 
             let start: Int
             switch decision {
@@ -386,18 +397,21 @@ public final class ChatSession {
             case .appendSuffix(let suffixStart, let represented) where represented == stable:
                 start = suffixStart
             case .trimToCommonPrefix(let length, let trimCount):
-                guard cache.trim(trimCount) == trimCount, cache.processedTokenCount == length
-                else {
+                let trimmed =
+                    cache.trim(trimCount) == trimCount && cache.processedTokenCount == length
+                guard pipelineStage?.allTrue(trimmed) ?? trimmed else {
                     // A partial trim leaves no ledger; the response rebuilds.
                     cachedTokens.removeAll()
                     return 0
                 }
                 start = length
             case .restoreCheckpoint(let length):
-                guard let checkpoint, cachedTokens.starts(with: checkpoint.tokens) else {
-                    return 0
-                }
-                guard cache.restore(checkpoint.prefill.cache) else {
+                let checkpoint = checkpoints.checkpoint(prefixing: stable, length: length)
+                let restored =
+                    checkpoint.map {
+                        cachedTokens.starts(with: $0.tokens) && cache.restore($0.prefill.cache)
+                    } ?? false
+                guard pipelineStage?.allTrue(restored) ?? restored, let checkpoint else {
                     cachedTokens.removeAll()
                     return 0
                 }
@@ -414,11 +428,13 @@ public final class ChatSession {
             // able to return to `start`: to a checkpoint, or by a trim, which does not
             // return carried model state.
             let suffix = Array(stable[start...])
-            guard !suffix.isEmpty,
+            let canRewind =
                 checkpoints.longest(prefixing: stable) != nil
-                    || (state == nil
-                        && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
-            else { return 0 }
+                || (state == nil
+                    && cache.cache.allSatisfy { $0.isTrimmable(after: suffix.count) })
+            guard !suffix.isEmpty, pipelineStage?.allTrue(canRewind) ?? canRewind else {
+                return 0
+            }
 
             // Each piece writes all of its tokens or none, and returns the state that follows
             // them, so cancelling between pieces keeps exactly the pieces that finished.
@@ -1773,16 +1789,24 @@ public final class ChatSession {
                                 usesSpeculativeDecoding: speculationIsEligibleForParameters,
                                 canSplitPreparedMedia: model is PreparedInputSplitting,
                                 canRewindModelState: model is ModelStateRewinding)
-                            let checkpoint = currentConversation.checkpoints.longest(
+                            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
+                            let localCheckpoint = currentConversation.checkpoints.longest(
                                 prefixing: promptTokenIds)
+                            let localMaxTrimCount =
+                                (kvCache.cache + (draftKVCache?.cache ?? []))
+                                .map(\.maxTrimCount).min() ?? 0
+                            let (syncedMaxTrimCount, syncedCheckpointLength) =
+                                Self.coordinatedCacheLimits(
+                                    stage: pipelineStage,
+                                    maxTrimCount: localMaxTrimCount,
+                                    checkpointLength: localCheckpoint?.tokens.count)
                             let cacheState = PromptCacheState(
                                 cachedTokens: cachedTokenIds,
                                 processedTokenCount: kvCache.processedTokenCount,
                                 mainCacheIsAligned: mainCacheIsAligned,
                                 speculativeReuseCapability: speculativeReuseCapability,
-                                maxTrimCount: (kvCache.cache + (draftKVCache?.cache ?? []))
-                                    .map(\.maxTrimCount).min() ?? 0,
-                                checkpointLength: checkpoint?.tokens.count)
+                                maxTrimCount: syncedMaxTrimCount,
+                                checkpointLength: syncedCheckpointLength)
 
                             var decision = promptCachePolicy.decide(
                                 turn: turn, cache: cacheState)
@@ -1854,8 +1878,9 @@ public final class ChatSession {
                                 {
                                     decision = .rebuild
                                 }
-                            case .restoreCheckpoint:
-                                if let checkpoint,
+                            case .restoreCheckpoint(let prefixLength):
+                                if let checkpoint = currentConversation.checkpoints.checkpoint(
+                                    prefixing: promptTokenIds, length: prefixLength),
                                     cachedTokenIds.starts(with: checkpoint.tokens),
                                     kvCache.restore(checkpoint.prefill.cache)
                                 {
@@ -1884,6 +1909,11 @@ public final class ChatSession {
                                 }
                             default:
                                 break
+                            }
+                            if let pipelineStage, pipelineStage.size > 1,
+                                pipelineStage.allAny(decision == .rebuild)
+                            {
+                                decision = .rebuild
                             }
                             if decision.rewinds, !currentConversation.transcriptBuiltCache {
                                 // A fork shares its source's arrays. A copy keeps only
@@ -1975,11 +2005,21 @@ public final class ChatSession {
                                 prefixing: currentConversation.cachedTokens)
                             conversation = currentConversation
 
+                            let needsCheckpoint: Bool
+                            if let pipelineStage, pipelineStage.size > 1 {
+                                let flags = pipelineStage.allMin([
+                                    kvCache.supportsCheckpoint ? 1 : 0,
+                                    kvCache.needsCheckpoint ? 0 : 1,
+                                ])
+                                needsCheckpoint = flags[0] == 1 && flags[1] == 0
+                            } else {
+                                needsCheckpoint = kvCache.needsCheckpoint
+                            }
                             let canCheckpoint =
                                 generateParameters.prefill.chunking == .balanced
                                 && !containsNewMedia && !carriesPreparedMedia
                                 && draftKVCache == nil && input.text.mask == nil
-                                && kvCache.needsCheckpoint
+                                && needsCheckpoint
 
                             // A user turn keeps its checkpoint until a prompt rewrites the turn.
                             // Every tool step moves the step checkpoint, because the next step
@@ -2685,6 +2725,22 @@ public final class ChatSession {
                 draft: stored.draft?.processedTokenCount
             )
         }
+    }
+
+    /// Synchronizes cache rewind limits across pipeline ranks so every rank makes the same
+    /// cache reuse decision.
+    private static func coordinatedCacheLimits(
+        stage: PipelineStage?,
+        maxTrimCount: Int,
+        checkpointLength: Int?
+    ) -> (maxTrimCount: Int, checkpointLength: Int?) {
+        guard let stage, stage.size > 1 else {
+            return (maxTrimCount, checkpointLength)
+        }
+        let clampedTrim = Int32(clamping: maxTrimCount)
+        let clampedCheckpoint = checkpointLength.map { Int32(clamping: $0) } ?? -1
+        let synced = stage.allMin([clampedTrim, clampedCheckpoint])
+        return (Int(synced[0]), synced[1] >= 0 ? Int(synced[1]) : nil)
     }
 
     /// Saves the current KV cache to disk.

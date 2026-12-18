@@ -29,7 +29,7 @@ mlx-swift-lm is a Swift package for running Large Language Models (LLMs) and Vis
 - Tool calling / function calling with models
 - LoRA adapter training and fine-tuning
 - Text embeddings for RAG/semantic search
-- Typed decisions (choice, score, yes/no) about text, JSON, or images with decision models
+- Typed decisions (choice, score, yes/no) about text, JSON, images, or audio with decision models
 - Porting model architectures from Python MLX-LM to Swift
 
 ### Architecture Overview
@@ -38,7 +38,7 @@ MLXLMCommon     - Core infra (ModelContainer, ChatSession, Evaluate, KVCache, wi
 MLXLLM          - Text-only LLM support (Llama, Qwen, Gemma, Phi, DeepSeek, etc.)
 MLXVLM          - Vision-Language Models (Qwen-VL, PaliGemma, Gemma3, etc.)
 MLXEmbedders    - Embedding models and pooling utilities
-MLXDecisions    - Decision models and their API (LiquidAI d1-3B)
+MLXDecisions    - Decision models and their API (LiquidAI d1-3B, d1-omni-600M)
 ```
 
 ## 2. Key File Reference

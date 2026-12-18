@@ -66,6 +66,17 @@ public protocol LogitProcessor {
     /// Other processors apply it to themselves.
     func removingAll(where shouldBeRemoved: (any LogitProcessor) -> Bool) -> (any LogitProcessor)?
 
+    /// Whether greedy MTP verification can try the drafts on a copy of this processor.
+    ///
+    /// The copy must accept ``didSample(token:)`` for any draft, even one the processor
+    /// masked out. The verifier discards the copy after the round. The original receives
+    /// only the kept drafts and the correction or bonus through ``didSample(token:)``,
+    /// without intervening calls to ``process(logits:)``. This must leave it in the same
+    /// state as processing those tokens one at a time.
+    ///
+    /// Defaults to `false`.
+    var supportsDraftReplay: Bool { get }
+
     /// Returns an independent copy of this processor.
     ///
     /// Value types (structs) obtain an independent copy via standard value semantics
@@ -75,6 +86,8 @@ public protocol LogitProcessor {
 }
 
 extension LogitProcessor {
+    public var supportsDraftReplay: Bool { false }
+
     public func copy() -> Self {
         self
     }
@@ -722,6 +735,8 @@ struct TokenRing {
 
 /// Processor that implements a `repetitionPenalty`.
 public struct RepetitionContext: LogitProcessor {
+    public var supportsDraftReplay: Bool { true }
+
     private var ring: TokenRing
     let repetitionPenalty: Float
 
@@ -756,6 +771,8 @@ public struct RepetitionContext: LogitProcessor {
 /// The penalty is applied once per unique token via scatter-write (writing the
 /// same value to the same index multiple times is idempotent).
 public struct PresencePenaltyContext: LogitProcessor {
+    public var supportsDraftReplay: Bool { true }
+
     private var ring: TokenRing
     let presencePenalty: Float
 
@@ -785,6 +802,8 @@ public struct PresencePenaltyContext: LogitProcessor {
 /// Frequency counting is performed on GPU via `scatter_add` to build a histogram
 /// of token occurrences, avoiding CPU←GPU synchronization.
 public struct FrequencyPenaltyContext: LogitProcessor {
+    public var supportsDraftReplay: Bool { true }
+
     private var ring: TokenRing
     let frequencyPenalty: Float
 
@@ -815,6 +834,8 @@ public struct FrequencyPenaltyContext: LogitProcessor {
 
 /// Processor that composes penalty processors in Python mlx-lm order.
 public struct PenaltyProcessor: LogitProcessor {
+    public var supportsDraftReplay: Bool { true }
+
     var repetitionContext: RepetitionContext?
     var presenceContext: PresencePenaltyContext?
     var frequencyContext: FrequencyPenaltyContext?
@@ -861,6 +882,10 @@ public struct ChainedLogitProcessor: LogitProcessor {
 
     public init(processors: [any LogitProcessor]) {
         self.processors = processors
+    }
+
+    public var supportsDraftReplay: Bool {
+        processors.allSatisfy(\.supportsDraftReplay)
     }
 
     public func copy() -> Self {
@@ -1111,13 +1136,22 @@ extension LanguageModel {
             var state = state
             if remaining.cacheSequenceLength > 0 {
                 // Only the cache writes are evaluated; the logits are never read.
-                let output = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
-                    nextTokenLogits(
+                let nextState = withPreparedCache(cache.cache, lengths: remaining.sequenceLengths) {
+                    if let pipelined = self as? any PipelineParallelModel,
+                        pipelined.pipelineStage != nil
+                    {
+                        return pipelined.prefillStep(
+                            remaining[text: .newAxis],
+                            cache: cache.cache.isEmpty ? nil : cache.cache,
+                            state: state)
+                    }
+                    return nextTokenLogits(
                         remaining[text: .newAxis], cache: cache.cache.isEmpty ? nil : cache.cache,
-                        state: state)
+                        state: state
+                    ).state
                 }
                 cache.commitProcessedTokens(remaining.cacheSequenceLength)
-                state = output.state
+                state = nextState
             }
             parameters.progress?(input.text.tokens.size, input.text.tokens.size)
             return state
@@ -1263,7 +1297,15 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: model)
-        self.sampler = parameters.sampler()
+        var samplingParameters = parameters
+        if let stage = (model as? any PipelineParallelModel)?.pipelineStage,
+            stage.size > 1,
+            samplingParameters.temperature > 0,
+            samplingParameters.seed == nil
+        {
+            samplingParameters.seed = stage.broadcastSeed()
+        }
+        self.sampler = samplingParameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.logProbabilitySource = parameters.logProbabilitySource
         self.maxTokens = parameters.maxTokens
@@ -1680,6 +1722,12 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         numDraftTokens: Int,
         components: GenerationComponents = .init()
     ) throws {
+        if (mainModel as? any PipelineParallelModel)?.pipelineStage != nil
+            || (draftModel as? any PipelineParallelModel)?.pipelineStage != nil
+        {
+            throw PipelineError.unsupportedOperation(
+                "Speculative decoding is not supported on a pipeline-parallel model.")
+        }
         let kvCachePlan = mainCacheStorage.plan
         precondition(
             draftCacheStorage.plan == kvCachePlan,
@@ -1963,6 +2011,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: state)
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         state = result.state
+        telemetry.recordPlainStep()
         let modelLogits = result.logits[0..., -1, 0...]
         let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
