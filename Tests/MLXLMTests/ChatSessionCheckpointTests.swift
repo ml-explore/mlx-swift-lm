@@ -76,16 +76,19 @@ final class ChatSessionCheckpointTests: XCTestCase {
 
     /// Serves `base`'s attention caches beside recurrent state that sums every token it has
     /// seen, and records each forward with the sum it started from. Without recurrent state,
-    /// the carried sum stands in for it.
+    /// the carried sum stands in for it. With `chunksPrefill`, it prefills a long prompt as
+    /// `LLMModel` does and, like it, carries no state through the chunks.
     private final class RecurrentStateModel: Module, LanguageModel {
         static let carriedSum = LMOutput.Key<Int>("checkpoint.carriedSum")
         let base: any LanguageModel
         let recurrentState: Bool
+        let chunksPrefill: Bool
         private(set) var forwards: [(tokens: [Int], stateBefore: Int, carriedBefore: Int)] = []
 
-        init(_ base: any LanguageModel, recurrentState: Bool = true) {
+        init(_ base: any LanguageModel, recurrentState: Bool = true, chunksPrefill: Bool = false) {
             self.base = base
             self.recurrentState = recurrentState
+            self.chunksPrefill = chunksPrefill
             super.init()
         }
 
@@ -94,7 +97,16 @@ final class ChatSessionCheckpointTests: XCTestCase {
         func prepare(
             _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
         ) throws -> PrepareResult {
-            .tokens(input.text)
+            let total = input.text.tokens.size
+            guard chunksPrefill, total > prefill.resolvedStepSize() else {
+                return .tokens(input.text)
+            }
+            let processed = try withPreparedCache(cache, lengths: input.text.sequenceLengths) {
+                try prefill.forEachChunk(total: total) { range in
+                    eval(self(input.text[.newAxis, range], cache: cache, state: nil).logits)
+                }
+            }
+            return .tokens(input.text[processed...])
         }
 
         func callAsFunction(
@@ -113,7 +125,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
                 input, cache: cache.map { recurrentState ? Array($0.dropLast()) : $0 }, state: nil)
             var carried = LMOutput.State()
             carried[Self.carriedSum] = (state?[Self.carriedSum] ?? 0) + tokens.reduce(0, +)
-            return LMOutput(logits: output.logits, state: carried)
+            return LMOutput(logits: output.logits, state: chunksPrefill ? nil : carried)
         }
 
         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -145,7 +157,8 @@ final class ChatSessionCheckpointTests: XCTestCase {
         reply: String, instructions: String? = nil, reasoning: ReasoningConfig? = nil,
         additionalContext: [String: any Sendable]? = nil,
         prefill: PrefillParameters = .init(), kvCache: KVCacheConfiguration? = nil,
-        headDim: Int = 16, slidingWindowPattern: Int = 2, recurrentState: Bool = true
+        headDim: Int = 16, slidingWindowPattern: Int = 2, recurrentState: Bool = true,
+        chunksPrefill: Bool = false
     ) throws -> (ChatSession, RecurrentStateModel) {
         let eos = try XCTUnwrap(tokenizer.eosTokenId)
         let configuration = ModelConfiguration(
@@ -159,7 +172,8 @@ final class ChatSessionCheckpointTests: XCTestCase {
                 queryPreAttnScalar: 16, slidingWindow: 16,
                 slidingWindowPattern: slidingWindowPattern, maxPositionEmbeddings: 4096))
         eval(base)
-        let model = RecurrentStateModel(base, recurrentState: recurrentState)
+        let model = RecurrentStateModel(
+            base, recurrentState: recurrentState, chunksPrefill: chunksPrefill)
         let replyTokens = tokenizer.encode(text: reply, addSpecialTokens: false) + [eos]
         let session = ChatSession(
             ModelContext(
@@ -215,7 +229,8 @@ final class ChatSessionCheckpointTests: XCTestCase {
             model.forwards.first?.stateBefore, prompt.prefix(prefix).reduce(0, +),
             file: file, line: line)
         XCTAssertEqual(
-            model.forwards.first?.carriedBefore, prompt.prefix(prefix).reduce(0, +),
+            model.forwards.first?.carriedBefore,
+            model.chunksPrefill ? 0 : prompt.prefix(prefix).reduce(0, +),
             file: file, line: line)
     }
 
@@ -290,6 +305,57 @@ final class ChatSessionCheckpointTests: XCTestCase {
         assertResumes(model, from: preamble, of: prompt)
     }
 
+    func testThePreambleCacheStartsAnotherConversation() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(reply: "answer", instructions: instructions)
+        _ = try await respond(session, to: firstQuestion)
+        let copied = await session.preambleCache()
+        let tokens = copied?.tokens
+
+        // A cleared fork stands for a new session with the same configuration and model.
+        let next = await session.fork(history: [])
+        await next.clear()
+        try await next.attachCache(try XCTUnwrap(copied))
+        model.clearForwards()
+        let reply = try await respond(next, to: "reason")
+
+        let prompt = try render([("system", instructions), ("user", "reason")])
+        let preamble = zip(try render([("system", instructions), ("user", "")]), prompt)
+            .prefix { $0 == $1 }.count
+        XCTAssertEqual(tokens, Array(prompt.prefix(preamble)))
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
+    }
+
+    func testTakingThePreambleCacheKeepsTheSessionCache() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (untouched, untouchedModel) = try makeSession(
+            reply: "answer", instructions: instructions)
+        let (session, model) = try makeSession(reply: "answer", instructions: instructions)
+        _ = try await respond(untouched, to: firstQuestion)
+        _ = try await respond(session, to: firstQuestion)
+
+        _ = await session.preambleCache()
+        untouchedModel.clearForwards()
+        model.clearForwards()
+        let expected = try await respond(untouched, to: "word")
+        let reply = try await respond(session, to: "word")
+
+        XCTAssertGreaterThan(expected.info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount)
+        XCTAssertEqual(
+            model.forwards.first?.stateBefore, untouchedModel.forwards.first?.stateBefore)
+    }
+
+    func testThereIsNoPreambleCacheBeforeTheFirstResponse() async throws {
+        let (session, _) = try makeSession(
+            reply: "answer", instructions: String(repeating: "word ", count: 30))
+
+        let preamble = await session.preambleCache()
+
+        XCTAssertNil(preamble)
+    }
+
     func testAForkWithOtherInstructionsDoesNotResumeAfterThePreamble() async throws {
         let (session, model) = try makeSession(
             reply: "answer", instructions: String(repeating: "word ", count: 30))
@@ -341,6 +407,96 @@ final class ChatSessionCheckpointTests: XCTestCase {
         ])
         XCTAssertEqual(third.info.cachedPromptTokenCount, prefix)
         assertResumes(model, from: prefix, of: prompt)
+    }
+
+    func testForkResumesAfterALongUserMessageAppendedOnTheSecondTurn() async throws {
+        let (session, model) = try makeSession(reply: "answer", chunksPrefill: true)
+        let first = try await respond(session, to: firstQuestion)
+        let original = try await session.cacheStatus()
+        let document = String(repeating: "word ", count: PrefillParameters.defaultStepSize)
+        let second = try await respond(session, to: document)
+        XCTAssertGreaterThan(second.info.cachedPromptTokenCount, 0)
+        let shared = [("user", firstQuestion), ("assistant", first.text), ("user", document)]
+        let prefix = try render(shared).count - 1
+        _ = try await respond(session, to: firstQuestion)
+        let extended = try await session.cacheStatus()
+        XCTAssertEqual(extended.checkpoint?.memory, original.checkpoint?.memory)
+
+        let branch = await session.fork(history: [
+            .user(firstQuestion), .assistant(first.text), .user(document), .assistant(second.text),
+        ])
+        model.clearForwards()
+        let reply = try await respond(branch, to: "answer")
+        let prompt = try render(shared + [("assistant", second.text), ("user", "answer")])
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, prefix)
+        assertResumes(model, from: prefix, of: prompt)
+    }
+
+    func testForkThatSendsTheLongMessageAgainResumesBeforeItsLastToken() async throws {
+        let (session, model) = try makeSession(reply: "answer", chunksPrefill: true)
+        let first = try await respond(session, to: firstQuestion)
+        let document = String(repeating: "word ", count: PrefillParameters.defaultStepSize)
+        _ = try await respond(session, to: document)
+
+        let branch = await session.fork(history: [.user(firstQuestion), .assistant(first.text)])
+        model.clearForwards()
+        let reply = try await respond(branch, to: document)
+        let prompt = try render([
+            ("user", firstQuestion), ("assistant", first.text), ("user", document),
+        ])
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, prompt.count - 1)
+        assertResumes(model, from: prompt.count - 1, of: prompt)
+    }
+
+    func testAPromptThatEndsAtACheckpointResumesFromAShorterOne() async throws {
+        let thinkingOff: [String: any Sendable] = ["enable_thinking": false]
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(
+            reply: "answer", instructions: instructions, reasoning: .thinkTagsWithEnableThinking,
+            additionalContext: thinkingOff)
+        _ = try await respond(session, to: firstQuestion)
+
+        // With thinking on, the prompt ends where the turn checkpoint stops.
+        let fork = await session.fork(history: [])
+        fork.additionalContext = nil
+        model.clearForwards()
+        let reply = try await respond(fork, to: firstQuestion)
+        let prompt = try render([("system", instructions), ("user", firstQuestion)])
+        let status = try await session.cacheStatus()
+        XCTAssertEqual(status.checkpoint?.tokens, prompt.count)
+
+        let preamble = zip(try render([("system", instructions), ("user", "")]), prompt)
+            .prefix { $0 == $1 }.count
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
+    }
+
+    func testForkKeepsTheLongerPrefixUntilTheAppendsSaveAsMuchWork() async throws {
+        let instructions = String(repeating: "word ", count: 300)
+        let (session, model) = try makeSession(
+            reply: "answer", instructions: instructions, chunksPrefill: true)
+        let document = String(repeating: "word ", count: 512)
+        let appendix = String(repeating: "word ", count: 300)
+        let first = try await respond(session, to: document)
+        let original = try await session.cacheStatus()
+        let prefix = try XCTUnwrap(original.checkpoint).tokens
+
+        let second = try await respond(session, to: appendix)
+        XCTAssertGreaterThanOrEqual(second.info.promptTokenCount, PrefillParameters.defaultStepSize)
+        let branch = await session.fork(history: [.user(document), .assistant(first.text)])
+        model.clearForwards()
+        let reply = try await respond(branch, to: "answer")
+        let prompt = try render([
+            ("system", instructions), ("user", document), ("assistant", first.text),
+            ("user", "answer"),
+        ])
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, prefix)
+        assertResumes(model, from: prefix, of: prompt)
+
+        let third = try await respond(session, to: appendix)
+        let extended = try await session.cacheStatus()
+        XCTAssertEqual(extended.checkpoint?.tokens, third.info.totalPromptTokenCount - 1)
+        XCTAssertEqual(extended.checkpoint?.memory, original.checkpoint?.memory)
     }
 
     func testDroppedReasoningResumesBeforeTheLastPromptToken() async throws {

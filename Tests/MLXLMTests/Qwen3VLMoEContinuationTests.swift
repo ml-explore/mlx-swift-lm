@@ -183,6 +183,10 @@ final class Qwen3VLMoEContinuationTests: XCTestCase {
         try continuation.assertWarmImageContinuation(try makeTinyModel())
     }
 
+    func testImageDecodeMatchesFullPrefill() throws {
+        try continuation.assertImageDecode(try makeTinyModel())
+    }
+
     /// A cache trimmed back past an image must resume from the delta of the prefix it kept.
     func testRewoundStateContinuationMatchesFullPrefill() throws {
         try continuation.assertRewoundStateContinuation(try makeTinyModel())

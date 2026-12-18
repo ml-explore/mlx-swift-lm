@@ -279,6 +279,11 @@ struct SpeculativeRoundRewindTests {
         #expect(run.tokens == plain)
         let reason = try #require(run.iterator.passthroughReason)
         #expect(reason.contains("main KV cache"))
+        let telemetry = try #require(run.iterator.speculativeDecodingTelemetry)
+        #expect(telemetry.targetModelCallCount > telemetry.roundCount)
+        #expect(
+            telemetry.targetVerifiedTokenCount
+                == telemetry.draftTokenCount + telemetry.targetModelCallCount)
     }
 
     @Test func draftCacheThatCannotRewindFallsBackToPassthrough() async throws {
