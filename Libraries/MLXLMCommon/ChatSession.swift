@@ -263,11 +263,10 @@ public final class ChatSession {
                 return promptLength - turn.tokens.count >= replay
             }
 
-            /// The longest checkpoint that `tokens` starts with.
+            /// The longest checkpoint that `tokens` starts with and leaves a token to sample from.
             func longest(prefixing tokens: [Int]) -> Checkpoint? {
-                all.filter { tokens.starts(with: $0.tokens) }.max {
-                    $0.tokens.count < $1.tokens.count
-                }
+                all.filter { $0.tokens.count < tokens.count && tokens.starts(with: $0.tokens) }
+                    .max { $0.tokens.count < $1.tokens.count }
             }
 
             /// Drops each checkpoint that `tokens` no longer starts with.
@@ -1654,7 +1653,7 @@ public final class ChatSession {
                         // the role of the message whose reply follows that checkpoint.
                         var checkpointPosition: Int?
                         var checkpointAnswers = Chat.Message.Role.user
-                        var checkpointAfterPrefill = false
+                        var checkpointBeforeRemainder = false
                         // Where it pauses after the instructions and the tools, in `input`.
                         var preambleCheckpointPosition: Int?
                         pendingMessages.removeAll()
@@ -1991,12 +1990,12 @@ public final class ChatSession {
                                 && draftKVCache == nil && input.text.mask == nil
                                 && kvCache.needsCheckpoint
 
-                            // A fork past a long append can reuse the whole prompt. Take the
-                            // checkpoint after prefill so its chunk boundaries stay the same.
+                            // A fork past a long append, or one that sends it again, resumes
+                            // before its last token. The prefill already stops there.
                             if canCheckpoint, templateMessages.last?.role == .user,
                                 decision.reusesCachedPrefix, !decision.rewinds
                             {
-                                checkpointAfterPrefill = currentConversation.checkpoints
+                                checkpointBeforeRemainder = currentConversation.checkpoints
                                     .shouldCheckpointAppend(
                                         input.text.cacheSequenceLength,
                                         promptLength: currentConversation.cachedTokens.count)
@@ -2107,17 +2106,10 @@ public final class ChatSession {
                                 state: lmState,
                                 parameters: generateParameters, components: components,
                                 checkpointsAt: [preambleCheckpointPosition, checkpointPosition]
-                                    .compactMap { $0 })
+                                    .compactMap { $0 },
+                                checkpointsBeforeRemainder: checkpointBeforeRemainder)
                             lmState = iterator.state
                             if let tokens = conversation?.cachedTokens {
-                                if checkpointAfterPrefill,
-                                    kvCache.processedTokenCount == tokens.count,
-                                    let cache = kvCache.checkpoint()
-                                {
-                                    let prefill = PrefillCheckpoint(cache: cache, state: lmState)
-                                    conversation?.checkpoints.record(
-                                        .init(tokens: tokens, prefill: prefill), answering: .user)
-                                }
                                 let preambleLength = preambleCheckpointPosition.map {
                                     cachedPromptTokenCount + $0
                                 }
