@@ -27,6 +27,13 @@ extension LLMModel {
     ) throws
         -> PrepareResult
     {
+        try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+    }
+
+    /// The default ``prepare(_:cache:state:prefill:)``, for models that override it.
+    func prepareInChunks(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize()
         let y = input.text
         let total = y.tokens.size
@@ -47,8 +54,15 @@ extension LLMModel {
                 total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
             ) { range in
                 let input = y[.newAxis, range]
-                let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
-                state = output.state
+                if let pipelined = self as? any PipelineParallelModel,
+                    pipelined.pipelineStage != nil
+                {
+                    state = pipelined.prefillStep(
+                        input, cache: cache.isEmpty ? nil : cache, state: state)
+                } else {
+                    let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
+                    state = output.state
+                }
                 asyncEval(cache)
             }
 

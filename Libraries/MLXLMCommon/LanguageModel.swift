@@ -616,7 +616,11 @@ extension LanguageModel {
         let cache = try newCache(parameters: probeParameters)
         // Two tokens take the prefill path, so compiled decode traces stay untouched.
         let probe = MLXArray([Int32](repeating: 0, count: 2)).reshaped(1, 2)
-        _ = callAsFunction(LMInput.Text(tokens: probe), cache: cache, state: nil)
+        if let pipelined = self as? any PipelineParallelModel, pipelined.pipelineStage != nil {
+            pipelined.probeCache(LMInput.Text(tokens: probe), cache: cache)
+        } else {
+            _ = callAsFunction(LMInput.Text(tokens: probe), cache: cache, state: nil)
+        }
         if let configuration {
             try validateKVCacheCompatibility(cache, configuration: configuration)
         }

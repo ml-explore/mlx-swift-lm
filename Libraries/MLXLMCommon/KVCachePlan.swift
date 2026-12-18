@@ -443,6 +443,12 @@ package final class KVCacheStorage {
         }
     }
 
+    /// Whether every leaf cache supports taking and restoring a checkpoint.
+    package var supportsCheckpoint: Bool {
+        !KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .contains { $0.checkpointStrategy == .unsupported }
+    }
+
     /// Whether a supported leaf needs more than a trim to recover an arbitrary prefix.
     package var needsCheckpoint: Bool {
         let strategies = KVCacheTree.leaves(in: cache, includingAuxiliary: true)

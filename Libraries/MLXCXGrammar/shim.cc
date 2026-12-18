@@ -313,12 +313,25 @@ XGStatus xg_compile_json_schema(
     const char *schema_json,
     XGCompiledGrammar **out_compiled
 ) {
+    return xg_compile_json_schema_with_whitespace(
+        compiler, schema_json, 1, out_compiled
+    );
+}
+
+XGStatus xg_compile_json_schema_with_whitespace(
+    XGGrammarCompiler *compiler,
+    const char *schema_json,
+    int32_t any_whitespace,
+    XGCompiledGrammar **out_compiled
+) {
     if (compiler == nullptr) return XG_ERR_INTERNAL;
     return CompileSchemaInto(
         schema_json,
         out_compiled,
         XG_ERR_INVALID_JSON_SCHEMA,
-        [&](const std::string &s) { return compiler->inner.CompileJSONSchema(s); }
+        [&](const std::string &s) {
+            return compiler->inner.CompileJSONSchema(s, any_whitespace != 0);
+        }
     );
 }
 

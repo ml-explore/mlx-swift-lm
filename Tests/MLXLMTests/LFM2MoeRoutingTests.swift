@@ -197,6 +197,38 @@ final class LFM2MoeRoutingTests: XCTestCase {
         XCTAssertEqual((m[0] ?? 0) + (m[1] ?? 0), 1, accuracy: 1e-4)
     }
 
+    /// In evaluation mode one decode row routes through the fused kernel. It must pick the
+    /// same experts in the same order, with the same weights, as the unfused chain.
+    func testFusedDecodeRouteMatchesUnfused() throws {
+        let cases: [(bias: [Float]?, normalize: Bool)] = [
+            (nil, false), (nil, true), ([0.3, -0.2, 0.9, 0.1], false),
+            ([0.3, -0.2, 0.9, 0.1], true),
+        ]
+        for (bias, normalize) in cases {
+            let config = try makeConfig(
+                useExpertBias: bias != nil, normTopkProb: normalize, numExpertsPerToken: 3)
+            let (block, x) = withRandomState(MLXRandom.RandomState(seed: 53)) {
+                (Lfm2MoeSparseMoeBlock(config), MLXRandom.normal([1, 1, 4]))
+            }
+            if let bias {
+                try block.update(
+                    parameters: ModuleParameters.unflattened(["expert_bias": MLXArray(bias)]),
+                    verify: [])
+            }
+
+            // A new module is in training mode, which keeps the unfused chain.
+            let unfused = block.route(x)
+            block.train(false)
+            let fused = block.route(x)
+            eval(unfused.indices, unfused.weights, fused.indices, fused.weights)
+
+            let label = "bias \(bias != nil) normalize \(normalize)"
+            XCTAssertEqual(
+                fused.indices.asArray(UInt32.self), unfused.indices.asArray(UInt32.self), label)
+            XCTAssertTrue(arrayEqual(fused.weights, unfused.weights).item(Bool.self), label)
+        }
+    }
+
     func testConfigurationValidationRejectsImpossibleExpertRouting() throws {
         let config = try makeHybridConfig(numExpertsPerToken: 5)
         XCTAssertThrowsError(try config.validateModelConfiguration())

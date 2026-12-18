@@ -355,15 +355,23 @@ class Lfm2MoeSparseMoeBlock: Module, UnaryLayer {
         let routingWeights = MLX.sigmoid(gate(x).asType(.float32))
 
         let k = topK
-        let indices: MLXArray
+        var selection = routingWeights
         if useExpertBias, let expertBias {
-            let selection = routingWeights + expertBias.asType(.float32)
-            indices = argPartition(selection, kth: -k, axis: -1)[.ellipsis, (-k)...]
-        } else {
-            indices = argPartition(routingWeights, kth: -k, axis: -1)[.ellipsis, (-k)...]
+            selection = routingWeights + expertBias.asType(.float32)
         }
 
-        var weights = takeAlong(routingWeights, indices, axis: -1)
+        let indices: MLXArray
+        var weights: MLXArray
+        if supportsFusedRouterTopK(selection, k: k), !training {
+            // One decode row: select and gather in one kernel. It has no gradient.
+            (indices, weights) = fusedRouterTopK(
+                selection: selection, values: routingWeights, k: k, normalize: false,
+                order: .ascending)
+        } else {
+            indices = argPartition(selection, kth: -k, axis: -1)[.ellipsis, (-k)...]
+            weights = takeAlong(routingWeights, indices, axis: -1)
+        }
+
         if normTopKProb {
             weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-6)
         }
