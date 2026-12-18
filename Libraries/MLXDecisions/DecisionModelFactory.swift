@@ -140,6 +140,10 @@ public final class DecisionModelFactory: Sendable {
             let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
             return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .gliner:
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try GLiNER(configurationData: $0) }
         case .d1Omni:
             return try await loadDecisionModel(
                 resolved: resolved, modelID: modelID, using: tokenizerLoader
@@ -256,6 +260,7 @@ enum DecisionArchitecture: Sendable, Equatable {
     case glide
     /// OneJev reads answer labels from the tied Qwen3.5 embedding table.
     case oneJev
+    case gliner
 }
 
 /// The configuration fields that select a decision architecture.
@@ -264,6 +269,7 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    private var supportsGLiNER = false
 
     /// The decision architecture to load.
     var architecture: DecisionArchitecture? {
@@ -274,6 +280,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
             .oneJev
+        case "gliner2":
+            supportsGLiNER ? .gliner : nil
         case "d1_omni":
             .d1Omni
         default:
@@ -298,6 +306,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "gliner2" {
+            supportsGLiNER = (try? GLiNERConfiguration(from: decoder))?.supported == true
+        }
         // auto_map entries can be lists; only a string AutoModel names a class.
         let autoMap = try? container.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
         autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
