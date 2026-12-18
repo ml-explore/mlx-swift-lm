@@ -173,6 +173,8 @@ enum GLiNERScores {
 }
 
 private final class GLiNERLayer: Module {
+    static let tileSize = 512
+
     @ModuleInfo var query: Linear
     @ModuleInfo var key: Linear
     @ModuleInfo var value: Linear
@@ -211,7 +213,7 @@ private final class GLiNERLayer: Module {
         let scale = 1 / sqrt(Float(64 * 3))
         var chunks = [MLXArray]()
         // Bound the temporary per-head score matrices for long inputs.
-        let step = max(1, 262_144 / n)
+        let step = max(1, Self.tileSize * Self.tileSize / n)
         for start in stride(from: 0, to: n, by: step) {
             try Task.checkCancellation()
             let range = start ..< min(start + step, n)
@@ -327,12 +329,17 @@ final class GLiNER: Module, DecisionModel, InputOnlyEmbeddingsProviding {
         let relative = positionNorm(self.positions.weight[positions.rows])
         var x = norm(words(MLXArray(ids)))
         let markers = MLXArray(markerPositions)
+        var pending: MLXArray?
         for (i, layer) in layers.enumerated() {
             x = try layer(
                 x, relative: relative, positions: positions,
                 markers: i == layers.count - 1 ? markers : nil)
-            // Bound the live graph when attention still fits in one tile.
-            if ids.count > 256 && i % 3 == 2 { eval(x) }
+            // Overlap graph construction with GPU execution, keeping two layers in flight.
+            if ids.count <= GLiNERLayer.tileSize && i < layers.count - 1 {
+                asyncEval(x)
+                if let pending { eval(pending) }
+                pending = x
+            }
         }
         try Task.checkCancellation()
         return classifier(relu(hidden(x))).flattened().asType(.float32)
