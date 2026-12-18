@@ -890,7 +890,7 @@ final class Gemma4TextDecoderLayer: Module {
         {
             let residual3 = out
             // Fused: gelu_approx(g) * perLayerInput
-            var g = gemma4GeluMul(perLayerInputGate(out), perLayerInput)
+            var g = compiledGeluApproximateProduct(perLayerInputGate(out), perLayerInput)
             g = perLayerProjection(g)
             // Fused: residual + RMSNorm(g) * weight
             out = gemma4AddRMSNorm(

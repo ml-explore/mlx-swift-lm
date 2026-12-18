@@ -122,8 +122,9 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
     }
 
     /// `[B, L, N]` logits of the selected token IDs per input row. Scores
-    /// straight from stored embedding rows (packed rows stay quantized);
-    /// unknown weight layouts fall back to the embedding's forward.
+    /// straight from stored embedding rows (packed rows stay quantized).
+    /// Subclasses, such as rotated or file-backed tables, and unknown layouts
+    /// fall back to the embedding's forward.
     private func score(
         hidden: MLXArray, selected: MLXArray, tiedEmbedding: Embedding
     ) -> MLXArray {
@@ -136,15 +137,17 @@ public final class Gemma4AssistantMaskedEmbedder: Module {
         let hiddenRows = hidden.reshaped([rows, 1, hiddenSize])  // [rows] matrices of [1, H]
 
         let logits: MLXArray
-        if let quantized = tiedEmbedding as? QuantizedEmbedding,
-            quantized.mode == .affine, quantized.biases != nil, quantized.globalScale == nil
+        if type(of: tiedEmbedding) == QuantizedEmbedding.self,
+            let quantized = tiedEmbedding as? QuantizedEmbedding,
+            let biases = quantized.biases,
+            quantized.mode == .affine, quantized.globalScale == nil
         {
             // [vocab] matrices of [1, H] rows, packed along H.
             let packedRows = quantized.weight.reshaped([vocabSize, 1, quantized.weight.dim(-1)])
             logits = MLX.gatherQuantizedMM(
                 hiddenRows, packedRows,
                 scales: quantized.scales.reshaped([vocabSize, 1, -1]),
-                biases: quantized.biases!.reshaped([vocabSize, 1, -1]),
+                biases: biases.reshaped([vocabSize, 1, -1]),
                 lhsIndices: lhsIndices, rhsIndices: rhsIndices,
                 transpose: true, groupSize: quantized.groupSize, bits: quantized.bits,
                 mode: quantized.mode)

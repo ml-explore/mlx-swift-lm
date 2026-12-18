@@ -625,7 +625,7 @@ private class Gemma4TextExperts: Module {
             let residual3 = out
             var g = gate(out)
             // Fused: gelu_approx(g) * perLayerInput
-            g = gemma4GeluMul(g, perLayerInput)
+            g = compiledGeluApproximateProduct(g, perLayerInput)
             g = proj(g)
             // Fused: residual + RMSNorm(g) * weight
             out = gemma4AddRMSNorm(residual3, g, norm.weight, eps: norm.eps)

@@ -3,8 +3,8 @@ import MLXNN
 
 // MARK: - Compiled fusion fragments
 //
-// Fuses (residual + RMSNorm(x) * weight) and gelu(g) * other into single
-// compiled graphs, mirroring upstream mlx-lm's gemma4_text.py optimization.
+// Fuses (residual + RMSNorm(x) * weight) into a single compiled graph,
+// mirroring upstream mlx-lm's gemma4_text.py optimization.
 // All Gemma 4 checkpoints share one rms_norm_eps (1e-6), so the compiled graph
 // bakes it in; other eps values run the same ops unfused.
 
@@ -23,13 +23,6 @@ package func gemma4AddRMSNorm(
         return residual + MLXFast.rmsNorm(x, weight: weight, eps: eps)
     }
     return compiledGemma4AddRMSNorm(residual, x, weight)
-}
-
-/// Fused `geluApproximate(gate) * other`.
-package let gemma4GeluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
-    shapeless: true
-) { gate, other in
-    geluApproximate(gate) * other
 }
 
 private let compiledGemma4Softcap = compile(shapeless: true) {

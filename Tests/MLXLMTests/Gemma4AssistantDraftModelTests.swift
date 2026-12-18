@@ -450,6 +450,38 @@ func testMaskedEmbedderFallbackMatchesGatherPath() throws {
     #expect((diff .< 1e-4 + 1e-4 * abs(gathered)).all().item(Bool.self))
 }
 
+/// A `QuantizedEmbedding` subclass stores rows its forward transforms, here in a
+/// rotated basis, so scoring must go through the forward, not the packed rows.
+@Test
+func testMaskedEmbedderScoresThroughAHadamardEmbedding() throws {
+    let (h, v, c, k) = (64, 128, 8, 2)  // vsc = 16, N = 32
+
+    let emb = Gemma4AssistantMaskedEmbedder(
+        config: orderedSyntheticConfig(hidden: h, vocab: v, centroids: c, topK: k))
+    try emb.update(
+        parameters: ModuleParameters.unflattened([
+            "token_ordering": MLXArray((0 ..< v).map { Int32($0) })
+        ]), verify: [])
+
+    let hidden = (MLXArray(0 ..< h).asType(.float32) * 0.01 - 0.3).reshaped([1, 1, h])
+    let lmHead = sin(MLXArray(0 ..< (v * h)).asType(.float32) * 0.37).reshaped([v, h])
+    let rotated = HadamardQuantizedEmbedding(
+        replacing: Embedding(weight: lmHead), groupSize: 32, bits: 4,
+        rotation: SignedBlockHadamard(blockSize: 32))
+    rotated.update(
+        parameters: ModuleParameters.unflattened([
+            "signs": MLXArray((0 ..< h).map { $0 % 3 == 0 ? Float(-1) : 1 })
+        ]))
+
+    let masked = emb(hidden, tiedEmbedding: rotated).reshaped([v])
+    let dense = matmul(hidden, rotated(MLXArray(0 ..< v)).swappedAxes(-1, -2)).reshaped([v])
+
+    let selected = masked .!= masked.min()
+    #expect(selected.sum().item(Int.self) == k * v / c)
+    let agree = MLX.where(selected, abs(masked - dense) .< 1e-3, MLXArray(true))
+    #expect(agree.all().item(Bool.self))
+}
+
 /// Multi-row dense parity pin: with identity `token_ordering`, every selected
 /// position of every row must reproduce the dense logit `hidden · embᵀ`.
 @Test
