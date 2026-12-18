@@ -59,7 +59,7 @@ actor ModelCache {
     /// A subset of `loadingTasks`' keys. See `load` and `isDownloading`.
     private var suppressedLoadIDs: Set<String> = []
     private var grammarTokenizers: [String: GrammarTokenizer] = [:]
-    /// Compiled grammars keyed by model, kind, fast-forward setting and source.
+    /// Compiled grammars keyed by model, kind, fast-forward setting, stop tokens and source.
     /// Each request takes a fresh matcher over one instead of recompiling.
     private var constraintTemplates: [String: GrammarConstraint] = [:]
     /// Template keys from least to most recently used.
@@ -164,19 +164,32 @@ actor ModelCache {
         lastErrors[modelID]
     }
 
-    /// Gets or creates a cached GrammarTokenizer for the given model.
+    /// Gets or creates the cached GrammarTokenizer for a model, declaring the loop's stop tokens.
+    /// An entry with other stop tokens is rebuilt, and the model's compiled grammars are dropped.
     func makeGrammarTokenizer(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) throws -> GrammarTokenizer {
+        let eosTokenId = Int32(tokenizer.eosTokenId ?? 0)
+        let stopTokenIDs = GuidedGenerationLoop.stopTokenIDs(
+            tokenizer: tokenizer, configuration: configuration
+        ).sorted()
         if let cached = grammarTokenizers[modelID] {
-            return cached
+            let declared = GrammarTokenizer.declaredStopTokenIDs(
+                eosTokenId: eosTokenId, stopTokenIds: stopTokenIDs, vocabSize: cached.vocabSize)
+            if cached.stopTokenIDs == declared {
+                return cached
+            }
+            constraintTemplates = constraintTemplates.filter { !$0.key.hasPrefix("\(modelID):") }
+            constraintTemplateOrder.removeAll { $0.hasPrefix("\(modelID):") }
         }
         let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
         let grammarTokenizer = try GrammarTokenizer(
             vocab: vocabulary.vocab,
             vocabType: vocabulary.vocabType,
-            eosTokenId: Int32(tokenizer.eosTokenId ?? 0)
+            eosTokenId: eosTokenId,
+            stopTokenIds: stopTokenIDs
         )
         grammarTokenizers[modelID] = grammarTokenizer
         return grammarTokenizer
@@ -220,7 +233,8 @@ actor ModelCache {
     /// Compiling a grammar takes ~5-20ms; a new matcher over a compiled grammar
     /// takes ~0.1ms. The template itself is never handed out, so it never
     /// advances. The cache keeps the `maxConstraintTemplates` most recently
-    /// used templates and drops the rest.
+    /// used templates and drops the rest. The key includes the tokenizer's
+    /// stop tokens, because a compiled grammar keeps them.
     ///
     /// - Throws: `GrammarError.invalidJSONSchema` for an invalid JSON schema, or
     ///   `GrammarError.constraintCompilationFailed` if compiling the grammar or
@@ -233,7 +247,8 @@ actor ModelCache {
         hostTokenizer: any Tokenizer,
         fastForward: Bool
     ) throws -> GrammarConstraint {
-        let cacheKey = "\(modelID):\(kind):\(fastForward):\(source)"
+        let cacheKey =
+            "\(modelID):\(kind):\(fastForward):\(tokenizer.stopTokenIDs):\(source)"
         if let template = constraintTemplates[cacheKey] {
             markConstraintTemplateUsed(cacheKey)
             return try template.freshMatcher()
