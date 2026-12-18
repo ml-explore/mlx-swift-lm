@@ -27,8 +27,13 @@ extension LLMModel {
     ) throws
         -> PrepareResult
     {
+        try prepareTextPrompt(input.text, cache: cache, state: state, prefill: prefill)
+    }
+
+    func prepareTextPrompt(
+        _ y: LMInput.Text, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize()
-        let y = input.text
         let total = y.tokens.size
 
         // A prompt that fits in one chunk is handed to the iterator whole,

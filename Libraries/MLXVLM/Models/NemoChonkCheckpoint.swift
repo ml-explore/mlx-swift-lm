@@ -130,7 +130,8 @@ struct NemoChonkCheckpoint {
         }
         // Split packed rows and their scales together, without expanding quantized weights.
         var quant = checkpoint.perLayerQuantization
-        for (key, tensor) in checkpoint.weights {
+        let sourceWeights = checkpoint.weights
+        for (key, tensor) in sourceWeights {
             let parts = key.split(separator: ".")
             guard parts.count > 2, let suffix = parts.last else { continue }
             let layer = String(key.dropLast(suffix.count + 1))
@@ -161,6 +162,9 @@ struct NemoChonkCheckpoint {
                     throw ModelFactoryError.invalidConfiguration(
                         "Invalid convolution shape in \(key).")
                 }
+                // Converted checkpoints already store reflection-major filters.
+                let prefix = key.dropLast("conv1d.weight".count)
+                guard sourceWeights[prefix + "wqkv_gate.weight"] != nil else { continue }
                 let q = packed[0].1
                 let v = q + packed[1].1
                 checkpoint.weights[key] = concatenated(

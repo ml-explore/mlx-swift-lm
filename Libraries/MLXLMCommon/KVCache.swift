@@ -2560,8 +2560,8 @@ public class CacheList: BaseKVCache {
         return result
     }
 
-    /// Internal accessor for child caches (used by serialization and policy reporting).
-    internal var children: [KVCache] { caches }
+    /// Direct child caches, in update and serialization order.
+    package var children: [KVCache] { caches }
 
     // MARK: - Serialization
 

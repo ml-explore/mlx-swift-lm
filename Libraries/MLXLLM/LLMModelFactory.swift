@@ -723,17 +723,23 @@ private struct LLMUserInputProcessor: UserInputProcessor {
     let tokenizer: Tokenizer
     let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
+    let rejectsMedia: Bool
 
     internal init(
         tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator
+        messageGenerator: MessageGenerator, rejectsMedia: Bool
     ) {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.messageGenerator = messageGenerator
+        self.rejectsMedia = rejectsMedia
     }
 
     func prepare(input: UserInput) throws -> LMInput {
+        if rejectsMedia && (!input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty)
+        {
+            throw NemoChonkTextInputError.unsupportedMedia
+        }
         let messages = messageGenerator.generate(from: input)
         do {
             let promptTokens = try tokenizer.applyChatTemplate(
@@ -933,7 +939,7 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator)
+            messageGenerator: messageGenerator, rejectsMedia: model is NemoChonkModel)
 
         try pipeline?.synchronize()
 

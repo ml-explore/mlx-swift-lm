@@ -20,6 +20,48 @@ struct NemoChonkTests {
         return model
     }
 
+    @Test(arguments: [2, 64])
+    func textPrepareRejectsPaddingAndMedia(step: Int) throws {
+        let model: any LanguageModel = try Self.makeModel()
+        let tokens = MLXArray([1, 2, 3])
+        let inputs = [
+            LMInput(tokens: tokens, mask: MLXArray([0, 1, 1])),
+            LMInput(text: .init(tokens: tokens), image: .init(pixels: .zeros([1]))),
+        ]
+        for input in inputs {
+            let cache = try model.newCache(parameters: nil)
+            #expect(throws: (any Error).self) {
+                try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: step))
+            }
+            #expect(cache.allSatisfy { $0.state.isEmpty })
+        }
+    }
+
+    @Test func textProcessorRejectsMediaBeforeTokenization() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(Self.configJSON.utf8).write(to: directory.appendingPathComponent("config.json"))
+        let model = try Self.makeModel()
+        try MLX.save(
+            arrays: Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
+            url: directory.appendingPathComponent("model.safetensors"))
+        let context = try await LLMModelFactory.shared.load(
+            from: directory, using: NemoChonkFixtureTokenizerLoader())
+        let input = UserInput(
+            prompt: "Describe the audio", audios: [.url(directory.appendingPathComponent("a.wav"))])
+        await #expect(throws: (any Error).self) {
+            try await context.processor.prepare(input: input)
+        }
+    }
+
+    private struct NemoChonkFixtureTokenizerLoader: TokenizerLoader {
+        func load(from directory: URL) async throws -> any Tokenizer {
+            VocabTokenizer(vocabulary: [])
+        }
+    }
+
     @Test("Six compatible GDP projections share storage and track parameter replacement")
     func fusedInputProjection() throws {
         let args = try JSONDecoder().decode(
@@ -492,6 +534,10 @@ struct NemoChonkTests {
         let list = try #require(cache[1] as? CacheList)
         try #require(list[0] is QuantizedKVCache)
         #expect(list[1] is any AuxiliaryKVCache)
+        let continuation = LMInput(tokens: Self.tokens[0, 3...])
+        let restored = cache.map { $0.copy() }
+        _ = try model.prepare(
+            continuation, cache: restored, state: nil, prefill: .init(stepSize: 2))
         let other = cache.map { $0.copy() }
         let chunk = model(Self.tokens[0..., 3 ..< 9], cache: cache)
         let last = model(Self.tokens[0..., 9...], cache: cache)

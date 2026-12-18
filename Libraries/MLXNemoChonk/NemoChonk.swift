@@ -452,7 +452,7 @@ private final class NemoIndexerCache: BaseKVCache, GrowingAuxiliaryKVCache {
         }
     }
 
-    private let headDim: Int?
+    let headDim: Int?
 
     init(headDim: Int?) {
         self.headDim = headDim
@@ -1194,6 +1194,40 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel {
         if let mtp {
             for layer in mtp.layers { try layer.attention.prepareProjection() }
         }
+    }
+
+    package func promptValidationError(_ input: LMInput.Text, cache: [KVCache]) -> String? {
+        guard input.masksNothing else {
+            return "Mistral 5 requires an unpadded prompt."
+        }
+        guard cache.count == model.layers.count else {
+            return "Mistral 5 requires one cache per layer."
+        }
+        for (index, layer) in model.layers.enumerated() {
+            guard let attention = layer.attention else {
+                if !(cache[index] is MambaCache) {
+                    return "Mistral 5 layer \(index) requires a recurrent cache."
+                }
+                continue
+            }
+            guard let list = cache[index] as? CacheList, list.children.count == 2,
+                let keys = list.children[1] as? NemoIndexerCache,
+                keys.headDim == nil || keys.headDim == attention.indexer.dsa.headDim
+            else {
+                return
+                    "Mistral 5 layer \(index) requires an attention cache and matching index keys."
+            }
+            let kv = list.children[0]
+            guard
+                kv is KVCacheSimple || kv is any QuantizedKVCacheProtocol
+                    || kv is any KVCacheAttentionProtocol || kv is any SharedAttentionKVCache,
+                !(kv is ChunkedKVCache), kv.maxSize == nil, kv.offset == keys.offset
+            else {
+                return
+                    "Mistral 5 layer \(index) requires unbounded KV and index caches at the same offset."
+            }
+        }
+        return nil
     }
 
     /// Creates recurrent state and an unbounded cache for sparse attention.

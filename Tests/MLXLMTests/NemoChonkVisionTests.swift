@@ -72,7 +72,8 @@ struct NemoChonkVisionTests {
         }
         weights[src + "conv1d.weight"] = broadcast(
             rows[..<448].reshaped(448, 1, 1), to: [448, 4, 1])
-        let output = try checkpoint.prepare(.init(weights: weights)).weights
+        let converted = try checkpoint.prepare(.init(weights: weights))
+        let output = converted.weights
         // Two heads, three reflections per head, 32 channels per K or V vector.
         let order = [0, 3, 1, 4, 2, 5]
         let conv = try #require(output[dst + "conv1d.weight"])
@@ -88,6 +89,17 @@ struct NemoChonkVisionTests {
                 }
             }
         }
+        // Conversion saves these tensors under their prepared names.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("model.safetensors")
+        try MLX.save(arrays: output, url: url)
+        let reloaded = try checkpoint.prepare(.init(weights: loadArrays(url: url)))
+        let restored = try #require(reloaded.weights[dst + "conv1d.weight"])
+        #expect(arrayEqual(conv, restored).item(Bool.self))
+
         weights[src + "conv1d.weight"] = MLXArray.zeros([448, 1, 4])
         #expect(throws: ModelFactoryError.self) { try checkpoint.prepare(.init(weights: weights)) }
     }
@@ -208,6 +220,51 @@ struct NemoChonkVisionTests {
             #expect(throws: VLMError.self) {
                 try model.prepare(prompt, cache: incomplete, state: nil, prefill: .init())
             }
+        }
+    }
+
+    @Test func rejectsWrongCacheTypesBeforePrefill() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let prompt = LMInput(tokens: MLXArray([1, 2, 3, 4, 5]))
+        let incompatible: [(Int, any KVCache)] = [
+            (0, KVCacheSimple()),
+            (1, KVCacheSimple()),
+            (1, CacheList(KVCacheSimple())),
+            (1, CacheList(KVCacheSimple(), KVCacheSimple())),
+        ]
+        for (index, wrong) in incompatible {
+            var invalid = try model.newCache(parameters: nil)
+            invalid[index] = wrong
+            #expect(throws: VLMError.self) {
+                try model.prepare(prompt, cache: invalid, state: nil, prefill: .init(stepSize: 2))
+            }
+            #expect(invalid.allSatisfy { $0.state.isEmpty })
+        }
+    }
+
+    @Test func rejectsUnsupportedPreparedMedia() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let text = LMInput.Text(tokens: MLXArray([1, 2, 3]))
+        let inputs = [
+            LMInput(text: text, video: .init(pixels: .zeros([1]))),
+            LMInput(text: text, audio: .init(samples: .zeros([1]))),
+        ]
+        for input in inputs {
+            let cache = try model.newCache(parameters: nil)
+            #expect(throws: VLMError.self) {
+                try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: 2))
+            }
+            #expect(cache.allSatisfy { $0.state.isEmpty })
+        }
+    }
+
+    @Test func rejectsAudioBeforeTokenization() async throws {
+        let processor = try NemoChonkProcessor(
+            data: Self.config, tokenizer: VocabTokenizer(vocabulary: []))
+        let audio = UserInput.Audio.array(MLXArray.zeros([2]).materialized())
+        let input = UserInput(prompt: "Describe the audio", audios: [audio])
+        await #expect(throws: VLMError.self) {
+            try await processor.prepare(input: input)
         }
     }
 

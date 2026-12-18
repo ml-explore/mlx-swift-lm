@@ -156,11 +156,11 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
         guard ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1), ids.size > 0 else {
             throw VLMError.processing("Expected a single nonempty Mistral 5 prompt.")
         }
-        guard cache.count == kvHeads.count else {
-            throw VLMError.processing("Mistral 5 requires one cache per layer.")
+        guard input.video == nil, input.audio == nil else {
+            throw VLMError.processing("Mistral 5 accepts text and images only.")
         }
-        guard input.text.masksNothing else {
-            throw VLMError.processing("Mistral 5 requires an unpadded prompt.")
+        if let message = language.promptValidationError(input.text, cache: cache) {
+            throw VLMError.processing(message)
         }
         let emit = state?[mtpEmitFlagKey] == true
         let tokens = ids.reshaped(1, -1)
@@ -350,8 +350,8 @@ struct NemoChonkProcessor: UserInputProcessor {
     }
 
     func prepare(input: UserInput) async throws -> LMInput {
-        guard input.videos.isEmpty else {
-            throw VLMError.processing("Mistral 5 accepts images only.")
+        guard input.videos.isEmpty, input.audios.isEmpty else {
+            throw VLMError.processing("Mistral 5 accepts text and images only.")
         }
         let messages = Mistral3MessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
