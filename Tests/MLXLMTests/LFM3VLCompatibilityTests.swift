@@ -5,9 +5,9 @@ import XCTest
 @testable import MLXVLM
 
 final class LFM3VLCompatibilityTests: XCTestCase {
-    private func configuration(attentionHeads: Int = 2) throws -> LFM3VLConfiguration {
+    private func configurationData(attentionHeads: Int = 2, extra: String = "") -> Data {
         let json = """
-            {"text_config": {"model_type":"lfm3", "vocab_size":32,
+            {\(extra)"text_config": {"model_type":"lfm3", "vocab_size":32,
               "hidden_size":16, "num_hidden_layers":2, "num_attention_heads":\(attentionHeads),
               "num_key_value_heads":1, "head_dim":8, "intermediate_size":24,
               "layer_types":["conv","full_attention"]},
@@ -21,7 +21,12 @@ final class LFM3VLCompatibilityTests: XCTestCase {
              "projector_hidden_size":24, "projector_bias":true,
              "projector_layer_norm_eps":0.00001, "projector_hidden_act":"gelu"}
             """
-        return try JSONDecoder().decode(LFM3VLConfiguration.self, from: Data(json.utf8))
+        return Data(json.utf8)
+    }
+
+    private func configuration(attentionHeads: Int = 2) throws -> LFM3VLConfiguration {
+        try JSONDecoder().decode(
+            LFM3VLConfiguration.self, from: configurationData(attentionHeads: attentionHeads))
     }
 
     private struct ProbeTokenizer: Tokenizer {
@@ -66,6 +71,31 @@ final class LFM3VLCompatibilityTests: XCTestCase {
         let model: any BaseLanguageModel = LFM3VL(try configuration())
         XCTAssertThrowsError(try model.validate(tokenizer: ProbeTokenizer(wrongImageID: true)))
         XCTAssertThrowsError(try model.validate(tokenizer: ProbeTokenizer(splitVideoToken: true)))
+    }
+
+    func testDecisionCheckpointDoesNotLoadAsAChatModel() async throws {
+        func create(_ extra: String) async throws {
+            _ = try await VLMTypeRegistry.shared.createModel(
+                configuration: configurationData(extra: extra), modelType: "lfm3_vl")
+        }
+        for extra in [
+            #""architectures": ["D1Model"], "#,
+            #""auto_map": {"AutoModel": "modeling_d1_lfm3_vl.D1Model"}, "#,
+        ] {
+            do {
+                try await create(extra)
+                XCTFail("created a chat model from \(extra)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("decision model"))
+            }
+        }
+        for extra in [
+            "", #""architectures": null, "#,
+            #""architectures": ["Lfm3VlForConditionalGeneration"], "#,
+            #""auto_map": {"AutoModel": ["modeling_d1_lfm3_vl.D1Model", null]}, "#,
+        ] {
+            try await create(extra)
+        }
     }
 
     func testNestedTextConfigurationUsesSharedValidation() {

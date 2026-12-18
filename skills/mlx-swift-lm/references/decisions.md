@@ -31,16 +31,23 @@ full reference, with the precision notes.
 |------------|--------|------|
 | `LiquidAI/d1-3B` (bfloat16) | text, JSON, images | 6.2 GB |
 | `LiquidAI/d1-3B-MLX-4bit` | text, JSON, images | 2.4 GB |
+| `LiquidAI/d1-2B` (bfloat16) | text, JSON | 3.8 GB |
+| `LiquidAI/d1-2B-MLX-8bit` | text, JSON | 2.2 GB |
 | `LiquidAI/d1-omni-600M` (float32) | text, JSON, images or audio | 2.3 GB |
 | `LiquidAI/d1-omni-600M-MLX-8bit` | text, JSON, images or audio | 0.7 GB |
 | `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
 
 - On an iPhone, use `LiquidAI/d1-3B-MLX-4bit`: the bfloat16 d1-3B does not fit in an app's
   memory. d1-omni-600M runs in float32 or 8-bit.
-- LiquidAI also publishes `d1-3B-MLX-8bit`, `d1-3B-MLX-fp16` and `d1-omni-600M-MLX-fp16`.
-  Avoid 4-bit d1-omni conversions: they change many answers.
+- LiquidAI also publishes `d1-3B-MLX-8bit`, `d1-3B-MLX-fp16`, `d1-2B-MLX-fp16` (3.8 GB),
+  `d1-2B-MLX-4bit` (1.4 GB) and `d1-omni-600M-MLX-fp16`. Avoid 4-bit d1-omni conversions:
+  they change many answers.
 - For d1 the factory routes by `config.json`, so any `mlx_vlm.convert` conversion loads.
-  `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model.
+  `VLMModelFactory` loads d1-3B as a plain LFM2-VL chat model and throws for d1-2B.
+- d1-2B reads text and JSON only for now: images and video are not read yet. It reads up to
+  16 questions together in one sequence, in request order, and an answer depends on the
+  other questions in its sequence: one score probability was 0.25 with two other questions
+  and 0.38 alone.
 
 ## Loading
 
@@ -110,8 +117,8 @@ reference counts them.
 - JSON states keep member order, which changes answers:
   `.json(["order": 1042, "message": "The mug arrived broken."])`. A request needs a state,
   images, or audio.
-- Images: file or `data:` URLs, `CIImage`, or `MLXArray`. Files are turned upright by their
-  EXIF orientation.
+- Images (d1-3B and d1-omni only): file or `data:` URLs, `CIImage`, or `MLXArray`. Files are
+  turned upright by their EXIF orientation.
 - Audio (d1-omni only): a file URL or an `MLXArray` of 16 kHz mono samples. One clip, and not
   together with images. Only the first 30 seconds are used.
 - The library does not download media. Download remote files first: other URLs throw
@@ -122,14 +129,15 @@ reference counts them.
 - `predict(..., options: DecisionExecutionOptions(tokenBudget: 8_192))` bounds the padded token
   positions in one model batch. A lower budget lowers peak memory for requests with many
   questions, at the cost of more batches. Budgets under a few hundred tokens make long d1-3B
-  states slow.
+  states slow. d1-2B does not use the budget.
 - Set `Memory.cacheLimit` (the example apps use 20 MB) in iOS apps and long-running macOS
   processes. Without a limit, MLX's buffer cache can hold gigabytes of freed memory.
 - `try await decider.memory()` returns a `ModelMemory`: the model's tensor buffers, plus each
   on-demand component that has loaded. `DecisionContainer` is a `ModelMemoryReporting`.
 - d1-3B reads its vision tower with the first request that has images (0.85 GB on the 8-bit
   checkpoint) and keeps it. `await decider.evict([.vision])` releases it; the next request
-  with images reads it again, so keep the checkpoint files in place.
+  with images reads it again, so keep the checkpoint files in place. d1-2B does not read its
+  vision tower.
 
 ## Errors and Concurrency
 
@@ -148,9 +156,11 @@ reference counts them.
 Answers can differ from the Python models. See the DocC page for details.
 
 - The models run in the precision of their weights. Against float32, the bfloat16 d1-3B moves
-  probabilities by a few hundredths and the 4-bit d1-3B by up to about 0.3.
+  probabilities by a few hundredths and the 4-bit d1-3B by up to about 0.3. The bfloat16,
+  float16 and 8-bit d1-2B move them by up to about 0.01 and the 4-bit d1-2B by up to about
+  0.1, so prefer float16 or 8-bit to 4-bit.
 - swift-transformers before 1.4.0 tokenizes some d1-3B text differently from Python, which
-  changes a few answers. Use 1.4.0 or later.
+  changes a few answers, and d1-2B does not load with it. Use 1.4.0 or later.
 - Images with a color profile other than sRGB are converted to sRGB; Python reads their stored
   values. JPEG decodes a few levels away from Python.
 - Audio files at other rates or in stereo are converted by AVFoundation, not as mlx-vlm does.

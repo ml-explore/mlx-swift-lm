@@ -589,12 +589,22 @@ private final class TinyDecisionModel: Module, DecisionModel {
 /// One token per code point.
 private let scalarTokenizer = VocabTokenizer(vocabulary: [], characterBase: 0)
 
+/// One token per code point, and the media tokens `LFM3VL.validate(tokenizer:)` looks for.
+/// Every ASCII id is below the tiny LFM3-VL vocabulary size of 320.
+private let lfm3Tokenizer = VocabTokenizer(
+    vocabulary: [], specialTokens: ["<|image|>": 10, "<|video|>": 11], characterBase: 100)
+
 private actor RecordingTokenizerLoader: TokenizerLoader {
     private(set) var directories: [URL] = []
+    private let tokenizer: VocabTokenizer
+
+    init(tokenizer: VocabTokenizer = scalarTokenizer) {
+        self.tokenizer = tokenizer
+    }
 
     func load(from directory: URL) async throws -> any Tokenizer {
         directories.append(directory)
-        return scalarTokenizer
+        return tokenizer
     }
 }
 
@@ -633,6 +643,62 @@ private func tinyD1Checkpoint() async throws -> (directory: URL, model: D1) {
     try Data(#"{"processor_class": "Lfm2VlProcessor"}"#.utf8)
         .write(to: directory.appending(component: "processor_config.json"))
     return (directory, model)
+}
+
+/// A tiny d1-2B config: the tiny LFM3-VL config with `extra` first in the object.
+private func tinyD1LFM3ConfigJSON(
+    _ extra: String =
+        #""architectures": ["D1Model"], "d1_attention": "set", "d1_set_size": 2, "d1_codes": 2,"#
+) -> String {
+    "{" + extra + D1LFM3ReferenceValues.configuration.dropFirst()
+}
+
+/// A tiny d1-2B checkpoint: random weights in the Hugging Face layout and the files the
+/// d1-2B loader reads. Also returns the in-memory model whose weights were saved.
+private func tinyD1LFM3Checkpoint() throws -> (directory: URL, model: D1LFM3) {
+    let config = tinyD1LFM3ConfigJSON()
+    let base = LFM3VL(
+        try JSONDecoder().decode(LFM3VLConfiguration.self, from: Data(config.utf8)))
+    let languagePrefix = "language_model.model."
+    var weights = [String: MLXArray]()
+    for (key, value) in base.parameters().flattened() {
+        guard key.hasPrefix(languagePrefix) else {
+            weights["model." + key] = value
+            continue
+        }
+        let hubKey = "model.language_model." + key.dropFirst(languagePrefix.count)
+        weights[hubKey] = key.hasSuffix(".conv.conv.weight") ? value.transposed(0, 2, 1) : value
+    }
+    let directory = try temporaryModelDirectory(config: config, weights: weights)
+    let files = [
+        "processor_config.json": #"""
+        {"processor_class": "Lfm3VlProcessor",
+         "image_processor": {"patch_size": 2, "temporal_patch_size": 2, "merge_size": 2,
+                             "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                             "size": {"shortest_edge": 16, "longest_edge": 64}},
+         "video_processor": {"fps": 2, "min_frames": 4, "max_frames": 16,
+                             "size": {"shortest_edge": 16, "longest_edge": 64}}}
+        """#,
+        "calibration.json": #"{"default": 1.5, "temperatures": {}}"#,
+        "tokenizer.json": #"{"added_tokens": [{"content": "<|image|>", "special": true}]}"#,
+    ]
+    for (name, text) in files {
+        try Data(text.utf8).write(to: directory.appending(component: name))
+    }
+    let model = D1LFM3(
+        base, configuration: .init(setSize: 2, codes: 2), temperature: 1.5,
+        specialTokens: ["<|image|>"])
+    return (directory, model)
+}
+
+private func isUnsupportedModel(_ error: any Error) -> Bool {
+    if case DecisionError.unsupportedModel = error { return true }
+    return false
+}
+
+private func isInvalidConfiguration(_ error: any Error) -> Bool {
+    if case ModelFactoryError.invalidConfiguration = error { return true }
+    return false
 }
 
 struct DecisionModelContainerTests {
@@ -761,6 +827,32 @@ struct DecisionModelFactoryTests {
                 nil
             ),
             (#"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#, nil),
+            (
+                #"{"model_type": "lfm3_vl", "architectures": ["D1Model"], "d1_attention": "set"}"#,
+                .d1LFM3
+            ),
+            (
+                #"{"model_type": "lfm3_vl", "auto_map": {"AutoModel": "modeling_d1_lfm3_vl.D1Model"}, "d1_attention": "set"}"#,
+                .d1LFM3
+            ),
+            // A missing `d1_attention` is `causal` in the reference.
+            (#"{"model_type": "lfm3_vl", "architectures": ["D1Model"]}"#, nil),
+            (
+                #"{"model_type": "lfm3_vl", "auto_map": {"AutoModel": "modeling_d1_lfm3_vl.D1Model"}}"#,
+                nil
+            ),
+            (
+                #"{"model_type": "lfm3_vl", "architectures": ["D1Model"], "d1_attention": "causal"}"#,
+                nil
+            ),
+            (#"{"model_type": "lfm3_vl"}"#, nil),
+            (
+                #"{"model_type": "lfm3_vl", "architectures": ["Lfm3VlForConditionalGeneration"]}"#,
+                nil
+            ),
+            (#"{"model_type": "lfm3_vl", "architectures": null}"#, nil),
+            (#"{"model_type": "lfm3_omni", "architectures": ["D1Model"]}"#, nil),
+            (#"{"model_type": "lfm2_vl", "architectures": ["D1Model"]}"#, nil),
         ]
         for (json, expected) in cases {
             #expect(try descriptor(json).architecture == expected, "\(json)")
@@ -779,6 +871,10 @@ struct DecisionModelFactoryTests {
                 "Unsupported decision model type 'lfm2_vl' with AutoModel 'modeling.Lfm2VlModel'."
             ),
             (#"{"model_type": "qwen3"}"#, "Unsupported decision model type 'qwen3'."),
+            (
+                #"{"model_type": "lfm3_vl", "architectures": ["D1Model"]}"#,
+                "Unsupported d1_attention 'causal': only 'set' is supported."
+            ),
         ]
         for (config, message) in cases {
             let directory = try temporaryModelDirectory(config: config)
@@ -818,9 +914,167 @@ struct DecisionModelFactoryTests {
         #expect(actual.answers.map(\.name) == ["route", "urgency"])
     }
 
+    @Test func d1LFM3ConfigurationFollowsTheReference() throws {
+        func configuration(_ json: String) throws -> D1LFM3Configuration {
+            try JSONDecoder().decode(D1LFM3Configuration.self, from: Data(json.utf8))
+        }
+        #expect(
+            try configuration(#"{"d1_attention": "set", "d1_set_size": 16, "d1_codes": 2}"#)
+                == D1LFM3Configuration(setSize: 16, codes: 2))
+        // The reference's defaults for a missing set size and code scheme.
+        #expect(
+            try configuration(#"{"d1_attention": "set"}"#)
+                == D1LFM3Configuration(setSize: 4, codes: 1))
+        for size in [1, 129] {
+            #expect(
+                performing: {
+                    try configuration(#"{"d1_attention": "set", "d1_set_size": \#(size)}"#)
+                }, throws: isInvalidConfiguration)
+        }
+    }
+
+    /// The error of loading a checkpoint without weights. Checks that no tokenizer was loaded.
+    private func refusal(config: String = tinyD1LFM3ConfigJSON(), files: [String: String] = [:])
+        async throws -> (any Error)?
+    {
+        let directory = try temporaryModelDirectory(config: config)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, text) in files {
+            try Data(text.utf8).write(to: directory.appending(component: name))
+        }
+        let loader = RecordingTokenizerLoader()
+        var refusal: (any Error)?
+        do {
+            _ = try await DecisionModelFactory.shared.loadContainer(from: directory, using: loader)
+        } catch {
+            refusal = error
+        }
+        #expect(await loader.directories.isEmpty)
+        return refusal
+    }
+
+    @Test func d1LFM3CalibrationIsRequired() async throws {
+        func temperature(_ json: String) throws -> Double {
+            try JSONDecoder().decode(D1LFM3Calibration.self, from: Data(json.utf8)).temperature
+        }
+        #expect(
+            try temperature(#"{"default": 1.5, "temperatures": {}, "tables": {"box": [1]}}"#)
+                == 1.5)
+        #expect(try temperature(#"{"temperatures": {}}"#) == 1.0)
+        #expect(throws: DecodingError.self) { try temperature(#"{"default": 1.5}"#) }
+        #expect(
+            performing: { try temperature(#"{"temperatures": {"noul": 1.2}}"#) },
+            throws: isUnsupportedModel)
+        #expect(
+            performing: { try temperature(#"{"default": 0, "temperatures": {}}"#) },
+            throws: isInvalidConfiguration)
+
+        // The reference falls back to temperature 1, which would move every probability.
+        guard
+            case ModelFactoryError.configurationFileError("calibration.json", _, _)? =
+                try await refusal()
+        else {
+            Issue.record("Expected a configuration file error for calibration.json")
+            return
+        }
+    }
+
+    @Test func d1LFM3SpecialTokensComeFromTheTokenizerFile() async throws {
+        let json = #"""
+            {"added_tokens": [
+              {"id": 1, "content": "<|im_end|>", "special": true},
+              {"id": 2, "content": "<think>", "special": false},
+              {"id": 3, "content": "<", "special": true},
+              {"id": 4, "content": "<|img_row_1_col_10|>", "special": true},
+              {"id": 5, "content": "<\u200b|pad|>", "special": true},
+              {"id": 6, "content": "<image>", "special": true}]}
+            """#
+        // `D1LFM3Prompt.plain` skips the names it cannot break and orders the rest.
+        #expect(
+            try JSONDecoder().decode(D1LFM3SpecialTokens.self, from: Data(json.utf8)).names
+                == ["<|im_end|>", "<", "<|img_row_1_col_10|>", "<\u{200B}|pad|>", "<image>"])
+
+        let calibration = ["calibration.json": #"{"temperatures": {}}"#]
+        guard
+            case ModelFactoryError.configurationFileError("tokenizer.json", _, _)? =
+                try await refusal(files: calibration)
+        else {
+            Issue.record("Expected a configuration file error for tokenizer.json")
+            return
+        }
+    }
+
+    @Test func loadD1LFM3PassesTheCheckpointSettings() async throws {
+        let (directory, _) = try tinyD1LFM3Checkpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, _) = try await DecisionModelFactory.shared.loadD1LFM3(
+            resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/d1-2b",
+            tokenizerLoader: RecordingTokenizerLoader(tokenizer: lfm3Tokenizer))
+        #expect(model.configuration == D1LFM3Configuration(setSize: 2, codes: 2))
+        #expect(model.temperature == 1.5)
+        #expect(model.specialTokens == ["<|image|>"])
+    }
+
+    @Test func d1LFM3RouteLoadsTheCheckpointWithTheVLMFactory() async throws {
+        let (directory, model) = try tinyD1LFM3Checkpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(try DecisionModelFactory.shared.supports(directory))
+        let loader = RecordingTokenizerLoader(tokenizer: lfm3Tokenizer)
+        let loaded = try await DecisionModelFactory.shared.loadContainer(
+            from: directory, using: loader)
+        #expect(await loader.directories == [directory])
+        #expect(loaded.capabilities == model.decisionCapabilities)
+        // The shared VLM factory refuses the same checkpoint as a chat model.
+        await #expect(
+            performing: {
+                _ = try await VLMModelFactory.shared._load(
+                    configuration: ResolvedModelConfiguration(directory: directory),
+                    tokenizerLoader: loader)
+            }, throws: isInvalidConfiguration)
+
+        // The tokenizer has no single-token "yes", so ask choice and score questions. Three
+        // questions with the checkpoint's set size of 2 read the state twice.
+        let questions: KeyValuePairs<String, DecisionQuestion> = [
+            "route": .choice("Route", options: ["A", "B"]), "urgency": urgency, "team": team,
+        ]
+        let inMemory = DecisionModelContainer(model: model, tokenizer: lfm3Tokenizer)
+            .decisionContainer(modelID: "test/d1-2b")
+        let expected = try await inMemory.predict(state: "A B", questions: questions)
+        let actual = try await loaded.predict(state: "A B", questions: questions)
+        #expect(actual.answers == expected.answers)
+        #expect(actual.inputTokens == expected.inputTokens)
+        #expect(actual.answers.map(\.name) == ["route", "urgency", "team"])
+
+        // A text request does not read the vision tower.
+        #expect(try await loaded.memory().components.isEmpty)
+        #expect(await loaded.evict([.vision]).isEmpty)
+
+        // A set size the model cannot use is refused before the tokenizer loads.
+        let small = tinyD1LFM3ConfigJSON(
+            #""architectures": ["D1Model"], "d1_attention": "set", "d1_set_size": 1,"#)
+        #expect(try await refusal(config: small).map(isInvalidConfiguration) == true)
+
+        // A config without the LFM3-VL keys is a decoding error of `config.json`.
+        let bare =
+            #"{"model_type": "lfm3_vl", "architectures": ["D1Model"], "d1_attention": "set"}"#
+        let files = [
+            "calibration.json": #"{"temperatures": {}}"#,
+            "tokenizer.json": #"{"added_tokens": []}"#,
+        ]
+        guard
+            case ModelFactoryError.configurationDecodingError("config.json", _, _)? =
+                try await refusal(config: bare, files: files)
+        else {
+            Issue.record("Expected a configuration decoding error for config.json")
+            return
+        }
+    }
+
     @Test func supportsRoutesTheConfigurationAsLoadingDoes() async throws {
         let cases: [(config: String, supported: Bool)] = [
             (tinyConfigJSON(#""auto_map": {"AutoModel": "modeling_d1.D1Model"},"#), true),
+            (tinyD1LFM3ConfigJSON(), true),
+            (tinyD1LFM3ConfigJSON(#""architectures": ["D1Model"],"#), false),
             (tinyConfigJSON(), false),
             (#"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#, false),
         ]
