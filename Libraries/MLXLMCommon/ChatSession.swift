@@ -2756,18 +2756,21 @@ public final class ChatSession {
     ///
     /// The session can still respond: without a cache, its next response prefills the whole
     /// conversation, as after ``evict()``. Attaching the snapshot again with ``attachCache(_:)``
-    /// avoids that, so an application can keep the caches of idle conversations outside their
+    /// can avoid that, so an application can keep the caches of idle conversations outside their
     /// sessions — on disk with ``savePromptCache(url:snapshot:)``, for example — and bring one
     /// back when its conversation resumes. Moving copies nothing, and the snapshot can be
     /// handed to another task to write.
     ///
     /// The snapshot carries the tokens its cache represents, or none when the session cannot
-    /// vouch for them, as for a session restored from a raw cache. It does not carry a
-    /// speculative draft cache, so a session that decodes speculatively prefills its
-    /// conversation again. Nor does it carry the checkpoints a session keeps for a prompt that
-    /// diverges past where a trim reaches, as when a template drops a past reply's reasoning:
-    /// after an attach, such a prompt rebuilds the cache. A response in progress finishes
-    /// before the cache is moved.
+    /// vouch for them, as for a session restored from a raw cache.
+    ///
+    /// The snapshot omits the draft cache and any MTP drafter continuation. After reattaching
+    /// it, the session may reuse a matching main cache prefix with or without speculation,
+    /// depending on the drafter. Some drafters require a full prefill to resume speculation.
+    ///
+    /// The snapshot also omits checkpoints. If the prompt diverges beyond where the cache
+    /// can trim, as when a template drops a past reply's reasoning, the session rebuilds
+    /// the cache after an attach. A response in progress finishes before the cache is moved.
     ///
     /// - Returns: the session's cache, or `nil` when it holds none
     public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
