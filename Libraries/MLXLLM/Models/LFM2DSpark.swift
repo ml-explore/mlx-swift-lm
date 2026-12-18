@@ -326,6 +326,16 @@ public final class LFM2DSparkDraftModel: Module, StatefulMTPDrafterModel {
         MTPDrafterState(cache: layers.map { _ in KVCacheSimple() })
     }
 
+    public func cacheEstimate(parameters: GenerateParameters?) -> GenerationEstimator.Cache? {
+        var state = makeState(parameters: parameters)
+        let width = configuration.hiddenSize * configuration.dflash.targetLayerIDs.count
+        let probe = MLXArray.zeros([1, 2, width], dtype: targetNorm.weight.dtype)
+        appendTargetContext(probe, state: &state)
+        // The proposal block stays in the cache until the round trims it.
+        return GenerationEstimator.Cache(
+            probed: state.cache, transientTokens: configuration.blockSize)
+    }
+
     public func prepareDrafterState(
         target: any LanguageModel,
         promptTokens _: MLXArray,
