@@ -91,6 +91,32 @@ struct NemoChonkTests {
         }
     }
 
+    @Test(
+        "BF16 verification saves the exact state after the first token",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func normalizedDeltaCheckpoint() {
+        func tensor(_ width: Int, _ seed: UInt64) -> MLXArray {
+            MLXRandom.normal([1, 2, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+        }
+        let inputs = [tensor(128, 1), tensor(384, 2), tensor(192, 3)]
+        let gate = tensor(64, 4)
+        let initial = MLXArray.zeros([1, 1, 64, 128])
+        func run(_ rows: Range<Int>, _ state: MLXArray) -> (MLXArray, MLXArray) {
+            nemoNormalizedDelta(
+                mixed: inputs.map { $0[0..., rows] },
+                decay: MLXArray.ones([1, rows.count, 1]) * 0.75,
+                beta: MLXArray.ones([1, rows.count, 3]) * 0.5,
+                state: state, gate: gate[0..., rows], weight: MLXArray.ones([64]),
+                eps: 1e-5, save: rows.count == 2)
+        }
+        let first = run(0 ..< 1, initial)
+        let second = run(1 ..< 2, first.1)
+        let pair = run(0 ..< 2, initial)
+        #expect(arrayEqual(pair.0, concatenated([first.0, second.0], axis: 1)).item(Bool.self))
+        #expect(arrayEqual(pair.1, concatenated([first.1, second.1])).item(Bool.self))
+        #expect(!arrayEqual(first.1, second.1).item(Bool.self))
+    }
+
     @Test("The checkpoint selects the vocabulary projection precision before rounding")
     func vocabularyPrecision() throws {
         let json = #"{"unemb_logits_in_fp32":true,"# + Self.configJSON.dropFirst()
@@ -232,6 +258,33 @@ struct NemoChonkTests {
             #expect(((scores .== -Float.infinity) .== logicalNot(mask)).all().item(Bool.self))
             #expect(nemoCausalIndexScores(q[0..., ..<1], k, weights[0..., ..<1]) == nil)
         }
+    }
+
+    @Test("A 512-token prefill keeps every index tile on the same path through 64K")
+    func longContextIndexTiles() {
+        // Greedy tiling at 49,152 keys left two queries after three 170-row tiles.
+        for width in stride(from: 32_768, through: 65_536, by: 512) {
+            let size = nemoIndexTileSize(rows: 512, batch: 1, width: width)
+            let tail = 511 % size + 1
+            #expect(tail >= 8)
+            #expect(size * width <= 8 * 1024 * 1024)
+        }
+    }
+
+    @Test(
+        "Sliced index queries mask later cache rows and preserve BF16 ties",
+        .enabled(if: nemoHasTensorOps && Device.defaultDevice().deviceType == .gpu))
+    func indexTileOffset() throws {
+        let q = MLXArray.ones([1, 17, 4, 128], dtype: .bfloat16)
+        let k = MLXArray.ones([1, 1, 257, 128], dtype: .bfloat16)
+        let weights = MLXArray.ones([1, 17, 4]) * 0.03125
+        let scores = try #require(
+            nemoCausalIndexScores(q, k, weights, offset: 193, roundScores: true))
+        let rows = MLXArray(193 ..< 210).reshaped(17, 1)
+        let visible = MLXArray(0 ..< 257) .<= rows
+        #expect(scores.dtype == .bfloat16)
+        #expect(((scores .== 16) .== visible).all().item(Bool.self))
+        #expect(((scores .== -Float.infinity) .== logicalNot(visible)).all().item(Bool.self))
     }
 
     @Test(

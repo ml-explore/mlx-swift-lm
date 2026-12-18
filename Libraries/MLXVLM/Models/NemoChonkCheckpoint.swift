@@ -79,6 +79,7 @@ struct NemoChonkCheckpoint {
             "w_decay_beta": [("decay_proj", heads), ("beta_proj", heads * count)],
             "qkv_proj": [("q_proj", attnHeads * dim), ("k_proj", dim), ("v_proj", dim)],
         ]
+        text["model_type"] = root["model_type"]
         text["num_hidden_layers"] = pattern.count
         text["squared_relu_tanh_clamp_scale"] = text["activation_tanh_clamp_scale"]
         func group(_ keys: [String: String]) -> [String: Any] {
@@ -177,9 +178,9 @@ struct NemoChonkCheckpoint {
                         of: ".wide_residual_readout.read_weight", with: ".head_read_weight")
                 checkpoint.weights[target] = sigmoid(tensor)
             } else if suffix == "write_logit" {
-                checkpoint.weights[layer + ".write_weight"] = 2 * sigmoid(tensor)
+                checkpoint.weights[layer + ".write_weight"] = residualFactor(tensor, write: true)
             } else if suffix == "retention_logit" {
-                checkpoint.weights[layer + ".retain_weight"] = 1 - maxForget * sigmoid(-tensor)
+                checkpoint.weights[layer + ".retain_weight"] = residualFactor(tensor, write: false)
             } else if suffix == "weight", projection == "o_norm" {
                 checkpoint.weights[layer] = tensor
             } else {
@@ -190,4 +191,23 @@ struct NemoChonkCheckpoint {
         checkpoint.perLayerQuantization = quant
         return checkpoint
     }
+
+    // Compute once before decoding. Rounding the sigmoid before the final scale
+    // changes the residual stream even for a single prompt.
+    private func residualFactor(_ logits: MLXArray, write: Bool) -> MLXArray {
+        guard Device.defaultDevice().deviceType == .gpu, logits.size > 0 else {
+            return write ? 2 * sigmoid(logits) : 1 - maxForget * sigmoid(-logits)
+        }
+        return Self.factor(
+            [logits.asType(.float32), MLXArray(maxForget)],
+            template: [("Write", write)], grid: (logits.size, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [logits.shape], outputDTypes: [.float32])[0]
+    }
+
+    private static let factor = MLXFast.metalKernel(
+        name: "nemo_residual_factor", inputNames: ["x", "forget"], outputNames: ["y"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            y[i] = Write ? 2.f / (1.f + exp(-x[i])) : 1.f - forget / (1.f + exp(x[i]));
+            """)
 }

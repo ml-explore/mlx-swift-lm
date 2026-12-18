@@ -52,7 +52,7 @@ private let sparseTile = MLXFast.metalKernel(
         }
         for (int i = 0; i < c.get_capacity(); ++i) {
             auto p = c.get_multidimensional_index(i);
-            out[(token * 16 + p[1]) * width + col + p[0]] = OutT(float(c[i]));
+            out[(token * 16 + p[1]) * width + col + p[0]] = T(float(c[i]));
         }
         """,
     header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
@@ -77,15 +77,22 @@ func nemoSparseAttention(
             [lhs, kv, indices, MLXArray(count)],
             template: [
                 ("T", queries.dtype), ("D", d), ("Scores", scores),
-                ("OutT", scores ? DType.float32 : queries.dtype),
+
             ],
             grid: (width, t, 1), threadGroup: (32, 1, 1),
             outputShapes: [[1, t, 16, width]],
-            outputDTypes: [scores ? .float32 : queries.dtype])[0]
+            outputDTypes: [queries.dtype])[0]
     }
     let logits = multiply(queries.swappedAxes(1, 2), keys, scores: true)
-    let probs = softmax(logits * scale, axis: -1).asType(queries.dtype)
+    let probs = softmax(logits.asType(.float32) * scale, axis: -1).asType(queries.dtype)
     return multiply(probs, values, scores: false).swappedAxes(1, 2)
+}
+
+// Bound FP32 scores to 32 MiB. A short last tile can switch to decode precision.
+func nemoIndexTileSize(rows: Int, batch: Int, width: Int) -> Int {
+    let limit = max(1, min(512, (8 * 1024 * 1024) / batch / width))
+    let tiles = max(1, (rows + limit - 1) / limit)
+    return max(1, (rows + tiles - 1) / tiles)
 }
 
 // Accumulate the four index heads in registers. Only the final causal scores
@@ -96,7 +103,7 @@ private let indexTile = MLXFast.metalKernel(
     source: """
         using namespace mpp::tensor_ops;
         constexpr auto desc = matmul2d_descriptor(
-            16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+            16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, metal::execution_simdgroup> op;
         auto a = op.get_left_input_cooperative_tensor<T, T, float>();
         auto b = op.get_right_input_cooperative_tensor<T, T, float>();
@@ -110,7 +117,7 @@ private let indexTile = MLXFast.metalKernel(
         for (int i = 0; i < scores.get_capacity(); ++i) scores[i] = 0;
         for (int h = 0; h < 4; ++h) {
             for (int i = 0; i < c.get_capacity(); ++i) c[i] = 0;
-            for (int k = 0; k < 128; k += 32) {
+            for (int k = 0; k < 128; k += 16) {
                 for (int i = 0; i < a.get_capacity(); ++i) {
                     auto p = a.get_multidimensional_index(i);
                     int r = min(row + int(p[1]), rows - 1);
@@ -118,38 +125,45 @@ private let indexTile = MLXFast.metalKernel(
                 }
                 for (int i = 0; i < b.get_capacity(); ++i) {
                     auto p = b.get_multidimensional_index(i);
-                    int j = min(col + int(p[0]), cols - 1);
-                    b[i] = keys[j * 128 + k + p[1]];
+                    int j = min(col + int(p[1]), cols - 1);
+                    b[i] = keys[j * 128 + k + p[0]];
                 }
                 op.run(a, b, c);
             }
             for (int i = 0; i < c.get_capacity(); ++i) {
                 auto p = c.get_multidimensional_index(i);
                 int r = min(row + int(p[1]), rows - 1);
-                scores[i] += max(float(c[i]), 0.0f) * weights[r * 4 + h];
+                // Round each product before adding the next head to preserve top-k ties.
+                scores[i] += fma(max(float(c[i]), 0.0f), float(weights[r * 4 + h]), 0.0f);
             }
         }
         for (int i = 0; i < scores.get_capacity(); ++i) {
             auto p = scores.get_multidimensional_index(i);
             int r = row + p[1], j = col + p[0];
             if (r < rows && j < cols)
-                out[r * cols + j] = j <= cols - rows + r ? float(scores[i]) : -INFINITY;
+                out[r * cols + j] = OutT(j <= sizes[2] + r ? float(scores[i]) : -INFINITY);
         }
         """,
     header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
 
-func nemoCausalIndexScores(_ q: MLXArray, _ keys: MLXArray, _ weights: MLXArray) -> MLXArray? {
+func nemoCausalIndexScores(
+    _ q: MLXArray, _ keys: MLXArray, _ weights: MLXArray, offset: Int? = nil,
+    roundScores: Bool = false
+) -> MLXArray? {
     let t = q.dim(1)
     let n = keys.dim(2)
     guard nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu,
-        t >= 16, n >= t, q.shape == [1, t, 4, 128], keys.shape == [1, 1, n, 128],
+        t >= 8, n >= t, q.shape == [1, t, 4, 128], keys.shape == [1, 1, n, 128],
         q.dtype == .bfloat16 || q.dtype == .float16, keys.dtype == q.dtype,
         weights.shape == [1, t, 4], weights.dtype == .float32
     else { return nil }
     return indexTile(
-        [q, keys, weights, MLXArray([Int32(t), Int32(n)])], template: [("T", q.dtype)],
+        [
+            q, keys, roundScores ? weights.asType(q.dtype) : weights,
+            MLXArray([Int32(t), Int32(n), Int32(offset ?? (n - t))]),
+        ], template: [("T", q.dtype), ("OutT", roundScores ? q.dtype : DType.float32)],
         grid: ((n + 31) / 32 * 32, (t + 15) / 16, 1), threadGroup: (32, 1, 1),
-        outputShapes: [[1, 1, t, n]], outputDTypes: [.float32])[0]
+        outputShapes: [[1, 1, t, n]], outputDTypes: [roundScores ? q.dtype : .float32])[0]
 }
 
 // Each SIMD group follows one strided subset of the selected token positions.
@@ -166,6 +180,7 @@ private let indexedAttention = MLXFast.metalKernel(
         for (int i = 0; i < 8; ++i)
             query[i] = float(q[head * 256 + lane * 8 + i]) * scale;
         float high = -INFINITY, total = 0;
+        // Match SDPA rounding before merging the 128 partial softmax results.
         for (int i = block; i < 2048; i += 128) {
             const uint row = ids[i] * 256 + lane * 8;
             float score = 0;
@@ -174,8 +189,8 @@ private let indexedAttention = MLXFast.metalKernel(
             float next = max(high, score);
             float keep = fast::exp(high - next), add = fast::exp(score - next);
             for (int j = 0; j < 8; ++j)
-                acc[j] = fma(add, float(v[row+j]), acc[j] * keep);
-            total = total * keep + add;
+                acc[j] = fma(keep, acc[j], add * float(v[row+j]));
+            total = fma(total, keep, add);
             high = next;
         }
         if (lane == 0) {
@@ -205,7 +220,7 @@ private let mergeAttention = MLXFast.metalKernel(
         total = simd_sum(total);
         for (int j = 0; j < 8; ++j) {
             float value = simd_sum(acc[j]);
-            if (lane == 0) y[head * 256 + column + j] = T(value * (1.f / total));
+            if (lane == 0) y[head * 256 + column + j] = T(precise::divide(value, total));
         }
         """)
 

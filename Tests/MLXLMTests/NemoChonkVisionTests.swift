@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import Testing
+import os
 
 @testable import MLXVLM
 
@@ -127,6 +128,26 @@ struct NemoChonkVisionTests {
             return
         }
         #expect(text.tokens.shape == [3])
+    }
+
+    @Test(arguments: [false, true])
+    func prefillKeepsLastFullBlock(emit: Bool) throws {
+        let model = try predictionModel()
+        let prompt = LMInput(tokens: MLXArray(1 ..< 9).reshaped(1, -1))
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = emit
+        let boundaries = OSAllocatedUnfairLock(initialState: [Int]())
+        let output = try model.prepare(
+            prompt, cache: try model.newCache(parameters: nil), state: state,
+            prefill: .init(
+                stepSize: 4,
+                progress: { count, _ in boundaries.withLock { $0.append(count) } }))
+        guard case .logits(let result) = output else {
+            Issue.record("Expected the last prompt block to produce logits")
+            return
+        }
+        #expect(result.logits.dim(1) == 1)
+        #expect(boundaries.withLock { $0 } == [4, 8])
     }
 
     private func predictionModel() throws -> NemoChonkVLM {

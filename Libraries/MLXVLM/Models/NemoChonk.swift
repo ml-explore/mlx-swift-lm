@@ -174,8 +174,10 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
         }
         // Use the same prompt boundaries whether the drafter requests hidden states or not.
         var rows = [MLXArray]()
+        let step = prefill.chunkLength(forChunking: ids.size) ?? ids.size
+        let tail = (ids.size - 1) % step + 1
         let processed = try prefill.forEachChunk(
-            total: ids.size, reserving: shortText ? ids.size : 1
+            total: ids.size, reserving: tail
         ) { range in
             let hidden = forward(range)
             if emit {
