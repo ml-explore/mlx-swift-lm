@@ -82,11 +82,12 @@ final class OneJev: Module, DecisionModel, DecisionBackboneProviding {
     private let headerIDs: [Int]
     private var headerCache: [KVCache]?
 
-    // Include the retained header in DecisionContainer.memory() after its first use.
+    // Include the retained header in DecisionContainer.memory() after its first use. The
+    // underscore keeps it out of parameters() and update(parameters:) validation.
     override func items() -> ModuleItems {
         var items = super.items()
         if let headerCache {
-            items["headerState"] = .array(
+            items["_headerState"] = .array(
                 headerCache.flatMap(\.state).map { .value(.parameters($0)) })
         }
         return items

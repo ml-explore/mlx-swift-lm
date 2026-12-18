@@ -123,4 +123,24 @@ struct OneJevTests {
             }
         }
     }
+
+    @Test func headerCacheDoesNotBlockWeightUpdates() async throws {
+        let base = try Qwen35ContinuationTests.makeModel(tied: true)
+        let tokenizer = SlotTokenizer()
+        let processor = Qwen3VLProcessor(
+            .init(qwen35VisionConfiguration: base.config.visionConfiguration), tokenizer: tokenizer)
+        let model = try OneJev(base, processor: processor, tokenizer: tokenizer)
+        eval(model)
+        // Snapshot the weights before the header cache exists.
+        let weights = model.parameters()
+        let container = DecisionModelContainer(model: model, tokenizer: tokenizer)
+            .decisionContainer(modelID: "tiny")
+        let cold = try await container.memory()
+        _ = try await container.predict(
+            state: "x", questions: ["team": .choice("Team?", options: ["a", "b", "c"])])
+        #expect(try await container.memory().model > cold.model)
+        // The retained header is memory, not a parameter: reloading weights after the
+        // first request (e.g. LoRA) must still validate.
+        try model.update(parameters: weights, verify: .all)
+    }
 }
