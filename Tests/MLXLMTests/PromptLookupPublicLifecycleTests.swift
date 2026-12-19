@@ -109,4 +109,48 @@ struct PromptLookupPublicLifecycleTests {
         // Some stops must fall inside an accepted block, or the rewind above is untested.
         #expect(stopsWithLookahead > 0)
     }
+
+    @Test func acceptsABatchOfOnePrompt() throws {
+        let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }
+        let parameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        let configuration = PromptLookupConfiguration(maxDraftTokens: 4)
+        func run(_ tokens: MLXArray) throws -> [Int] {
+            let model = PublicLookupModel()
+            var lookup = try PromptLookupTokenIterator(
+                input: LMInput(tokens: tokens), model: model,
+                cache: model.newCache(parameters: nil), parameters: parameters,
+                configuration: configuration)
+            return drain(&lookup)
+        }
+        // VLM processors prepare `[1, L]`; it must generate the same tokens as `[L]`.
+        #expect(try run(MLXArray(prompt).reshaped(1, -1)) == run(MLXArray(prompt)))
+    }
+
+    @Test func mediaInputFallsBackToOrdinaryDecoding() throws {
+        let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }
+        let model = PublicLookupModel()
+        var lookup = try PromptLookupTokenIterator(
+            input: LMInput(
+                text: .init(tokens: MLXArray(prompt).reshaped(1, -1)),
+                image: .init(pixels: MLXArray([Float(0)]))),
+            model: model, cache: model.newCache(parameters: nil),
+            parameters: GenerateParameters(maxTokens: 12, temperature: 0),
+            configuration: PromptLookupConfiguration(maxDraftTokens: 4))
+        let tokens = drain(&lookup)
+        #expect(tokens.count == 12)
+        #expect(lookup.fallbackTokenCount == 12)
+        #expect(lookup.speculativeDecodingTelemetry?.roundCount == 0)
+    }
+
+    @Test func rejectsEmptyAndBatchedPrompts() throws {
+        let model = PublicLookupModel()
+        for tokens in [MLXArray([Int]()), MLXArray([1, 2, 3, 4]).reshaped(2, 2)] {
+            #expect(throws: PromptLookupError.self) {
+                _ = try PromptLookupTokenIterator(
+                    input: LMInput(tokens: tokens), model: model,
+                    cache: model.newCache(parameters: nil),
+                    parameters: GenerateParameters(maxTokens: 4, temperature: 0))
+            }
+        }
+    }
 }

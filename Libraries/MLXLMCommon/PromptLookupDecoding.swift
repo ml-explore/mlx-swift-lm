@@ -132,6 +132,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
     /// - Parameters:
     ///   - input: Input still needing prefill, which can be a suffix of a cached prompt.
+    ///     Tokens may be `[L]` or `[1, L]`.
     ///   - model: Target language model.
     ///   - cache: Optional cache to continue.
     ///   - state: Positional state associated with the cache.
@@ -164,7 +165,12 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         checkpointsBeforeRemainder: Bool = false
     ) throws {
         try configuration.validate()
-        guard input.text.tokens.ndim == 1, input.text.tokens.size > 0 else {
+        // VLM processors prepare `[1, L]`; LLM processors prepare `[L]`. Both are one
+        // sequence. The model keeps the rank its processor produced.
+        let tokens = input.text.tokens
+        guard tokens.size > 0,
+            tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1)
+        else {
             throw PromptLookupError.invalidInput
         }
         self.configuration = configuration
