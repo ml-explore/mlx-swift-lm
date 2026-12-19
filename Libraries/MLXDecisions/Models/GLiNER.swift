@@ -172,7 +172,7 @@ enum GLiNERScores {
     }
 }
 
-private final class GLiNERLayer: Module {
+final class GLiNERLayer: Module {
     static let tileSize = 512
 
     @ModuleInfo var query: Linear
@@ -212,6 +212,7 @@ private final class GLiNERLayer: Module {
         let p2c = matmul(keys, q[0..., n...].transposed(0, 2, 1))
         let scale = 1 / sqrt(Float(64 * 3))
         var chunks = [MLXArray]()
+        var pending: MLXArray?
         // Bound the temporary per-head score matrices for long inputs.
         let step = max(1, Self.tileSize * Self.tileSize / n)
         for start in stride(from: 0, to: n, by: step) {
@@ -221,9 +222,15 @@ private final class GLiNERLayer: Module {
             let scaled = GLiNERScores.apply(
                 scores, c2p: c2p, p2c: p2c, positions: positions, range: range, scale: scale)
             let chunk = matmul(softmax(scaled, axis: -1, precise: true), v)
-            if step < n { eval(chunk) }
+            // Overlap graph construction with GPU execution, keeping two chunks in flight.
+            if step < n {
+                asyncEval(chunk)
+                if let pending { eval(pending) }
+                pending = chunk
+            }
             chunks.append(chunk)
         }
+        if let pending { eval(pending) }
         let context = concatenated(chunks, axis: 1).transposed(1, 0, 2).reshaped(n, 768)
         // Only marker rows reach the classifier after the last attention layer.
         let h: MLXArray
