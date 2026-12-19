@@ -237,7 +237,10 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
                 guard handleReasoningSegment(reasoning, emit: emit) else { return false }
             case .response(let response):
                 let outputs = toolCallProcessor.processChunkOutputs(response)
-                if outputs.contains(where: { if case .toolCall = $0 { return true }; return false }),
+                if outputs.contains(where: {
+                    if case .toolCall = $0 { return true }
+                    return false
+                }),
                     let held = releaseReasoningToolAttempt()
                 {
                     // A real parsed call supersedes the held rehearsal: it was
@@ -314,20 +317,24 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
         // Qwen-family checkpoints intermittently emit the plural closer
         // `</tool_calls>` for a `<tool_call>` frame; normalize the known
         // hallucinations so the lenient parse can complete.
-        var normalizedAttempt = attempt
+        var normalizedAttempt =
+            attempt
             .replacingOccurrences(of: "</tool_calls>", with: "</tool_call>")
         normalizedAttempt += dialect.closingStopStrings.joined()
         var promotionProcessor = ToolCallProcessor(
             format: dialect, tools: tools, toolCallPolicy: toolCallPolicy)
         var outputs = promotionProcessor.processChunkOutputs(normalizedAttempt)
-        if !outputs.contains(where: { if case .toolCall = $0 { return true }; return false }) {
+        if !outputs.contains(where: {
+            if case .toolCall = $0 { return true }
+            return false
+        }) {
             for frame in dialect.closingStopStrings {
                 outputs += promotionProcessor.processChunkOutputs(frame)
             }
             outputs += promotionProcessor.processEOSOutputs()
         }
         if let call = outputs.compactMap({ output -> ToolCall? in
-            if case let .toolCall(call) = output { return call }
+            if case .toolCall(let call) = output { return call }
             return nil
         }).first {
             return .toolCall(call)
