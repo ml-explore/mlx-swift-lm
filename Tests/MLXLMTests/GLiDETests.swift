@@ -15,24 +15,24 @@ struct GLiDETests {
         format_version: 1, max_len: 7999, trunc_head: 1024, temperature: 1,
         codes: ["A", "B", "C", "D"] + (4 ..< 255).map(String.init))
 
-    @Test func routingRequiresDecisionMetadata() throws {
+    @Test func routingRequiresDecisionMetadata() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try Data(#"{"model_type":"modernbert"}"#.utf8).write(
             to: dir.appendingPathComponent("config.json"))
         let factory = DecisionModelFactory.shared
-        #expect(try !factory.supports(dir))
+        #expect(try await !factory.supports(dir))
         let file = dir.appendingPathComponent("decision_config.json")
         try JSONEncoder().encode(config).write(to: file)
-        #expect(try factory.supports(dir))
+        #expect(try await factory.supports(dir))
         let data = try String(contentsOf: file, encoding: .utf8)
         try Data(data.replacingOccurrences(of: "last", with: "cls").utf8).write(to: file)
-        #expect(try !factory.supports(dir))
+        #expect(try await !factory.supports(dir))
         // A present but malformed sidecar is an error, not an unsupported model.
         try Data(#"{"format_version": 1,"#.utf8).write(to: file)
-        #expect {
-            try factory.supports(dir)
+        await #expect {
+            try await factory.supports(dir)
         } throws: { error in
             if case ModelFactoryError.configurationDecodingError(
                 "decision_config.json", _, _) = error

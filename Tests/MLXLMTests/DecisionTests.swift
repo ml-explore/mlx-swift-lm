@@ -739,34 +739,82 @@ struct DecisionModelFactoryTests {
         try JSONDecoder().decode(DecisionDescriptor.self, from: Data(json.utf8))
     }
 
-    @Test func descriptorRoutesD1Checkpoints() throws {
-        let cases: [(String, DecisionArchitecture?)] = [
-            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": "modeling_d1.D1Model"}}"#, .d1),
+    @Test func typeRegistryRoutesD1Checkpoints() async throws {
+        let cases: [(String, Bool)] = [
+            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": "modeling_d1.D1Model"}}"#, true),
             (
                 #"{"model_type": "lfm2-vl", "auto_map": {"AutoModel": "LiquidAI/d1-3B--modeling_d1.D1Model"}}"#,
-                .d1
+                true
             ),
-            (#"{"model_type": "lfm2_vl"}"#, nil),
-            (#"{"model_type": "lfm2_vl", "auto_map": null}"#, nil),
-            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoConfig": "x.D1Config"}}"#, nil),
-            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": "modeling.Lfm2VlModel"}}"#, nil),
-            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": ["m.D1Model", null]}}"#, nil),
-            (#"{"model_type": "lfm2", "auto_map": {"AutoModel": "modeling_d1.D1Model"}}"#, nil),
+            (#"{"model_type": "lfm2_vl"}"#, false),
+            (#"{"model_type": "lfm2_vl", "auto_map": null}"#, false),
+            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoConfig": "x.D1Config"}}"#, false),
+            (
+                #"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": "modeling.Lfm2VlModel"}}"#,
+                false
+            ),
+            (#"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": ["m.D1Model", null]}}"#, false),
+            (#"{"model_type": "lfm2", "auto_map": {"AutoModel": "modeling_d1.D1Model"}}"#, false),
             (
                 #"{"model_type": "d1_omni", "auto_map": {"AutoConfig": "configuration_d1.D1OmniConfig", "AutoModel": "modeling_d1.D1OmniModel"}}"#,
-                .d1Omni
+                true
             ),
             (
                 #"{"model_type": "lfm2_vl", "auto_map": {"AutoModel": "modeling_d1.D1OmniModel"}}"#,
-                nil
+                false
             ),
-            (#"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#, nil),
+            (#"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#, false),
         ]
-        for (json, expected) in cases {
-            #expect(try descriptor(json).architecture == expected, "\(json)")
+        for (json, supported) in cases {
+            let modelType = try descriptor(json).modelType
+            do {
+                _ = try await DecisionTypeRegistry.shared.createModel(
+                    configuration: Data(json.utf8), modelType: modelType)
+                #expect(supported, "\(json)")
+            } catch ModelFactoryError.unsupportedModelType(let type) {
+                #expect(!supported, "\(json)")
+                #expect(type == modelType)
+            }
         }
         #expect(throws: DecodingError.self) {
             try descriptor(#"{"auto_map": {"AutoModel": "modeling_d1.D1Model"}}"#)
+        }
+    }
+
+    @Test func factoryLoadsAModelTypeRegisteredByTheCaller() async throws {
+        let directory = try temporaryModelDirectory(
+            config: #"{"model_type": "tiny_decision"}"#,
+            weights: [
+                "linear.weight": MLXArray([0.5, 0.5, 0.5, 0.5] as [Float], [2, 2]),
+                "linear.bias": MLXArray([1, 2] as [Float]),
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let types = ModelTypeRegistry<DecisionModelLoader>()
+        await types.registerModelType("tiny_decision") { _ in
+            {
+                try await DecisionModelContext.load(configuration: $0, tokenizerLoader: $1) { _ in
+                    TinyDecisionModel(log: ModelLog())
+                }
+            }
+        }
+        let factory = DecisionModelFactory(typeRegistry: types)
+        #expect(try await factory.supports(directory))
+        #expect(try await DecisionModelFactory.shared.supports(directory) == false)
+
+        let context = try await factory.load(from: directory, using: RecordingTokenizerLoader())
+        #expect(context.modelID == ResolvedModelConfiguration(directory: directory).name)
+        #expect(!context.model.training)
+
+        let container = try await factory.loadContainer(
+            from: directory, using: RecordingTokenizerLoader())
+        #expect(container.modelID == context.modelID)
+        #expect(container.capabilities == TinyDecisionModel.capabilities)
+        let response = try await container.predict(state: "abc", questions: ["refund": refund])
+        #expect(response.inputTokens == 3)
+
+        await #expect(throws: DecisionError.self) {
+            _ = try await DecisionModelFactory.shared.loadContainer(
+                from: directory, using: RecordingTokenizerLoader())
         }
     }
 
@@ -827,7 +875,8 @@ struct DecisionModelFactoryTests {
         for (config, supported) in cases {
             let directory = try temporaryModelDirectory(config: config)
             defer { try? FileManager.default.removeItem(at: directory) }
-            #expect(try DecisionModelFactory.shared.supports(directory) == supported, "\(config)")
+            #expect(
+                try await DecisionModelFactory.shared.supports(directory) == supported, "\(config)")
             let loader = RecordingTokenizerLoader()
             do {
                 _ = try await DecisionModelFactory.shared.loadContainer(
@@ -842,11 +891,11 @@ struct DecisionModelFactoryTests {
         }
     }
 
-    @Test func supportsReportsAnUnreadableConfiguration() throws {
+    @Test func supportsReportsAnUnreadableConfiguration() async throws {
         let missing = FileManager.default.temporaryDirectory
             .appending(component: "decision-tests-missing-\(UUID().uuidString)")
-        #expect {
-            try DecisionModelFactory.shared.supports(missing)
+        await #expect {
+            try await DecisionModelFactory.shared.supports(missing)
         } throws: { error in
             if case ModelFactoryError.configurationFileError("config.json", _, _) = error {
                 return true
@@ -855,8 +904,8 @@ struct DecisionModelFactoryTests {
         }
         let malformed = try temporaryModelDirectory(config: #"{"auto_map": {}}"#)
         defer { try? FileManager.default.removeItem(at: malformed) }
-        #expect {
-            try DecisionModelFactory.shared.supports(malformed)
+        await #expect {
+            try await DecisionModelFactory.shared.supports(malformed)
         } throws: { error in
             if case ModelFactoryError.configurationDecodingError("config.json", _, _) = error {
                 return true
@@ -889,13 +938,15 @@ struct DecisionModelFactoryTests {
         let loader = RecordingTokenizerLoader()
         var configurations: [String] = []
 
-        let container = try await DecisionModelFactory.shared.loadDecisionModel(
-            resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/tiny",
-            using: loader
+        var resolved = ResolvedModelConfiguration(directory: directory)
+        resolved.name = "test/tiny"
+        let context = try await DecisionModelContext.load(
+            configuration: resolved, tokenizerLoader: loader
         ) { data in
             configurations.append(String(decoding: data, as: UTF8.self))
             return TinyDecisionModel(log: log)
         }
+        let container = DecisionModelFactory.shared._wrap(context)
 
         #expect(configurations == [#"{"model_type": "tiny_decision"}"#])
         #expect(await loader.directories == [directory])
@@ -914,9 +965,9 @@ struct DecisionModelFactoryTests {
         let directory = try temporaryModelDirectory(config: #"{"model_type": "tiny_decision"}"#)
         defer { try? FileManager.default.removeItem(at: directory) }
         do {
-            _ = try await DecisionModelFactory.shared.loadDecisionModel(
-                resolved: ResolvedModelConfiguration(directory: directory), modelID: "test/tiny",
-                using: RecordingTokenizerLoader()
+            _ = try await DecisionModelContext.load(
+                configuration: ResolvedModelConfiguration(directory: directory),
+                tokenizerLoader: RecordingTokenizerLoader()
             ) { data in
                 _ = try JSONDecoder().decode(Strict.self, from: data)
                 return TinyDecisionModel(log: ModelLog())
