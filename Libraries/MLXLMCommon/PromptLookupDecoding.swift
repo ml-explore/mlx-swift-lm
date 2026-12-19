@@ -160,7 +160,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         state: LMOutput.State? = nil, parameters: GenerateParameters,
         components: GenerationComponents = .init(),
         configuration: PromptLookupConfiguration = .init(), history: [Int]? = nil,
-        checkpointsAt checkpointPositions: [Int] = []
+        checkpointsAt checkpointPositions: [Int] = [],
+        checkpointsBeforeRemainder: Bool = false
     ) throws {
         try configuration.validate()
         guard input.text.tokens.ndim == 1, input.text.tokens.size > 0 else {
@@ -170,7 +171,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.draftLimit = configuration.maxDraftTokens
         let base = try TokenIterator(
             input: input, model: model, cacheStorage: cacheStorage, state: state,
-            parameters: parameters, components: components, checkpointsAt: checkpointPositions)
+            parameters: parameters, components: components, checkpointsAt: checkpointPositions,
+            checkpointsBeforeRemainder: checkpointsBeforeRemainder)
         self.base = base
         self.batchGreedy = parameters.temperature == 0 && base.processor == nil
 
@@ -523,17 +525,20 @@ func makeTokenIterator(
     input: LMInput, model: any LanguageModel, cacheStorage: KVCacheStorage,
     state: LMOutput.State? = nil, parameters: GenerateParameters,
     components: GenerationComponents = .init(), history: [Int]? = nil,
-    checkpointsAt checkpointPositions: [Int] = []
+    checkpointsAt checkpointPositions: [Int] = [],
+    checkpointsBeforeRemainder: Bool = false
 ) throws -> (iterator: any TokenIteratorProtocol, checkpoints: [PrefillCheckpoint]) {
     if let configuration = parameters.promptLookup {
         let iterator = try PromptLookupTokenIterator(
             input: input, model: model, cacheStorage: cacheStorage, state: state,
             parameters: parameters, components: components, configuration: configuration,
-            history: history, checkpointsAt: checkpointPositions)
+            history: history, checkpointsAt: checkpointPositions,
+            checkpointsBeforeRemainder: checkpointsBeforeRemainder)
         return (iterator, iterator.prefillCheckpoints)
     }
     let iterator = try TokenIterator(
         input: input, model: model, cacheStorage: cacheStorage, state: state,
-        parameters: parameters, components: components, checkpointsAt: checkpointPositions)
+        parameters: parameters, components: components, checkpointsAt: checkpointPositions,
+        checkpointsBeforeRemainder: checkpointsBeforeRemainder)
     return (iterator, iterator.prefillCheckpoints)
 }
