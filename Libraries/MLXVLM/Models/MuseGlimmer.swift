@@ -151,6 +151,11 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
     public let positionEmbeddingHeight: Int
     public let positionEmbeddingWidth: Int
     public let layerNormEps: Float
+
+    /// Whether the position table is sampled in row-major `(height, width)` order (1.5) or in
+    /// the transposed `(width, height)` order that 1.0 was trained with.
+    public let useIJPositionEncoding: Bool
+
     public var ropeTheta: Float { ropeParameters?["rope_theta"]?.asFloat() ?? 10_000.0 }
 
     public let ropeParameters: [String: StringOrNumber]?
@@ -170,6 +175,7 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         case positionEmbeddingHeight = "pos_emb_height"
         case positionEmbeddingWidth = "pos_emb_width"
         case layerNormEps = "layer_norm_eps"
+        case useIJPositionEncoding = "use_ij_pos_encoding"
         case layerTypes = "layer_types"
         case ropeParameters = "rope_parameters"
     }
@@ -195,6 +201,8 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .positionEmbeddingWidth) ?? 32
         self.layerNormEps =
             try container.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-5
+        self.useIJPositionEncoding =
+            try container.decodeIfPresent(Bool.self, forKey: .useIJPositionEncoding) ?? false
 
         self.ropeParameters =
             try container.decodeIfPresent(
@@ -756,9 +764,14 @@ func museFusedSDPA(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, scale: Float) ->
 ///
 /// `lookup` performs the table gather, so the caller can hand in an `Embedding`
 /// module (the model) or index a raw array (the tests).
+///
+/// `ijOrder` selects the row-major `(height, width)` sampling of Muse Glimmer 1.5.
+/// Without it the table is sampled on the transposed grid, as the reference does for 1.0
+/// with `grid_thw[:, [0, 2, 1]]`. Square grids are the same either way.
 func museInterpolatedPositionEmbeddings(
-    grid: [THW], side: Int, lookup: (MLXArray) -> MLXArray
+    grid: [THW], side: Int, ijOrder: Bool, lookup: (MLXArray) -> MLXArray
 ) -> MLXArray {
+    let grid = ijOrder ? grid : grid.map { THW($0.t, $0.w, $0.h) }
     let total = grid.reduce(0) { $0 + $1.product }
     var indices = [Int32](repeating: 0, count: 4 * total)
     var weights = [Float](repeating: 0, count: 4 * total)
@@ -866,6 +879,7 @@ private class MuseGlimmerPatchEmbedder: Module {
     @ModuleInfo(key: "position_embedding_table") var positionEmbeddingTable: Embedding
 
     let side: Int
+    let usesIJPositionEncoding: Bool
 
     init(_ config: MuseGlimmerVisionConfiguration) {
         let patchDim = config.patchTemporal * 3 * config.patchSize * config.patchSize
@@ -874,12 +888,15 @@ private class MuseGlimmerPatchEmbedder: Module {
             embeddingCount: config.positionEmbeddingHeight * config.positionEmbeddingWidth,
             dimensions: config.hiddenSize)
         self.side = config.positionEmbeddingHeight
+        self.usesIJPositionEncoding = config.useIJPositionEncoding
         super.init()
     }
 
     func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
         let embeddings = patchEmbedding(pixelValues)
-        let positions = museInterpolatedPositionEmbeddings(grid: grid, side: side) {
+        let positions = museInterpolatedPositionEmbeddings(
+            grid: grid, side: side, ijOrder: usesIJPositionEncoding
+        ) {
             positionEmbeddingTable($0)
         }.asType(embeddings.dtype)
         return embeddings + positions
@@ -1248,6 +1265,14 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
         languageModel(inputs, cache: cache).logits
+    }
+
+    /// Renames the tensors, then reads Meta's packed INT4 layout when the checkpoint uses it.
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try MuseGlimmerPackedCheckpoint.convert(checkpoint)
     }
 
     /// Key renaming only — a byte-for-byte port of `muse_glimmer.Model.sanitize`.

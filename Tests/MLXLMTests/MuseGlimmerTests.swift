@@ -144,6 +144,15 @@ struct MuseGlimmerConfigurationTests {
             ])
         #expect(config.layerRopeTheta == [0, 123.0, 123.0, 0])
     }
+
+    @Test("1.0 samples position embeddings transposed, 1.5 declares row-major order")
+    func positionEncodingOrder() throws {
+        #expect(try !Self.decode(Self.derivedJSON).visionConfiguration.useIJPositionEncoding)
+        let json = """
+            { "text_config": {}, "vision_config": { "use_ij_pos_encoding": true } }
+            """
+        #expect(try Self.decode(json).visionConfiguration.useIJPositionEncoding)
+    }
 }
 
 @Suite("MuseGlimmer vision index math")
@@ -564,27 +573,35 @@ struct MuseGlimmerVisionIndexTests {
     }
 
     /// Bilinear gather over the learned 32x32 table, including the half-pixel
-    /// convention and the validity masks that zero out-of-range corners.
-    @Test("interpolated position embeddings match the reference")
-    func positionEmbeddings() {
+    /// convention and the validity masks that zero out-of-range corners. The
+    /// grid is not square, so the 1.0 transposed order and the 1.5 row-major
+    /// order differ; both values come from `transformers`'
+    /// `get_vision_interpolation_indices_and_weights`.
+    @Test("interpolated position embeddings match the reference", arguments: [true, false])
+    func positionEmbeddings(ijOrder: Bool) {
         let side = 32
-        do {
-            let table =
-                (MLXArray(0 ..< Int32(4096)).asType(.float32)
-                / 1000.0).reshaped(side * side, 4)
-            let value = museInterpolatedPositionEmbeddings(
-                grid: [THW(1, 2, 3)], side: side
-            ) { table[$0] }
-            let expected: [Float] = [
+        let table =
+            (MLXArray(0 ..< Int32(4096)).asType(.float32)
+            / 1000.0).reshaped(side * side, 4)
+        let value = museInterpolatedPositionEmbeddings(
+            grid: [THW(1, 2, 3)], side: side, ijOrder: ijOrder
+        ) { table[$0] }
+        let expected: [Float] =
+            ijOrder
+            ? [
                 0.979333401, 0.980333328, 0.981333375, 0.982333362, 1.02200007, 1.023, 1.02400005,
                 1.02499998, 1.06466663, 1.06566668, 1.0666666, 1.06766677, 3.02733326, 3.02833319,
                 3.02933335, 3.03033352, 3.06999993, 3.07099986, 3.07200003, 3.07299995, 3.11266685,
                 3.11366677, 3.11466646, 3.11566687,
             ]
-            let actual = value.reshaped(-1).asArray(Float.self)
-            #expect(actual.count == expected.count)
-            for (a, e) in zip(actual, expected) { #expect(abs(a - e) < 1e-5) }
-        }
+            : [
+                0.6486666, 0.64966667, 0.6506667, 0.65166664, 0.71266663, 0.7136666, 0.7146666,
+                0.71566665, 2.014, 2.015, 2.016, 2.017, 2.078, 2.079, 2.08, 2.081, 3.379333,
+                3.3803334, 3.3813334, 3.3823333, 3.4433331, 3.4443336, 3.4453332, 3.4463332,
+            ]
+        let actual = value.reshaped(-1).asArray(Float.self)
+        #expect(actual.count == expected.count)
+        for (a, e) in zip(actual, expected) { #expect(abs(a - e) < 1e-5) }
     }
 }
 
@@ -1186,6 +1203,224 @@ private struct MuseGlimmerStubTokenizer: Tokenizer {
     ) throws -> [Int] { [1, 2, 3, 4] }
 }
 
+@Suite("MuseGlimmer packed INT4 checkpoint")
+struct MuseGlimmerPackedCheckpointTests {
+
+    /// Codes low nibble first, as `packed_quant_config.json` declares.
+    private static func packed(_ codes: [UInt8], rows: Int) -> MLXArray {
+        let bytes = stride(from: 0, to: codes.count, by: 2).map { codes[$0] | codes[$0 + 1] << 4 }
+        return MLXArray(bytes, [rows, codes.count / rows / 2])
+    }
+
+    /// Dequantized in `float32` from the stored scales and biases, as the quantized
+    /// matmul kernels compute.
+    private static func dequantize(_ checkpoint: ModelCheckpoint, _ module: String) throws
+        -> MLXArray
+    {
+        let quantization = try #require(
+            checkpoint.perLayerQuantization?.quantization(layer: module))
+        return dequantized(
+            try #require(checkpoint.weights["\(module).weight"]),
+            scales: try #require(checkpoint.weights["\(module).scales"]).asType(.float32),
+            biases: checkpoint.weights["\(module).biases"]?.asType(.float32),
+            groupSize: quantization.groupSize, bits: quantization.bits)
+    }
+
+    @Test("a group of 256 becomes two groups of 128 over the same codes")
+    func trainedGroupsSplitExactly() throws {
+        let (rows, columns) = (2, 512)
+        let codes = (0 ..< rows * columns).map { UInt8(($0 * 7 + $0 / 5) % 16) }
+        let scale: [Float] = [0.5, 0.25, 2, 1]
+        let offset: [Float] = [-8, -3, 0, -15]
+        let source = ModelCheckpoint(weights: [
+            "m.weight_packed": Self.packed(codes, rows: rows),
+            "m.weight_scale": MLXArray(scale, [rows, 2]).asType(.float16),
+            "m.weight_offset": MLXArray(offset, [rows, 2]).asType(.float16),
+        ])
+
+        let checkpoint = try MuseGlimmerPackedCheckpoint.convert(source)
+
+        let quantization = try #require(checkpoint.perLayerQuantization?.quantization(layer: "m"))
+        #expect(quantization.groupSize == 128 && quantization.bits == 4)
+        #expect(Set(checkpoint.weights.keys) == ["m.weight", "m.scales", "m.biases"])
+        let weight = try #require(checkpoint.weights["m.weight"])
+        #expect(weight.dtype == .uint32)
+        #expect(
+            arrayEqual(weight.view(dtype: .uint8), Self.packed(codes, rows: rows)).item(Bool.self))
+        let expected = (0 ..< rows * columns).map { index in
+            let group = index / 256
+            return (Float(codes[index]) + offset[group]) * scale[group]
+        }
+        #expect(try Self.dequantize(checkpoint, "m").asArray(Float.self) == expected)
+    }
+
+    @Test("vision INT4 and INT8 layouts keep their groups of 32 and their values")
+    func visionLayoutsDequantizeExactly() throws {
+        let (rows, columns) = (2, 64)
+        let codes = (0 ..< rows * columns).map { UInt8(($0 * 3 + $0 / 7) % 16) }
+        let signed = (0 ..< rows * columns).map { Int8(($0 * 37 % 255) - 127) }
+        let scale: [Float] = [0.5, 0.25, 2, 1]
+        let minimum: [Float] = [-4, -1.5, 0, -8]
+        let source = ModelCheckpoint(weights: [
+            "int4.weight_packed": Self.packed(codes, rows: rows),
+            "int4.weight_scale": MLXArray(scale, [rows, 2]).asType(.float16),
+            "int4.weight_min": MLXArray(minimum, [rows, 2]).asType(.float16),
+            "int8.weight": MLXArray(signed, [rows, columns]),
+            "int8.weight_scale": MLXArray(scale, [rows, 2]).asType(.float16),
+        ])
+
+        let checkpoint = try MuseGlimmerPackedCheckpoint.convert(source)
+
+        for (module, bits) in [("int4", 4), ("int8", 8)] {
+            let quantization = try #require(
+                checkpoint.perLayerQuantization?.quantization(layer: module))
+            #expect(quantization.groupSize == 32 && quantization.bits == bits)
+        }
+        let group = { (index: Int) in index / 32 }
+        #expect(
+            try Self.dequantize(checkpoint, "int4").asArray(Float.self)
+                == (0 ..< rows * columns).map {
+                    Float(codes[$0]) * scale[group($0)] + minimum[group($0)]
+                })
+        #expect(
+            try Self.dequantize(checkpoint, "int8").asArray(Float.self)
+                == (0 ..< rows * columns).map { Float(signed[$0]) * scale[group($0)] })
+    }
+
+    /// `1 + 3 * 2^-10` is a `float16` scale that `bfloat16` rounds to 1, the worst case
+    /// for a near-full code. Kept as is, the bias would carry `13 * Δscale`. The two nibbles
+    /// of each byte differ, so the mean must read both.
+    @Test("the bias absorbs the bfloat16 scale rounding at the group's mean code")
+    func scaleRoundingIsAbsorbed() throws {
+        let columns = 256
+        let codes = (0 ..< columns).map { UInt8($0 % 2 == 0 ? 14 : 12) }
+        let scale: Float = 1 + 3.0 / 1024
+        let source = ModelCheckpoint(weights: [
+            "m.weight_packed": Self.packed(codes, rows: 1),
+            "m.weight_scale": MLXArray([scale], [1, 1]).asType(.float16),
+            "m.weight_offset": MLXArray([Float(0)], [1, 1]).asType(.float16),
+        ])
+
+        let weights = try Self.dequantize(MuseGlimmerPackedCheckpoint.convert(source), "m")
+
+        let error = abs(weights - MLXArray(codes.map { Float($0) * scale })).max()
+        #expect(error.item(Float.self) < 0.004 * scale)
+    }
+
+    /// The tiny model with every eligible matrix in a packed layout: the language model in
+    /// the trained one and the vision bridge in the INT4 and INT8 ones, all with
+    /// `transformers` names. Returns it next to a checkpoint of the same weights in
+    /// `bfloat16`, the dtype the quantized layers compute in.
+    ///
+    /// The other weights come from fixed random keys. Both models round the image features
+    /// to `bfloat16`, so weights drawn afresh on each run would now and then put a feature
+    /// on a rounding boundary and the two models one ulp apart.
+    private static func writeCheckpoints() throws -> (packed: URL, reference: URL) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseGlimmerPacked-\(UUID().uuidString)")
+        let urls = (root.appendingPathComponent("packed"), root.appendingPathComponent("float"))
+        for url in [urls.0, urls.1] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+
+        var packed = [String: MLXArray]()
+        var reference = [String: MLXArray]()
+        let parameters = try MuseGlimmerForwardTests.model().parameters().flattened()
+            .sorted { $0.0 < $1.0 }
+        for (index, (key, initial)) in parameters.enumerated() {
+            let value = uniform(
+                -0.1 ..< 0.1, initial.shape, key: MLXRandom.key(UInt64(index)))
+            let name =
+                key.hasPrefix("language_model.model.")
+                ? "model.language_model." + key.dropFirst("language_model.model.".count)
+                : key.hasPrefix("language_model.")
+                    ? String(key.dropFirst("language_model.".count)) : "model." + key
+            let (rows, columns) = (value.dim(0), value.dim(-1))
+            guard key.hasSuffix(".weight"), value.ndim == 2, columns % 32 == 0 else {
+                packed[name] = value
+                reference[name] = value
+                continue
+            }
+            let module = String(name.dropLast(".weight".count))
+            let groups = columns / 32
+            let codes = (0 ..< rows * columns).map { UInt8(($0 * 5 + $0 / 3) % 16) }
+            let q = MLXArray(codes.map { Float($0) }, [rows, groups, 32])
+
+            let dequantized: MLXArray
+            if !module.hasPrefix("model.vision") {
+                let scale = MLXArray(Array(repeating: Float(1) / 64, count: rows * groups))
+                    .reshaped(rows, groups)
+                let offset = MLXArray(Array(repeating: Float(-7.5), count: rows * groups))
+                    .reshaped(rows, groups)
+                packed["\(module).weight_packed"] = Self.packed(codes, rows: rows)
+                packed["\(module).weight_scale"] = scale.asType(.float16)
+                packed["\(module).weight_offset"] = offset.asType(.float16)
+                dequantized = (q + offset[.ellipsis, .newAxis]) * scale[.ellipsis, .newAxis]
+            } else if module.hasSuffix("fc1") {
+                let scale = MLXArray.full([rows, groups], values: MLXArray(Float(1) / 128))
+                let minimum = MLXArray.full([rows, groups], values: MLXArray(Float(-0.125)))
+                packed["\(module).weight_packed"] = Self.packed(codes, rows: rows)
+                packed["\(module).weight_scale"] = scale.asType(.float16)
+                packed["\(module).weight_min"] = minimum.asType(.float16)
+                dequantized = q * scale[.ellipsis, .newAxis] + minimum[.ellipsis, .newAxis]
+            } else {
+                let signed = (q * 16 - 120).asType(.int8)
+                let scale = MLXArray.full([rows, groups], values: MLXArray(Float(1) / 512))
+                packed["\(module).weight"] = signed.reshaped(rows, columns)
+                packed["\(module).weight_scale"] = scale.asType(.float16)
+                dequantized = signed.asType(.float32) * scale[.ellipsis, .newAxis]
+            }
+            reference[name] = dequantized.reshaped(rows, columns).asType(.bfloat16)
+        }
+        try save(arrays: packed, url: urls.0.appendingPathComponent("model.safetensors"))
+        try save(arrays: reference, url: urls.1.appendingPathComponent("model.safetensors"))
+        return urls
+    }
+
+    private static func logits(_ model: MuseGlimmer, image: Bool) throws -> MLXArray {
+        let input =
+            image
+            ? LMInput(
+                text: .init(tokens: MLXArray([1, 2, 7, 3] as [Int32]).expandedDimensions(axis: 0)),
+                image: .init(
+                    pixels: MLXArray(0 ..< Int32(4 * 1176)).reshaped(4, 1176).asType(.float32)
+                        / 4704,
+                    frames: [THW(1, 2, 2)]))
+            : LMInput(
+                text: .init(tokens: MLXArray([1, 2, 5, 3] as [Int32]).expandedDimensions(axis: 0)))
+        guard
+            case .logits(let output) = try model.prepare(
+                input, cache: try model.newCache(parameters: nil), state: nil,
+                prefill: PrefillParameters())
+        else { throw VLMError.processing("expected logits") }
+        return output.logits
+    }
+
+    @Test(
+        "a packed checkpoint loads as quantized layers that match its dequantized weights",
+        arguments: [ComponentLoading.immediate, .onFirstUse])
+    func loadsIntoTheModel(loading: ComponentLoading) throws {
+        let (packedURL, referenceURL) = try Self.writeCheckpoints()
+        defer { try? FileManager.default.removeItem(at: packedURL.deletingLastPathComponent()) }
+        let model = try MuseGlimmerForwardTests.model()
+        try loadWeights(modelDirectory: packedURL, model: model, componentLoading: loading)
+        let reference = try MuseGlimmerForwardTests.model()
+        try loadWeights(
+            modelDirectory: referenceURL, model: reference, componentLoading: .immediate)
+
+        let names = Set(model.parameters().flattened().map(\.0))
+        #expect(names.contains("language_model.model.embed_tokens.scales"))
+        #expect(names.contains("language_model.lm_head.biases"))
+        for image in [false, true] {
+            #expect(
+                allClose(
+                    try Self.logits(model, image: image), try Self.logits(reference, image: image),
+                    atol: 1e-4
+                ).item(Bool.self))
+        }
+    }
+}
+
 @Suite("MuseGlimmer agentic protocol")
 struct MuseGlimmerAgenticProtocolTests {
     private static let tools: [[String: any Sendable]] = [
@@ -1387,6 +1622,52 @@ struct MuseGlimmerAgenticProtocolTests {
             }
         }
         #expect(answer == [.response("sunny")])
+    }
+
+    /// Muse Glimmer 1.5 tells the user what it is about to do in a `to=commentary`
+    /// frame before it calls a tool.
+    @Test("an Onyx commentary frame is visible text, not a call to a tool named commentary")
+    func commentaryFrame() throws {
+        let tokenizer = OnyxTestTokenizer()
+        var decoder = try #require(
+            ToolCallFormat.atem.makeProtocolTokenStreamDecoder(
+                tokenizer: tokenizer, tools: Self.tools, stopStrings: []))
+        let payload = """
+            <atem:function_calls><atem:invoke name="weather.get"><atem:parameter name="days">3</atem:parameter></atem:invoke></atem:function_calls>
+            """
+        let tokens = [
+            tokenizer.id(" to=self"), tokenizer.message, tokenizer.id("plan"), tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("Checking the forecast."), tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
+            tokenizer.id(payload), tokenizer.eot,
+        ]
+        var events: [TokenStreamEvent] = []
+        for token in tokens {
+            _ = decoder.push(token) {
+                events.append($0)
+                return true
+            }
+        }
+        _ = decoder.finish {
+            events.append($0)
+            return true
+        }
+
+        #expect(events.contains(.reasoning("plan")))
+        #expect(events.contains(.response("Checking the forecast.")))
+        let calls = events.compactMap { event -> ToolCall? in
+            if case .toolCall(let call) = event { return call }
+            return nil
+        }
+        #expect(calls.map(\.function.name) == ["weather.get"])
+        #expect(
+            !events.contains {
+                switch $0 {
+                case .rejectedToolCall, .protocolError: true
+                default: false
+                }
+            })
     }
 
     @Test("the Onyx decoder can end for steering only after private or visible text")
@@ -1767,6 +2048,37 @@ struct MuseGlimmerOnyxCacheTests {
         }
         #expect(suffixStart == 10)
         #expect(represented == live + Array(prompt[10...]))
+    }
+
+    @Test("a commentary frame before the call is not a tool commit")
+    func commentaryBeforeCallLiveCacheSplice() throws {
+        let tokenizer = OnyxTestTokenizer()
+        let rule = try #require(OnyxToolRestartRule(tokenizer: tokenizer))
+        let prompt = [
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("Checking the forecast."), tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
+            tokenizer.id("call"), tokenizer.eot,
+            tokenizer.start, tokenizer.id("tool weather.get"), tokenizer.message,
+            tokenizer.id("sunny"), tokenizer.eot,
+        ]
+        let live = [1, 2, tokenizer.id("private plan"), tokenizer.eot]
+        let turn = PromptCacheTurn(
+            promptTokens: prompt,
+            isToolResultContinuation: true,
+            structuredToolCallCount: 1)
+        let cache = PromptCacheState(
+            cachedTokens: live,
+            processedTokenCount: live.count,
+            mainCacheIsAligned: true,
+            maxTrimCount: live.count)
+
+        let decision = try #require(rule.reuse(turn: turn, cache: cache))
+        guard case .appendSuffix(let suffixStart, _) = decision else {
+            Issue.record("expected a suffix splice after the tool frame")
+            return
+        }
+        #expect(suffixStart == 10)
     }
 
     @Test("refuses ambiguous or non-committed Onyx restarts")

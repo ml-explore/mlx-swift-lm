@@ -1,10 +1,22 @@
 // Copyright © 2026 Apple Inc.
 
-private enum OnyxRecipient: Equatable {
+/// The recipient named by an Onyx frame header's `to=` field.
+enum OnyxRecipient: Equatable {
     case reasoning
+    /// Text for the user: the answer (`user`), or an update before or between tool calls
+    /// (`commentary`, Muse Glimmer 1.5).
     case user
     case tool(String)
     case unknown
+
+    init(_ name: some StringProtocol) {
+        switch name {
+        case "self": self = .reasoning
+        case "user", "commentary": self = .user
+        case "": self = .unknown
+        default: self = .tool(String(name))
+        }
+    }
 }
 
 private struct OnyxHeader: Equatable {
@@ -149,13 +161,7 @@ private struct OnyxFrameParser {
         guard let recipientField = fields.dropFirst().first(where: { $0.hasPrefix("to=") }) else {
             return OnyxHeader(recipient: .user)
         }
-        let recipient = String(recipientField.dropFirst(3))
-        switch recipient {
-        case "self": return OnyxHeader(recipient: .reasoning)
-        case "user": return OnyxHeader(recipient: .user)
-        case "": return OnyxHeader(recipient: .unknown)
-        default: return OnyxHeader(recipient: .tool(recipient))
-        }
+        return OnyxHeader(recipient: OnyxRecipient(recipientField.dropFirst(3)))
     }
 }
 
