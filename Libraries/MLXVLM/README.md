@@ -668,6 +668,7 @@ Text defaults to greedy sampling with no repetition penalty, matching the checkp
 Audio defaults to temperature `0.4` and repetition penalty `1.2`. The optional seed
 controls codebook reveal order and sampling. Cancellation throws `CancellationError`;
 each response has independent language and codec caches.
+`LFM3OmniSession` rejects nonempty tool declarations; use `ChatSession` for tool calls.
 The container serializes text and speech requests. Speech and media components load
 off the Swift concurrency pool; `await container.evict([.speech, .vision, .audio])`
 releases their cached modules, and their next use reloads them.

@@ -124,6 +124,51 @@ final class LFM3OmniTests: XCTestCase {
         XCTAssertFalse(codec.parameters().flattened().contains { $0.0 == "quantizer.levels" })
     }
 
+    func testSynthesisMatchesOverlapAddForShortAndLongInputs() throws {
+        for (windowSize, hopSize) in [(16, 4), (16, 6), (12, 4)] {
+            let config = LiquidCodecConfiguration(
+                hiddenSize: 16, channels: 4, fftSize: windowSize, hopSize: hopSize,
+                windowSize: windowSize, frameStack: 4, quantizerSize: 8, levels: [2, 3],
+                codebooks: 2, decoderWindow: 4, sampleRate: 24000)
+            let synthesis = LiquidCodecSynthesis(config)
+            for count in [1, 2, 7, 257, 4097] {
+                let shape = [2, count, windowSize / 2 + 1]
+                let real = sin(MLXArray(0 ..< shape.reduce(1, *)).asType(.float32) * 0.13)
+                    .reshaped(shape)
+                let spectrum =
+                    real.asType(.complex64) * MLXArray(real: Float(1), imaginary: Float(0.5))
+                let frames = (irfft(spectrum, n: windowSize) * synthesis.window).asArray(Float.self)
+                let window = synthesis.window.asArray(Float.self)
+                let size = (count - 1) * hopSize + windowSize
+                var expectedAudio = [Float](repeating: 0, count: 2 * size)
+                var expectedEnvelope = [Float](repeating: 0, count: size)
+                for frame in 0 ..< count {
+                    for index in 0 ..< windowSize {
+                        let offset = frame * hopSize + index
+                        expectedEnvelope[offset] += window[index] * window[index]
+                        for batch in 0 ..< 2 {
+                            expectedAudio[batch * size + offset] +=
+                                frames[(batch * count + frame) * windowSize + index]
+                        }
+                    }
+                }
+                let (audio, envelope) = synthesis(spectrum)
+                XCTAssertEqual(audio.shape, [2, size])
+                XCTAssertEqual(envelope.shape, [size])
+                XCTAssertTrue(
+                    allClose(
+                        audio, MLXArray(expectedAudio).reshaped(2, size),
+                        rtol: 1e-5, atol: 1e-6
+                    ).item(Bool.self))
+                XCTAssertTrue(
+                    allClose(
+                        envelope, MLXArray(expectedEnvelope),
+                        rtol: 1e-5, atol: 1e-6
+                    ).item(Bool.self))
+            }
+        }
+    }
+
     func testCodecInvalidatesStateAfterNonFiniteOutput() throws {
         let codec = try LiquidCodec(codecConfig())
         try initialize(codec)

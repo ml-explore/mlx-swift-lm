@@ -159,7 +159,7 @@ private final class LiquidCodecQuantizer: Module {
     }
 }
 
-private final class LiquidCodecSynthesis: Module {
+final class LiquidCodecSynthesis: Module {
     @ParameterInfo var window: MLXArray
     let config: LiquidCodecConfiguration
 
@@ -171,31 +171,47 @@ private final class LiquidCodecSynthesis: Module {
             })
     }
 
-    func callAsFunction(_ spectrum: MLXArray) -> (MLXArray, MLXArray) {
-        let frames = irfft(spectrum, n: config.fftSize) * window.asType(.float32)
-        let count = spectrum.dim(1)
-        let size = (count - 1) * config.hopSize + config.windowSize
-        let audio = MLXArray.zeros([spectrum.dim(0), size])
-        let envelope = MLXArray.zeros([size])
-        for index in 0 ..< count {
-            let range = index * config.hopSize ..< index * config.hopSize + config.windowSize
-            audio[0..., range] = audio[0..., range] + frames[0..., index, 0...]
-            envelope[range] = envelope[range] + window.asType(.float32) * window.asType(.float32)
+    private func overlapAdd(_ frames: MLXArray) -> MLXArray {
+        let batch = frames.dim(0)
+        let count = frames.dim(1)
+        let width = frames.dim(2)
+        let hop = config.hopSize
+        let blocks = (width + hop - 1) / hop
+        let outputSize = (count - 1) * hop + width
+        var x = frames
+        if blocks * hop > width {
+            x = padded(x, widths: [0, 0, [0, blocks * hop - width]])
         }
-        return (audio, envelope)
+        x = x.reshaped(batch, count, blocks, hop).transposed(0, 2, 1, 3)
+        let alignedCount = count + blocks - 1
+        // The reshape shifts block j by j frames before summing the overlaps.
+        x = padded(x, widths: [0, 0, [0, blocks], 0])
+            .reshaped(batch, blocks * (count + blocks), hop)[0..., ..<(blocks * alignedCount), 0...]
+            .reshaped(batch, blocks, alignedCount, hop)
+        return x.sum(axis: 1).reshaped(batch, alignedCount * hop)[0..., ..<outputSize]
     }
+
+    func callAsFunction(_ spectrum: MLXArray) -> (MLXArray, MLXArray) {
+        let w = window.asType(.float32)
+        let frames = irfft(spectrum, n: config.fftSize) * w
+        let squaredWindow = broadcast(
+            (w * w).reshaped(1, 1, config.windowSize),
+            to: [1, spectrum.dim(1), config.windowSize])
+        return (overlapAdd(frames), overlapAdd(squaredWindow).squeezed(axis: 0))
+    }
+
 }
 
 private final class LiquidCodecDecoder: Module {
     let lfm: LFM3EmbeddingModelInner
-    let lin: Linear
+    @ModuleInfo var lin: Linear
     let istft: LiquidCodecSynthesis
     let config: LiquidCodecConfiguration
 
     init(_ c: LiquidCodecConfiguration) throws {
         config = c
         lfm = LFM3EmbeddingModelInner(try c.backbone(window: c.decoderWindow))
-        lin = Linear(c.hiddenSize, 2 * (c.fftSize / 2 + 1))
+        _lin.wrappedValue = Linear(c.hiddenSize, 2 * (c.fftSize / 2 + 1))
         istft = LiquidCodecSynthesis(c)
     }
 

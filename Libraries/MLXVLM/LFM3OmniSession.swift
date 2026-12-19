@@ -120,6 +120,10 @@ public final class LFM3OmniSession: Sendable {
         generateParameters: GenerateParameters = .init(),
         onEvent: @escaping @Sendable (LFM3OmniEvent) -> Void = { _ in }
     ) async throws -> LFM3OmniResponse {
+        guard input.tools?.isEmpty != false else {
+            throw VLMError.processing(
+                "LFM3OmniSession does not support tools; use ChatSession for tool calls")
+        }
         return try await container.perform(nonSendable: input) { context, input in
             try Task.checkCancellation()
             let model = try Self.omniModel(context)

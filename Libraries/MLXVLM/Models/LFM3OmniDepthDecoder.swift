@@ -21,11 +21,11 @@ private final class LFM3OmniCodebookNorm: Module {
 }
 
 private final class LFM3OmniCodebook: Module {
-    let embedding: Embedding
+    @ModuleInfo var embedding: Embedding
     @ModuleInfo(key: "embedding_norm") var norm: LFM3OmniCodebookNorm
 
     init(_ config: LFM3OmniConfiguration) {
-        embedding = Embedding(
+        _embedding.wrappedValue = Embedding(
             embeddingCount: config.codebookSize, dimensions: config.depth.hiddenSize)
         _norm.wrappedValue = LFM3OmniCodebookNorm(
             dimensions: config.depth.hiddenSize, epsilon: config.depth.normEps)
@@ -63,6 +63,11 @@ final class LFM3OmniDepthDecoder: Module {
             masked.dtype == .bool,
             all((codes .>= 0) .&& (codes .< config.codebookSize)).item(Bool.self)
         else { throw VLMError.processing("Invalid LFM3-Omni depth decoder inputs") }
+        return logits(hidden: hidden, codes: codes, masked: masked)
+    }
+
+    // Generation constructs valid codebook indices locally.
+    func logits(hidden: MLXArray, codes: MLXArray, masked: MLXArray) -> MLXArray {
         let embedded = stacked(
             codebookEmbeddings.enumerated().map { index, codebook in
                 codebook.embedding(codes[0..., index])

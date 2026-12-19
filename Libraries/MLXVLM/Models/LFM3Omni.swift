@@ -129,6 +129,11 @@ final class LFM3Omni: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel
             codes.dtype == .int32 || codes.dtype == .int64,
             all((codes .>= 0) .&& (codes .< config.codebookSize)).item(Bool.self)
         else { throw VLMError.processing("Invalid LFM3-Omni speech codebook indices") }
+        return try embedCodebooks(codes)
+    }
+
+    // Generated codes are bounded by the sampler; external history uses codebookEmbeddings.
+    func embedCodebooks(_ codes: MLXArray) throws -> MLXArray {
         let offsets = MLXArray(0 ..< config.codebooks) * config.codebookSize
         return try speech().embedding(codes + offsets).sum(axis: 1)
     }

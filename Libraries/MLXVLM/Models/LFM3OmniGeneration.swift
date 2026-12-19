@@ -59,38 +59,38 @@ struct LFM3OmniGenerationResult {
     let stopReason: GenerateStopReason
 }
 
-private func penalized(_ logits: MLXArray, history: [Int], penalty: Float) -> MLXArray {
+private func penalized(_ logits: MLXArray, history: MLXArray?, penalty: Float) -> MLXArray {
     let scores = logits.asType(.float32)
-    if penalty != 1, !history.isEmpty {
-        let indices = MLXArray(Array(Set(history)).sorted())
-        let seen = scores[indices]
-        scores[indices] = MLX.where(seen .< 0, seen * penalty, seen / penalty)
-    }
-    return scores
+    guard penalty != 1, let history, history.size > 0 else { return scores }
+    let seen = MLXArray.zeros(scores.shape, dtype: .bool)
+    seen[history] = MLXArray(true)
+    return MLX.where(seen, MLX.where(scores .< 0, scores * penalty, scores / penalty), scores)
 }
 
 extension LFM3OmniDepthDecoder {
     func sampleFrame(
         hidden: MLXArray, sampler: any LogitSampler, order: MLXArray,
-        history: [[Int]], penalty: Float
+        history: [MLXArray], penalty: Float
     ) throws -> MLXArray {
-        let permutation = order.asArray(Int.self)
-        guard permutation.count == config.codebooks, Set(permutation) == Set(0 ..< config.codebooks)
+        guard order.shape == [config.codebooks], order.dtype.isInteger
         else {
             throw VLMError.processing("Invalid LFM3-Omni codebook reveal order")
         }
         let codes = MLXArray.zeros([1, config.codebooks], dtype: .int32)
         let masked = MLXArray.ones([1, config.codebooks], dtype: .bool)
+        let previous = history.isEmpty ? nil : stacked(history)
         var offset = 0
+        // The caller supplies MLXRandom.permutation; keep its indices on the GPU.
         for count in config.schedule {
-            let logits = try self(hidden: hidden, codes: codes, masked: masked)
-            for book in permutation[offset ..< offset + count] {
+            let logits = logits(hidden: hidden, codes: codes, masked: masked)
+            for index in offset ..< offset + count {
+                let book = order[index]
                 let scores = penalized(
-                    logits[0, book], history: history.map { $0[book] }, penalty: penalty)
+                    logits[0, book], history: previous.map { $0[0..., book] }, penalty: penalty)
                 codes[0, book] = sampler.sample(logits: scores.expandedDimensions(axis: 0))
                     .squeezed()
             }
-            masked[0, MLXArray(Array(permutation[offset ..< offset + count]))] = MLXArray(false)
+            masked[0, order[offset ..< offset + count]] = MLXArray(false)
             offset += count
         }
         return codes[0]
@@ -149,6 +149,8 @@ extension LFM3Omni {
         var hidden = try prefillHidden(
             embedded, cache: cache, prefill: generateParameters.prefill)[0..., -1, 0...]
         try cachePlan.applyAndValidate(to: &cache)
+        // Finish queued model work before releasing the cache, including on cancellation.
+        defer { eval(hidden, cache) }
         let textSampler = GenerateParameters(
             temperature: parameters.textTemperature, seed: parameters.seed
         ).sampler()
@@ -166,8 +168,8 @@ extension LFM3Omni {
         let suppressor = SuppressTokensProcessor(tokenIds: suppressed)
         var tokens = generatedPrefix
         var frames = [MLXArray]()
-        var textHistory = [Int]()
-        var audioHistory = [[Int]]()
+        var textHistory = [MLXArray]()
+        var audioHistory = [MLXArray]()
         var speaking = false
         var textDone = false
         var slots = config.textBlock
@@ -176,39 +178,43 @@ extension LFM3Omni {
             try Task.checkCancellation()
             let interleaving = mode == .interleaved
             let next: MLXArray
+            let event: LFM3OmniGenerationEvent
             if mode == .audio || (interleaving && speaking) {
-                var codes = try speech().decoder.sampleFrame(
+                let sampled = try speech().decoder.sampleFrame(
                     hidden: hidden, sampler: audioSampler,
                     order: MLXRandom.permutation(config.codebooks, key: random),
                     history: audioHistory, penalty: parameters.audioRepetitionPenalty)
-                if any(codes .== config.audioEndCode).item(Bool.self) {
-                    codes = MLXArray.full([config.codebooks], values: MLXArray(config.audioEndCode))
-                        .asType(.int32)
-                    try emit(.audioEnd)
+                let ended = any(sampled .== config.audioEndCode)
+                let codes = MLX.where(ended, MLXArray(Int32(config.audioEndCode)), sampled)
+                asyncEval(codes, ended)
+                if ended.item(Bool.self) {
+                    event = .audioEnd
                     mode = .text
                 } else {
-                    audioHistory.append(codes.asArray(Int.self))
+                    audioHistory.append(codes)
                     if audioHistory.count > 64 { audioHistory.removeFirst() }
-                    try emit(.audio(codes))
+                    event = .audio(codes)
                 }
                 // Keep terminal frames for exact replay of a spoken conversation.
                 frames.append(codes)
                 tokens.append(config.audioOutputToken)
-                next = try codebookEmbeddings(codes.expandedDimensions(axis: 0)).expandedDimensions(
+                next = try embedCodebooks(codes.expandedDimensions(axis: 0)).expandedDimensions(
                     axis: 1)
             } else {
                 let scores = penalized(
-                    languageModel.logits(hidden)[0], history: textHistory,
+                    languageModel.logits(hidden)[0],
+                    history: textHistory.isEmpty ? nil : stacked(textHistory),
                     penalty: parameters.textRepetitionPenalty)
                 let logits = scores.expandedDimensions(axis: 0)
-                let token = textSampler.sample(
-                    logits: suppressor?.process(logits: logits) ?? logits
-                ).item(
-                    Int.self)
-                textHistory.append(token)
+                let sampled = textSampler.sample(
+                    logits: suppressor?.process(logits: logits) ?? logits)
+                next = languageModel.model.embed(sampled.reshaped(1, 1))
+                asyncEval(sampled)
+                let token = sampled.item(Int.self)
+                textHistory.append(sampled.squeezed())
                 if textHistory.count > 32 { textHistory.removeFirst() }
                 tokens.append(token)
-                try emit(.token(token))
+                event = .token(token)
                 if token == config.textEndToken {
                     if interleaving {
                         textDone = true
@@ -228,9 +234,11 @@ extension LFM3Omni {
                         textDone = false
                     }
                 }
-                next = languageModel.model.embed(MLXArray([token]).reshaped(1, 1))
             }
-            if stopped { break }
+            if stopped {
+                try emit(event)
+                break
+            }
             if interleaving && !textDone {
                 slots -= 1
                 if slots == 0 {
@@ -240,7 +248,8 @@ extension LFM3Omni {
             }
             hidden = languageModel.model(embeddings: next, cache: cache)[0..., -1, 0...]
             cachePlan.apply(to: &cache)
-            eval(hidden, cache)
+            asyncEval(hidden, cache)
+            try emit(event)
         }
         let codes =
             frames.isEmpty ? MLXArray.zeros([0, config.codebooks], dtype: .int32) : stacked(frames)

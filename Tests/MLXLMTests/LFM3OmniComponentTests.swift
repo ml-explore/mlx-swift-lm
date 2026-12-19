@@ -41,7 +41,9 @@ final class LFM3OmniComponentTests: XCTestCase {
         init(_ value: LiquidCodec) { self.value = value }
     }
 
-    private func model(headDim: Int = 8) throws -> LFM3Omni {
+    private func model(
+        headDim: Int = 8, speechHiddenSize: Int = 16, revealSchedule: [Int] = [1, 1]
+    ) throws -> LFM3Omni {
         let json = """
             {"text_config": {"model_type":"lfm3", "vocab_size":32,
               "hidden_size":16, "num_hidden_layers":2, "num_attention_heads":2,
@@ -70,7 +72,7 @@ final class LFM3OmniComponentTests: XCTestCase {
         ]
         object["depth_config"] =
             [
-                "model_type": "lfm3", "vocab_size": 1, "hidden_size": 16,
+                "model_type": "lfm3", "vocab_size": 1, "hidden_size": speechHiddenSize,
                 "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
                 "head_dim": 8, "intermediate_size": 24, "layer_types": ["full_attention"],
             ] as [String: Any]
@@ -80,24 +82,27 @@ final class LFM3OmniComponentTests: XCTestCase {
             "codebook_size": 7, "num_codebooks": 2, "interleaved_n_text": 2,
             "interleaved_n_audio": 2,
         ] { object[key] = value }
-        object["maskgit_schedule"] = [1, 1]
+        object["maskgit_schedule"] = revealSchedule
         let config = try JSONDecoder().decode(
             LFM3OmniConfiguration.self, from: JSONSerialization.data(withJSONObject: object))
         let codec = LiquidCodecConfiguration(
-            hiddenSize: 16, channels: 4, fftSize: 16, hopSize: 4, windowSize: 16,
+            hiddenSize: speechHiddenSize, channels: 4, fftSize: 16, hopSize: 4, windowSize: 16,
             frameStack: 4, quantizerSize: 8, levels: [2, 3], codebooks: 2,
             decoderWindow: 4, sampleRate: 24000)
         return try LFM3Omni(config, codecConfiguration: codec)
     }
 
-    private func checkpoint(convertedCodec: Bool = false, audioNamespace: String = "audio_encoder")
+    private func checkpoint(
+        convertedCodec: Bool = false, audioNamespace: String = "audio_encoder",
+        speechHiddenSize: Int = 16
+    )
         throws -> URL
     {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
         try FileManager.default.createDirectory(
             at: directory.appending(path: "audio_tokenizer"), withIntermediateDirectories: true)
-        let source = try model()
+        let source = try model(speechHiddenSize: speechHiddenSize)
         var main = [String: MLXArray]()
         var codec = [String: MLXArray]()
         for (index, entry) in source.parameters().flattened().sorted(by: { $0.0 < $1.0 })
@@ -158,6 +163,102 @@ final class LFM3OmniComponentTests: XCTestCase {
         let result = try model.embeddings(input)
         eval(result)
         return result
+    }
+
+    func testSpeechLayersSupportQuantization() throws {
+        let directory = try checkpoint(convertedCodec: true, speechHiddenSize: 32)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try model(speechHiddenSize: 32)
+        try loadWeights(modelDirectory: directory, model: source, componentLoading: .immediate)
+        let speech = try source.speech()
+        quantize(
+            model: speech.decoder, groupSize: 32, bits: 4,
+            filter: { path, _ in
+                path.hasPrefix("depth_embeddings.") && path.hasSuffix(".embedding")
+            })
+        quantize(
+            model: speech.codec, groupSize: 32, bits: 4,
+            filter: { path, _ in path == "decoder.lin" })
+        let embeddings = speech.decoder.namedModules().filter {
+            $0.0.hasPrefix("depth_embeddings.") && $0.0.hasSuffix(".embedding")
+        }
+        XCTAssertEqual(embeddings.count, 2)
+        XCTAssertTrue(embeddings.allSatisfy { $0.1 is QuantizedEmbedding })
+        XCTAssertTrue(
+            speech.codec.namedModules().contains {
+                $0.0 == "decoder.lin" && $0.1 is QuantizedLinear
+            })
+        let logits = try speech.decoder(
+            hidden: MLXArray.ones([1, 16]), codes: MLXArray.zeros([1, 2], dtype: .int32),
+            masked: MLXArray.ones([1, 2], dtype: .bool))
+        XCTAssertEqual(logits.shape, [1, 2, 7])
+        XCTAssertTrue(all(isFinite(logits)).item(Bool.self))
+        let audio = try speech.codec.decode(MLXArray.zeros([1, 2, 2], dtype: .int32))
+        XCTAssertEqual(audio.shape, [1, 32])
+        XCTAssertTrue(all(isFinite(audio)).item(Bool.self))
+    }
+
+    func testGPUCodebookSamplingMatchesSequentialSampling() throws {
+        let directory = try checkpoint()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for schedule in [[1, 1], [2]] {
+            let model = try model(revealSchedule: schedule)
+            try loadWeights(modelDirectory: directory, model: model)
+            let decoder = try model.speech().decoder
+            let hidden = MLXArray.ones([1, 16])
+            let history = [[0, 2], [0, 2], [1, 3]]
+            let orders = [
+                MLXArray([0, 1]), MLXArray([1, 0]),
+                MLXArray([1, 0]).asType(.uint32),
+                MLXRandom.permutation(2, key: MLXRandom.RandomState(seed: 73)),
+            ]
+            for order in orders {
+                let permutation = order.asArray(Int.self)
+                for temperature in [Float(0), 0.6] {
+                    for penalty in [Float(1), 1.2] {
+                        let sampler = GenerateParameters(temperature: temperature, seed: 42)
+                            .sampler()
+                        let codes = MLXArray.zeros([1, 2], dtype: .int32)
+                        let masked = MLXArray.ones([1, 2], dtype: .bool)
+                        var offset = 0
+                        for count in schedule {
+                            let logits = try decoder(hidden: hidden, codes: codes, masked: masked)
+                            for book in permutation[offset ..< offset + count] {
+                                let scores = logits[0, book].asType(.float32)
+                                if penalty != 1 {
+                                    let indices = MLXArray(
+                                        Array(Set(history.map { $0[book] })).sorted())
+                                    let seen = scores[indices]
+                                    scores[indices] = MLX.where(
+                                        seen .< 0, seen * penalty, seen / penalty)
+                                }
+                                codes[0, book] = sampler.sample(
+                                    logits: scores.expandedDimensions(axis: 0)
+                                ).squeezed()
+                            }
+                            masked[0, MLXArray(Array(permutation[offset ..< offset + count]))] =
+                                MLXArray(
+                                    false)
+                            offset += count
+                        }
+                        let actual = try decoder.sampleFrame(
+                            hidden: hidden,
+                            sampler: GenerateParameters(temperature: temperature, seed: 42)
+                                .sampler(),
+                            order: order, history: history.map { MLXArray($0) },
+                            penalty: penalty)
+                        XCTAssertEqual(actual.asArray(Int.self), codes[0].asArray(Int.self))
+                    }
+                }
+            }
+            for invalid in [MLXArray([-1, 0]), MLXArray([0, 7]), MLXArray([Float(0), 0])] {
+                XCTAssertThrowsError(
+                    try decoder(
+                        hidden: hidden, codes: invalid.reshaped(1, 2),
+                        masked: MLXArray.ones([1, 2], dtype: .bool)))
+                XCTAssertThrowsError(try model.codebookEmbeddings(invalid.reshaped(1, 2)))
+            }
+        }
     }
 
     func testCacheDefersCompressionUntilAfterPrefill() throws {
@@ -601,6 +702,15 @@ final class LFM3OmniComponentTests: XCTestCase {
             WeakCodec(try XCTUnwrap(context.model as? LFM3Omni).speech().codec)
         }
         XCTAssertNotNil(original.value)
+        do {
+            _ = try await session.respond(
+                to: .init(
+                    prompt: "test", tools: [["type": "function", "function": ["name": "test"]]]))
+            XCTFail("Expected unsupported tools to be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("use ChatSession for tool calls"))
+        }
+        XCTAssertEqual(observer.snapshot.0, [.speech: 1])
         let response = try await session.respond(
             to: .init(prompt: "test"), parameters: .init(mode: .text, maxSteps: 1))
         XCTAssertTrue(response.audio.isEmpty)
@@ -620,7 +730,7 @@ final class LFM3OmniComponentTests: XCTestCase {
         XCTAssertEqual(observer.snapshot.0, [.speech: 3, .vision: 1, .audio: 1])
         _ = await container.evict([.speech])
         _ = try await session.respond(
-            to: .init(prompt: "test"), parameters: .init(mode: .text, maxSteps: 1))
+            to: .init(prompt: "test", tools: []), parameters: .init(mode: .text, maxSteps: 1))
         XCTAssertEqual(observer.snapshot.0, [.speech: 4, .vision: 2, .audio: 2])
         XCTAssertTrue(observer.snapshot.1, "Checkpoint preparation must run outside Swift tasks")
     }
