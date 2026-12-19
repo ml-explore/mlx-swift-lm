@@ -10,6 +10,14 @@ public struct ToolCallPolicy: Hashable, Sendable {
     /// Schema enforcement after unambiguous argument normalization.
     public var validation: ToolCallValidationPolicy
 
+    /// What happens to a parsed call whose function name is not in the
+    /// request's declared tools. Defaults to the historical behavior: the call
+    /// is rejected with reason `.undeclaredTool`. `.surfaceToClient` instead
+    /// delivers the call as a structured payload and leaves the policy to the
+    /// caller, which is what server-style embedders need when clients map,
+    /// execute, or display calls themselves.
+    public var authorization: ToolCallAuthorizationPolicy
+
     /// When and how ``ChatSession`` runs accepted calls through
     /// ``ChatSession/toolDispatch``. See <doc:tool-dispatch>.
     public var dispatch: ToolDispatchOptions
@@ -17,12 +25,22 @@ public struct ToolCallPolicy: Hashable, Sendable {
     public init(
         recovery: ToolCallRecoveryPolicy = .conservative,
         validation: ToolCallValidationPolicy = .permissive,
+        authorization: ToolCallAuthorizationPolicy = .rejectUndeclared,
         dispatch: ToolDispatchOptions = []
     ) {
         self.recovery = recovery
         self.validation = validation
+        self.authorization = authorization
         self.dispatch = dispatch
     }
+}
+
+/// Client-decides vs reject: what an undeclared function name means.
+public enum ToolCallAuthorizationPolicy: String, Hashable, Sendable, CaseIterable {
+    /// Deliver the call as structured `tool_calls`; the client applies policy.
+    case surfaceToClient
+    /// Reject the call with reason `.undeclaredTool` (the historical default).
+    case rejectUndeclared
 }
 
 /// How ``ChatSession`` runs the tool calls of one model step.
