@@ -74,6 +74,8 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
+            "unlimited-ocr": "UnlimitedOCRProcessor",
+            "unlimited_ocr": "UnlimitedOCRProcessor",
             "diffusion_gemma": "DiffusionGemma4Processor",
             // The Qwen4 processor is the Qwen3-VL one; mlx-community conversions omit it.
             "qwen4_exp": "Qwen3VLProcessor",
