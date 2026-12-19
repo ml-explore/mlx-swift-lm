@@ -249,7 +249,8 @@ public final class ChatSession {
                         tokens: checkpoint.tokens,
                         prefill: PrefillCheckpoint(
                             cache: source.copyCheckpoint(checkpoint.prefill.cache, to: destination),
-                            state: checkpoint.prefill.state))
+                            state: checkpoint.prefill.state,
+                            boundaryHidden: checkpoint.prefill.boundaryHidden))
                 }
                 return Checkpoints(
                     preamble: preamble.map(copy), turn: turn.map(copy), step: step.map(copy))
@@ -1888,7 +1889,10 @@ public final class ChatSession {
                                 mainCacheIsAligned: mainCacheIsAligned,
                                 speculativeReuseCapability: speculativeReuseCapability,
                                 maxTrimCount: syncedMaxTrimCount,
-                                checkpointLength: syncedCheckpointLength)
+                                checkpointLength: syncedCheckpointLength,
+                                speculativeStateFollowsCheckpoint: mtpSupportsResumption
+                                    && mtpSpeculativeStateIsReady
+                                    && localCheckpoint?.prefill.boundaryHidden != nil)
 
                             var decision = promptCachePolicy.decide(
                                 turn: turn, cache: cacheState)
@@ -1967,6 +1971,21 @@ public final class ChatSession {
                                     kvCache.restore(checkpoint.prefill.cache)
                                 {
                                     lmState = checkpoint.prefill.state
+                                    // The drafter returns with the target, or the turn
+                                    // continues with the target alone.
+                                    if let continuation = mtpDrafterContinuation {
+                                        if mtpContinuationIsAligned,
+                                            let boundaryHidden = checkpoint.prefill.boundaryHidden,
+                                            let drafter = mtpDrafter
+                                                as? any ResumableMTPDrafterModel
+                                        {
+                                            mtpDrafterContinuation = continuation.rewound(
+                                                to: prefixLength, boundaryHidden: boundaryHidden,
+                                                by: drafter)
+                                        } else {
+                                            mtpDrafterContinuation = nil
+                                        }
+                                    }
                                 } else {
                                     decision = .rebuild
                                 }
@@ -2223,6 +2242,24 @@ public final class ChatSession {
                                 handler: transformer.makeHandler(wrapping: base))
                         }
 
+                        func record(_ prefillCheckpoints: [PrefillCheckpoint]) {
+                            guard let tokens = conversation?.cachedTokens else { return }
+                            let preambleLength = preambleCheckpointPosition.map {
+                                cachedPromptTokenCount + $0
+                            }
+                            for prefill in prefillCheckpoints {
+                                let length = prefill.cache.processedTokenCount
+                                let checkpoint = Conversation.Checkpoint(
+                                    tokens: Array(tokens.prefix(length)), prefill: prefill)
+                                if length == preambleLength {
+                                    conversation?.checkpoints.preamble = checkpoint
+                                } else {
+                                    conversation?.checkpoints.record(
+                                        checkpoint, answering: checkpointAnswers)
+                                }
+                            }
+                        }
+
                         func defaultGeneration() throws -> GenerationRun {
                             // Seed the carried state and read back the post-prefill state so the
                             // next turn, or the next tool restart, anchors correctly.
@@ -2237,23 +2274,7 @@ public final class ChatSession {
                                     .compactMap { $0 },
                                 checkpointsBeforeRemainder: checkpointBeforeRemainder)
                             lmState = iterator.state
-                            if let tokens = conversation?.cachedTokens {
-                                let preambleLength = preambleCheckpointPosition.map {
-                                    cachedPromptTokenCount + $0
-                                }
-                                for prefill in prefillCheckpoints {
-                                    let length = prefill.cache.processedTokenCount
-                                    let checkpoint = Conversation.Checkpoint(
-                                        tokens: Array(tokens.prefix(length)), prefill: prefill)
-                                    if length == preambleLength {
-                                        conversation?.checkpoints.preamble = checkpoint
-                                    } else {
-                                        conversation?.checkpoints.record(
-                                            checkpoint, answering: checkpointAnswers)
-                                    }
-                                }
-                            }
-
+                            record(prefillCheckpoints)
                             return startGeneration(iterator)
                         }
 
@@ -2311,6 +2332,7 @@ public final class ChatSession {
                         {
                             conversation?.allowsMTPRecovery = false
                             do {
+                                // A resumable drafter can return to a checkpoint with the target.
                                 let iterator = try MTPSpeculativeTokenIterator(
                                     input: input,
                                     mainModel: model,
@@ -2321,8 +2343,12 @@ public final class ChatSession {
                                     parameters: generateParameters,
                                     blockSize: blockSize,
                                     blockSizing: sizing,
-                                    components: components
+                                    components: components,
+                                    checkpointsAt: mtpSupportsResumption
+                                        ? [preambleCheckpointPosition, checkpointPosition]
+                                            .compactMap { $0 } : []
                                 )
+                                record(iterator.prefillCheckpoints)
 
                                 generation = startGeneration(iterator)
                             } catch MTPInitializationError.unsupportedSpeculativeCache {
