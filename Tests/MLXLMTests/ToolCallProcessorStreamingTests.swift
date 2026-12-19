@@ -211,19 +211,18 @@ struct ToolCallProcessorStreamingTests {
         ]
         for (format, broken) in dialects {
             let valid = format == .json ? Self.json : Self.xml
-            let text = broken + "\n\n" + valid + "\nNext:\n" + valid
+            let text = broken + "\n\n" + valid + "\n" + valid
             for tools in [nil, Self.tools] {
                 for chunks in [[text], text.map(String.init)] {
                     let result = process(chunks, format: format, tools: tools, ordered: ordered)
                     let label = "\(format), tools: \(tools != nil), chunks: \(chunks.count)"
                     #expect(result.calls == [Self.function, Self.function], "\(label)")
                     #expect(result.rejections.count == 1, "\(label)")
-                    #expect(result.text == "\nNext:\n", "\(label)")
+                    #expect(result.text.isEmpty, "\(label)")
                     if ordered, let reason = result.rejections.first {
                         #expect(
                             result.events == [
-                                .rejected(reason), .call(Self.function), .response("\nNext:\n"),
-                                .call(Self.function),
+                                .rejected(reason), .call(Self.function), .call(Self.function),
                             ], "\(label)")
                     }
                 }
@@ -241,7 +240,7 @@ struct ToolCallProcessorStreamingTests {
         }
     }
 
-    @Test("A frame opener inside a broken frame's argument stays data", arguments: [false, true])
+    @Test("A held frame followed by text does not run", arguments: [false, true])
     func openerInsideBrokenFrame(ordered: Bool) {
         let inner = "<tool_call><function=weather></function></tool_call>"
         let xmlOpen = "<tool_call><function=write_file><parameter=content>"
@@ -270,6 +269,9 @@ struct ToolCallProcessorStreamingTests {
             ),
             (.json, brokenJSON + Self.json + jsonBody + "Usage: " + Self.json + " Then ..."),
             (.json, brokenJSON + Self.json + " Example: `" + Self.json + "` done"),
+            (.xmlFunction, brokenXML + inner + " Then ..."),
+            (.xmlFunction, xmlOpen + "a</parameter>b</tool_call>" + inner + " Then ..."),
+            (.json, brokenJSON + Self.json + " Then ..."),
         ]
         for (format, text) in inputs {
             for tools in [nil, Self.tools] {
@@ -285,7 +287,7 @@ struct ToolCallProcessorStreamingTests {
     }
 
     @Test(
-        "A held frame that parses still needs its close tag and a closed argument",
+        "A frame with text after it does not run after a held frame that parses",
         arguments: [false, true])
     func openerAfterUnclosedCompletePayload(ordered: Bool) {
         let text =
@@ -296,7 +298,7 @@ struct ToolCallProcessorStreamingTests {
             let result = process([text], tools: tools, ordered: ordered)
             #expect(result.calls == [Self.function])
         }
-        // The GLM parser accepts the first piece, though its string is open.
+        // The GLM parser accepts the first piece under a name that is not declared.
         let glm =
             #"<tool_call>{"name":"write_file","arguments":{"content":"use <arg_key>k</arg_key>"#
             + "<arg_value>v</arg_value> then </tool_call><tool_call>weather\n"

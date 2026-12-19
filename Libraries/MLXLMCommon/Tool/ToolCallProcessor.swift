@@ -296,11 +296,11 @@ public class ToolCallProcessor {
 
         let buffered = toolCallBuffer
         let terminalState = state
-        if let visible = processHeldToolCallFrames(buffered) {
+        if processHeldToolCallFrames(buffered) {
             toolCallBuffer = ""
             state = .normal
             hasExplicitInlineMarker = false
-            return returnBufferedText && !visible.isEmpty ? visible : nil
+            return nil
         }
         var parsedCalls = parser.parseEOS(buffered, tools: tools)
         let usedRecovery = parsedCalls.isEmpty
@@ -330,35 +330,20 @@ public class ToolCallProcessor {
         return returnBufferedText && parsedCalls.isEmpty && !didReject ? buffered : nil
     }
 
-    /// Handles each held `<tool_call>` frame on its own, so a frame that never
-    /// closes is rejected instead of dropped. Returns `nil` when no frame parses,
-    /// or when a `<tool_call>` in the held text may be argument data.
-    private func processHeldToolCallFrames(_ buffered: String) -> String? {
+    /// Handles each held `<tool_call>` piece on its own, so a frame that never
+    /// closes is rejected instead of dropped. Returns `false` when no piece parses.
+    private func processHeldToolCallFrames(_ buffered: String) -> Bool {
         let startTag = ToolCallFrameScanner.startTag
         guard usesStructuralToolCallFrame, state == .collectingToolCall,
             buffered.hasPrefix(startTag)
-        else { return nil }
+        else { return false }
+        // Split and parse each piece whole, as `parseEOS` does, so the same pieces become calls.
         let frames = buffered.components(separatedBy: startTag).dropFirst()
             .filter { !$0.allSatisfy(\.isWhitespace) }
-            .map { rest in
-                let piece = startTag + rest
-                let end = ToolCallFrameScanner.frameEnd(in: piece) ?? piece.endIndex
-                return (frame: String(piece[..<end]), trailing: String(piece[end...]))
-            }
-        let calls = frames.map { parser.parse(content: $0.frame, tools: tools) }
-        // The next `<tool_call>` starts a frame only when the frame before it
-        // stops at its close tag, outside an argument, with plain text after.
-        guard calls.contains(where: { $0 != nil }),
-            frames.dropLast().allSatisfy({ piece in
-                piece.frame.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .hasSuffix(ToolCallFrameScanner.endTag)
-                    && !ToolCallFrameScanner.endsInsideArgument(piece.frame)
-                    && !piece.trailing.utf8.contains(
-                        where: TextToolCallRecoveryScanner.interestingBytes.contains)
-            })
-        else { return nil }
-        var visible = ""
-        for ((frame, trailing), call) in zip(frames, calls) {
+            .map { startTag + $0 }
+        let calls = frames.map { parser.parse(content: $0, tools: tools) }
+        guard calls.contains(where: { $0 != nil }) else { return false }
+        for (frame, call) in zip(frames, calls) {
             if let call {
                 appendToolCall(call, rawText: frame)
             } else {
@@ -368,10 +353,8 @@ public class ToolCallProcessor {
                         : ToolCallIntent(reason: .incompleteOutput),
                     rawText: frame)
             }
-            recordResponse(trailing)
-            visible += trailing
         }
-        return visible
+        return true
     }
 
     /// Finishes processing and removes residual output in source order.
