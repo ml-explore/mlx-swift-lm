@@ -187,6 +187,10 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             state: &state)
     }
 
+    public func rewindDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
+        rewindShiftedMTPDrafterState(by: count, state: &state)
+    }
+
     public func resumeDrafterState(
         target: any LanguageModel,
         suffixTokens: MLXArray,

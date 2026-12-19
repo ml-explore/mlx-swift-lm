@@ -367,6 +367,16 @@ struct PromptCacheReusePolicyTests {
                 == .rebuild)
     }
 
+    @Test func `a checkpoint is restored when the MTP state returns with it`() {
+        var cache = checkpointedCache(speculativeReuseCapability: .appendOnly)
+        cache.speculativeStateFollowsCheckpoint = true
+
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(prompt: [1, 2, 3, 9, 4], speculative: true), cache: cache)
+                == .restoreCheckpoint(prefixLength: 2))
+    }
+
     @Test func `a checkpoint is restored when the draft is rebuilt from the prompt`() {
         #expect(
             PromptCacheReusePolicy().decide(
