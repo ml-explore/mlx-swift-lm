@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXDecisions
@@ -74,6 +75,42 @@ struct GLiNERTests {
             }
         }
         #expect(output.asArray(Float.self) == expected)
+    }
+
+    @Test func tiledAttentionMatchesOneFullPass() throws {
+        let layer = GLiNERLayer(eps: 1e-5)
+        // Over tileSize, so the layer tiles the rows and pipelines the chunk evals.
+        let n = 600
+        let x = MLXRandom.normal([n, 768])
+        let relative = MLXRandom.normal([n, 768])
+        let positions = GLiNERPositions(length: n)
+        let tiled = try layer(x, relative: relative, positions: positions, markers: nil)
+
+        // The same attention over all rows at once: tiling must not change the result.
+        func heads(_ a: MLXArray) -> MLXArray { a.reshaped(-1, 12, 64).transposed(1, 0, 2) }
+        let shared = concatenated([x, relative])
+        let q = heads(layer.query(shared))
+        let k = heads(layer.key(shared))
+        let v = heads(layer.value(x))
+        let keys = k[0..., ..<n]
+        let queries = q[0..., ..<n]
+        let c2p = matmul(queries, k[0..., n...].transposed(0, 2, 1))
+        let p2c = matmul(keys, q[0..., n...].transposed(0, 2, 1))
+        let scale = 1 / sqrt(Float(64 * 3))
+        let scores = matmul(queries, keys.transposed(0, 2, 1))
+        let scaled = GLiNERScores.apply(
+            scores, c2p: c2p, p2c: p2c, positions: positions, range: 0 ..< n, scale: scale)
+        let context = matmul(softmax(scaled, axis: -1, precise: true), v)
+            .transposed(1, 0, 2).reshaped(n, 768)
+        let h = layer.attentionNorm(x + layer.attentionOutput(context))
+        let reference = layer.outputNorm(h + layer.output(gelu(layer.intermediate(h))))
+
+        let actual = tiled.asArray(Float.self)
+        let expected = reference.asArray(Float.self)
+        #expect(actual.count == n * 768)
+        #expect(actual.allSatisfy { $0.isFinite })
+        let error = zip(actual, expected).map { abs($0 - $1) }.max() ?? 1
+        #expect(error < 1e-4)
     }
 
     @Test func requiresCompatibleEncoder() throws {
