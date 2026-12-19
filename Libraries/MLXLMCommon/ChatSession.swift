@@ -258,8 +258,7 @@ public final class ChatSession {
             /// Move the turn checkpoint only when a later fork saves at least as many
             /// tokens as an earlier fork would have to replay from the preamble.
             func shouldCheckpointAppend(_ count: Int, promptLength: Int) -> Bool {
-                guard count >= PrefillParameters.defaultStepSize else { return false }
-                guard let turn else { return true }
+                guard count >= PrefillParameters.defaultStepSize, let turn else { return false }
                 let replay = turn.tokens.count - (preamble?.tokens.count ?? 0)
                 return promptLength - turn.tokens.count >= replay
             }
@@ -2107,7 +2106,8 @@ public final class ChatSession {
                             // A fork past a long append, or one that sends it again, resumes
                             // before its last token. The prefill already stops there.
                             if canCheckpoint, templateMessages.last?.role == .user,
-                                decision.reusesCachedPrefix, !decision.rewinds
+                                decision.reusesCachedPrefix, !decision.rewinds,
+                                currentConversation.checkpoints.turn != nil
                             {
                                 checkpointBeforeRemainder = currentConversation.checkpoints
                                     .shouldCheckpointAppend(
@@ -2117,6 +2117,8 @@ public final class ChatSession {
                                 answering == .user || answering == .tool
                             {
                                 // A rewrite can drop prefilled reasoning or change a tool call.
+                                // An attached cache has no turn checkpoint yet, so its first
+                                // user turn takes one here, as a cold turn does.
                                 let prefilledReasoning = modelConfiguration.reasoningConfig?
                                     .prefilledBlock(
                                         endingPrompt: promptTokenIds, tokenizer: tokenizer)
@@ -2141,8 +2143,9 @@ public final class ChatSession {
                                     tools: tools, additionalContext: additionalContext)
                             {
                                 let shared = zip(system, promptTokenIds).prefix { $0 == $1 }.count
+                                // At 0 the cache already stops there, as one attached does.
                                 let position = shared - cachedPromptTokenCount
-                                if position > 0,
+                                if position >= 0,
                                     position < checkpointPosition ?? input.text.cacheSequenceLength
                                 {
                                     preambleCheckpointPosition = position
@@ -2810,7 +2813,9 @@ public final class ChatSession {
     /// ```
     ///
     /// A conversation with other instructions or tools reuses only the tokens it shares with the
-    /// copy. The session keeps its own cache. A response in progress finishes before the copy.
+    /// copy. A session that continues from the copy takes the checkpoints of a session that
+    /// prefilled the preamble, so its next turns and its forks resume from the same places. The
+    /// session keeps its own cache. A response in progress finishes before the copy.
     ///
     /// - Returns: the copy, or `nil` when the session kept no checkpoint after the instructions,
     ///   as before its first response to a user message
