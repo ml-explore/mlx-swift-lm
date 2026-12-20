@@ -1,5 +1,6 @@
 // Copyright © 2026 Apple Inc.
 
+import AVFoundation
 import CoreImage
 import Foundation
 import MLX
@@ -91,11 +92,11 @@ final class MuseGlimmer15CheckpointTests: XCTestCase {
 
     private func reply(
         _ context: ModelContext, _ message: Chat.Message, tools: [ToolSpec]? = nil,
-        maxTokens: Int = 1024
+        processing: UserInput.Processing = .init(), maxTokens: Int = 1024
     ) async throws -> Reply {
         let input = try await context.processor.prepare(
             input: UserInput(
-                chat: [message], tools: tools,
+                chat: [message], processing: processing, tools: tools,
                 additionalContext: ["reasoning_effort": "low"]))
         var parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0)
         parameters.prefillStepSize = 512
@@ -169,4 +170,101 @@ final class MuseGlimmer15CheckpointTests: XCTestCase {
         let blue = try XCTUnwrap(text.range(of: "blue"))
         XCTAssertLessThan(red.lowerBound, blue.lowerBound)
     }
+
+    /// Red for three seconds, then blue. The answer needs the frames in order and the
+    /// timestamps that label them.
+    func testWatchesAVideo() async throws {
+        let (_, context) = try await load()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glimmer-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeVideo(to: url, seconds: 6, size: CGSize(width: 640, height: 360)) {
+            $0 < 3 ? CIColor(red: 1, green: 0, blue: 0) : CIColor(red: 0, green: 0, blue: 1)
+        }
+
+        let answer = try await reply(
+            context,
+            .user(
+                "What color fills the screen at the start of this video, what color at the "
+                    + "end, and at which second does it change? Answer in one short sentence.",
+                videos: [.url(url)]))
+        let text = answer.text.lowercased()
+        let red = try XCTUnwrap(text.range(of: "red"))
+        let blue = try XCTUnwrap(text.range(of: "blue"))
+        XCTAssertLessThan(red.lowerBound, blue.lowerBound)
+        XCTAssertTrue(text.contains("3"), text)
+    }
+
+    /// A follow-up reuses the prompt cache: the session splits the cached video off the
+    /// prompt instead of encoding and prefilling it again.
+    func testFollowUpReusesTheVideoCache() async throws {
+        let (_, context) = try await load()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glimmer-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeVideo(to: url, seconds: 20, size: CGSize(width: 1280, height: 720)) {
+            $0 < 10 ? CIColor(red: 1, green: 0, blue: 0) : CIColor(red: 0, green: 0, blue: 1)
+        }
+        let session = ChatSession(
+            ModelContainer(context: context),
+            generateParameters: GenerateParameters(maxTokens: 512, temperature: 0),
+            additionalContext: ["reasoning_effort": "low"])
+
+        var start = Date.timeIntervalSinceReferenceDate
+        let first = try await session.respond(
+            to: "What color fills the screen at the start of this video? One word.",
+            images: [], videos: [.url(url)], audios: [])
+        let firstSeconds = Date.timeIntervalSinceReferenceDate - start
+        start = Date.timeIntervalSinceReferenceDate
+        let second = try await session.respond(
+            to: "And at the end of the video? One word.", images: [], videos: [], audios: [])
+        let secondSeconds = Date.timeIntervalSinceReferenceDate - start
+        print(
+            "MuseGlimmer15 first=\(first.debugDescription) seconds=\(firstSeconds) "
+                + "second=\(second.debugDescription) seconds=\(secondSeconds)")
+
+        XCTAssertTrue(first.lowercased().contains("red"))
+        XCTAssertTrue(second.lowercased().contains("blue"))
+        XCTAssertLessThan(secondSeconds, firstSeconds / 4)
+    }
+}
+
+/// Writes an H.264 clip of solid frames, `color(second)` at each frame.
+private func writeVideo(
+    to url: URL, seconds: Int, size: CGSize, color: (Double) -> CIColor
+) async throws {
+    let fps: Int32 = 10
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let input = AVAssetWriterInput(
+        mediaType: .video,
+        outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+        ])
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+        assetWriterInput: input,
+        sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(size.width),
+            kCVPixelBufferHeightKey as String: Int(size.height),
+        ])
+    writer.add(input)
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+    let renderer = CIContext()
+    for frame in 0 ..< seconds * Int(fps) {
+        while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA, nil, &buffer)
+        let pixels = try XCTUnwrap(buffer)
+        let image = CIImage(color: color(Double(frame) / Double(fps)))
+            .cropped(to: CGRect(origin: .zero, size: size))
+        renderer.render(image, to: pixels)
+        let time = CMTime(value: Int64(frame), timescale: fps)
+        XCTAssertTrue(adaptor.append(pixels, withPresentationTime: time))
+    }
+    input.markAsFinished()
+    await writer.finishWriting()
+    XCTAssertEqual(writer.status, .completed)
 }
