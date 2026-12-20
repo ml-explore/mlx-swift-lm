@@ -584,7 +584,7 @@ private class MuseGlimmerTextModel: Module {
     func callAsFunction(
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
-        inputEmbedding: MLXArray? = nil
+        inputEmbedding: MLXArray? = nil, paddingMask: MLXArray? = nil
     ) -> MLXArray {
         var h: MLXArray
         if let inputEmbedding {
@@ -595,16 +595,17 @@ private class MuseGlimmerTextModel: Module {
 
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
 
-        // Two masks only: one for the full-attention layers and one for the
-        // sliding layers, each derived from the first cache of its own kind so
-        // the offsets are right.
-        let fullMask = createAttentionMask(h: h, cache: layerCache[fullAttentionIndex])
-        var slidingMask = MLXFast.ScaledDotProductAttentionMaskMode.none
-        if let slidingAttentionIndex {
-            slidingMask = createAttentionMask(
-                h: h, cache: layerCache[slidingAttentionIndex],
-                windowSize: config.slidingWindow)
+        func mask(_ index: Int, window: Int? = nil) -> MLXFast.ScaledDotProductAttentionMaskMode {
+            if let paddingMask {
+                let causal = createCausalMask(n: h.dim(1), offset: 0, windowSize: window)
+                return .array(causal & paddingMask.reshaped(h.dim(0), 1, 1, h.dim(1)))
+            }
+            return createAttentionMask(h: h, cache: layerCache[index], windowSize: window)
         }
+
+        let fullMask = mask(fullAttentionIndex)
+        let slidingMask =
+            slidingAttentionIndex.map { mask($0, window: config.slidingWindow) } ?? .none
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
@@ -629,6 +630,34 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
         super.init()
     }
 
+    // Layers of each kind share one mask, so they must expose the same key positions.
+    func validateCache(_ cache: [KVCache]) throws {
+        guard cache.count == config.hiddenLayers else {
+            throw VLMError.processing("Expected one Muse Glimmer cache per decoder layer")
+        }
+        var layouts = [String: (Int?, Int, Int)]()
+        var seen = Set<ObjectIdentifier>()
+        for (index, layer) in cache.enumerated() {
+            let kind = config.layerTypes[index]
+            let rotating = layer as? RotatingKVCache
+            let layout = (
+                layer.maxSize, rotating?.preservedPrefixTokens ?? 0, layer.evictedTokenCount
+            )
+            guard layer.offset == cache[0].offset,
+                seen.insert(ObjectIdentifier(layer as AnyObject)).inserted,
+                layouts[kind].map({ $0 == layout }) ?? true,
+                layer is KVCacheSimple || layer is QuantizedKVCacheProtocol
+                    || layer is KVCacheAttentionProtocol || layer is TurboQuantKVCache
+            else { throw VLMError.processing("Incompatible Muse Glimmer cache at layer \(index)") }
+            if kind == "sliding_attention" {
+                guard let rotating, let size = rotating.maxSize, size <= config.slidingWindow,
+                    rotating.preservedPrefixTokens == 0
+                else { throw VLMError.processing("Expected a sliding cache at layer \(index)") }
+            }
+            layouts[kind] = layout
+        }
+    }
+
     /// Sliding layers get a rotating cache bounded by the architecture window;
     /// full layers honor the requested capacity and are otherwise unbounded.
     ///
@@ -648,10 +677,11 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
     func callAsFunction(
         _ inputs: MLXArray? = nil,
         cache: [KVCache]? = nil,
-        inputEmbedding: MLXArray? = nil
+        inputEmbedding: MLXArray? = nil, paddingMask: MLXArray? = nil
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
-        let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding)
+        let out = model(
+            inputs, cache: optionalCache, inputEmbedding: inputEmbedding, paddingMask: paddingMask)
 
         var logits = lmHead(out) * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
@@ -1197,7 +1227,9 @@ private final class MuseGlimmerVision: Module {
     }
 }
 
-public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
+public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { [languageModel.model.embedTokens] }
+
     @ModuleInfo(key: "language_model") private var languageModel: MuseGlimmerLanguageModel
     @ModuleInfo(key: "vision_tower") private var visionTower: MuseGlimmerVisionModel?
     @ModuleInfo(key: "vision_adapter") private var visionAdapter: MuseGlimmerVisionAdapter?
@@ -1279,27 +1311,46 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         return concatenated(features, axis: 0)
     }
 
-    /// Token embeddings with any image and video features spliced in, always shaped
-    /// `[1, length, hidden]`.
-    ///
-    /// The rank is part of the contract: ``prepare(_:cache:state:prefill:)``
-    /// chunks along axis 1, so a 2-D result would silently chunk along the hidden
-    /// dimension instead of the sequence.
+    private func checkedGrid(_ grid: [THW]?, pixels: MLXArray, pool: Int) throws -> [THW] {
+        let vision = config.visionConfiguration
+        let factor = vision.mergeSize * pool
+        let width = vision.patchTemporal * 3 * vision.patchSize * vision.patchSize
+        guard let grid, !grid.isEmpty, pixels.ndim == 2, pixels.dim(1) == width, factor > 0 else {
+            throw VLMError.processing("Expected Muse Glimmer patch rows and a nonempty grid")
+        }
+        var remaining = pixels.dim(0)
+        for frame in grid {
+            guard frame.t > 0, frame.h > 0, frame.w > 0,
+                frame.h % factor == 0, frame.w % factor == 0,
+                frame.t <= remaining / frame.h / frame.w
+            else { throw VLMError.processing("Invalid Muse Glimmer patch grid") }
+            remaining -= frame.product
+        }
+        guard remaining == 0 else { throw VLMError.processing("Unmatched Muse Glimmer patches") }
+        return grid
+    }
+
     private func mediaEmbeddings(
         _ ids: MLXArray, image: LMInput.ProcessedImage?, video: LMInput.ProcessedVideo?
     ) throws -> MLXArray? {
         guard image != nil || video != nil else { return nil }
+        guard ids.dim(0) == 1 else {
+            throw VLMError.processing("Muse Glimmer expects one media prompt at a time")
+        }
         let embeddings = languageModel.model.embed(ids)
 
         // Features are already normalized by `perception_emb_norm`; they deliberately do
         // not go through `embed_norm`.
         var media = [(tokenId: Int, features: MLXArray)]()
         if let image {
-            media.append((config.imageTokenId, try encode(image.pixels, grid: image.frames ?? [])))
+            let grid = try checkedGrid(image.frames, pixels: image.pixels, pool: 1)
+            media.append((config.imageTokenId, try encode(image.pixels, grid: grid)))
         }
         if let video {
-            media.append(
-                (config.videoTokenId, try videoFeatures(video.pixels, grid: video.frames ?? [])))
+            let grid = try checkedGrid(
+                video.frames, pixels: video.pixels, pool: config.visionConfiguration.videoPoolFactor
+            )
+            media.append((config.videoTokenId, try videoFeatures(video.pixels, grid: grid)))
         }
 
         let tokenIds = ids.asArray(Int.self)
@@ -1322,10 +1373,23 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         _ input: LMInput, cache: [any KVCache], state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let convertedCache = cache.compactMap { $0 as KVCache }
+        guard input.audio == nil else {
+            throw VLMError.processing("Muse Glimmer does not support audio")
+        }
+        guard input.text.masksNothing else {
+            throw VLMError.processing("Muse Glimmer cached generation requires unpadded tokens")
+        }
+        guard input.multimodalTokenTypes == nil, input.image?.positionIds == nil,
+            input.video?.positionIds == nil
+        else { throw VLMError.processing("Muse Glimmer derives media positions from patch grids") }
+        try languageModel.validateCache(cache)
 
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
+
+        guard tokens.ndim == 2, tokens.size > 0 else {
+            throw VLMError.processing("Expected nonempty Muse Glimmer token sequences")
+        }
 
         // Embed text one chunk at a time. Only media prompts need a full placeholder map.
         let embeddings = try mediaEmbeddings(tokens, image: input.image, video: input.video)
@@ -1343,14 +1407,27 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // could not express.
         let totalPositions = tokens.dim(1)
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel.model(nil, cache: convertedCache, inputEmbedding: chunk(range))
+            _ = languageModel.model(nil, cache: cache, inputEmbedding: chunk(range))
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
         let result = languageModel(
-            nil, cache: convertedCache, inputEmbedding: chunk(processed ..< totalPositions))
+            nil, cache: cache, inputEmbedding: chunk(processed ..< totalPositions))
         prefill.progress?(totalPositions, totalPositions)
         return .logits(result)
+    }
+
+    /// Padding is local to an uncached forward. KV caches do not retain a padding mask.
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        guard let mask = input.mask else { return languageModel(input.tokens, cache: cache) }
+        if let cache {
+            precondition(
+                input.masksNothing, "Muse Glimmer cached generation requires unpadded tokens")
+            return languageModel(input.tokens, cache: cache)
+        }
+        return languageModel(input.tokens, paddingMask: mask .== 1)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -1766,16 +1843,16 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
+        guard input.audios.isEmpty else {
+            throw VLMError.processing("Muse Glimmer does not support audio")
+        }
         let messages = Qwen2VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
         let promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
 
         guard !input.images.isEmpty || !input.videos.isEmpty else {
-            // No attention mask: a batch of one has nothing to pad, the language model never
-            // reads `LMInput.text.mask` (its layer masks come from the KV caches), and a
-            // non-nil mask makes `ChatSession` treat the turn as non-resumable, vetoing
-            // prompt-cache reuse and re-prefilling the conversation on every agentic turn.
+            // An unpadded turn needs no mask. Even an all-ones mask disables ChatSession reuse.
             let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
             return LMInput(text: .init(tokens: promptArray))
         }
@@ -1852,7 +1929,9 @@ extension MuseGlimmer: PreparedInputSplitting {
     public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
         -> LMInput?
     {
-        guard input.audio == nil, input.text.masksNothing else { return nil }
+        guard input.audio == nil, input.text.masksNothing, input.multimodalTokenTypes == nil,
+            input.image?.positionIds == nil, input.video?.positionIds == nil
+        else { return nil }
         let tokens = input.text.tokens
         guard tokens.ndim == 2, tokens.dim(0) == 1 else { return nil }
         let ids = tokens.asArray(Int.self)

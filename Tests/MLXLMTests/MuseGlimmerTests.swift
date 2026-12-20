@@ -862,6 +862,75 @@ struct MuseGlimmerForwardTests {
         #expect(output.logits.dim(-1) == 64)
     }
 
+    @Test("padding cannot affect uncached logits or enter the generation cache")
+    func paddingMask() throws {
+        let model = try Self.model()
+        let mask = MLXArray([0, 0, 1, 1, 1] as [Int32])
+        let input = LMInput(tokens: MLXArray([5, 6, 1, 2, 3] as [Int32]), mask: mask)
+        let other = LMInput(tokens: MLXArray([9, 4, 1, 2, 3] as [Int32]), mask: mask)
+        let a = model(input.text, cache: nil, state: nil).logits
+        let b = model(other.text, cache: nil, state: nil).logits
+        #expect(arrayEqual(a[0, 2...], b[0, 2...]).item(Bool.self))
+
+        let cache = try model.newCache(parameters: nil)
+        #expect(throws: VLMError.self) {
+            _ = try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: 2))
+        }
+        #expect(cache.allSatisfy { $0.offset == 0 })
+    }
+
+    @Test("incompatible caches fail before the first prefill chunk")
+    func incompatibleCaches() throws {
+        let model = try Self.model()
+        let input = LMInput(tokens: MLXArray(0 ..< Int32(13)))
+        let cache = try model.newCache(parameters: nil)
+        var recurrent = cache
+        recurrent[4] = MambaCache()
+        var unbounded = cache
+        unbounded[1] = KVCacheSimple()
+        var mismatch = cache
+        mismatch[2] = RotatingKVCache(maxSize: 4)
+        var aliased = cache
+        aliased[2] = cache[1]
+        var stale = cache
+        let advanced = KVCacheSimple()
+        advanced.offset = 1
+        stale[4] = advanced
+        for invalid in [Array(cache.dropLast()), recurrent, unbounded, mismatch, aliased, stale] {
+            #expect(throws: VLMError.self) {
+                _ = try model.prepare(
+                    input, cache: invalid, state: nil, prefill: .init(stepSize: 4))
+            }
+            #expect(cache.allSatisfy { $0.offset == 0 })
+        }
+    }
+
+    @Test("unsupported audio and malformed media fail before vision or prefill")
+    func invalidMedia() async throws {
+        let processor = MuseGlimmerProcessor(
+            MuseGlimmerProcessorConfiguration(), tokenizer: MuseGlimmerStubTokenizer())
+        await #expect(throws: VLMError.self) {
+            _ = try await processor.prepare(
+                input: UserInput(prompt: "hello", audios: [.url(URL(fileURLWithPath: "/audio"))]))
+        }
+        let model = try Self.model()
+        let text = LMInput.Text(tokens: MLXArray([1, 7, 8] as [Int32]))
+        let pixels = MLXArray.zeros([4, 1176])
+        let cache = try model.newCache(parameters: nil)
+        for input in [
+            LMInput(text: text, audio: .init(samples: MLXArray.zeros([10]))),
+            LMInput(text: text, image: .init(pixels: pixels, frames: nil)),
+            LMInput(text: text, video: .init(pixels: pixels, frames: [])),
+            LMInput(text: text, video: .init(pixels: pixels, frames: [THW(1, 0, 2)])),
+            LMInput(text: text, image: .init(pixels: pixels, frames: [THW(1, 2, 4)])),
+        ] {
+            #expect(throws: VLMError.self) {
+                _ = try model.prepare(input, cache: cache, state: nil, prefill: .init())
+            }
+        }
+        #expect(cache.allSatisfy { $0.offset == 0 })
+    }
+
     @Test("chunked text embeddings preserve logits and cache across the sliding window")
     func textChunkParity() throws {
         let model = try Self.model()
@@ -1124,9 +1193,7 @@ struct MuseGlimmerQuantizedCacheTests {
 @Suite("MuseGlimmer text-only prepare")
 struct MuseGlimmerTextOnlyPrepareTests {
 
-    /// A text-only turn must not carry an attention mask: a batch of one has nothing to pad, the
-    /// model never reads `LMInput.text.mask`, and `ChatSession` treats a masked input as
-    /// non-resumable, vetoing prompt-cache reuse on every agentic turn.
+    /// ChatSession declines prompt-cache reuse when the input carries a mask.
     @Test("text-only input carries no attention mask")
     func noMaskWithoutImages() async throws {
         let processor = MuseGlimmerProcessor(
@@ -1824,6 +1891,42 @@ struct MuseGlimmerPackedCheckpointTests {
                 prefill: PrefillParameters())
         else { throw VLMError.processing("expected logits") }
         return output.logits
+    }
+
+    @Test("converted weights reload exactly with resident and file-backed input embeddings")
+    func convertedReload() throws {
+        let (packed, converted) = try Self.writeCheckpoints()
+        defer { try? FileManager.default.removeItem(at: packed.deletingLastPathComponent()) }
+        let original = try MuseGlimmerForwardTests.model()
+        try loadWeights(modelDirectory: packed, model: original, componentLoading: .immediate)
+        let source = try loadModelCheckpoint(urls: [
+            packed.appendingPathComponent("model.safetensors")
+        ])
+        let checkpoint = try original.prepareCheckpoint(source)
+        try save(
+            arrays: checkpoint.weights, url: converted.appendingPathComponent("model.safetensors"))
+
+        for (directory, storage) in [
+            (converted, EmbeddingStoragePolicy.resident), (converted, .backed), (packed, .backed),
+        ] {
+            let model = try MuseGlimmerForwardTests.model()
+            try loadWeights(
+                modelDirectory: directory, model: model,
+                perLayerQuantization: directory == converted
+                    ? checkpoint.perLayerQuantization : nil,
+                componentLoading: .immediate,
+                embeddingStorage: storage)
+            #if canImport(Darwin)
+            #expect(
+                (model.inputOnlyEmbeddings.first is FileBackedQuantizedEmbedding)
+                    == (storage == .backed))
+            #endif
+            for image in [false, true] {
+                let expected = try Self.logits(original, image: image)
+                let actual = try Self.logits(model, image: image)
+                #expect(arrayEqual(actual, expected).item(Bool.self))
+            }
+        }
     }
 
     @Test(
