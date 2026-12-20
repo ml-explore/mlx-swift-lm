@@ -979,11 +979,18 @@ private class MuseGlimmerPatchEmbedder: Module {
 
     func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
         let embeddings = patchEmbedding(pixelValues)
+        // Temporal groups of one video share the same spatial position table.
+        let shared = grid.count == 1 && grid[0].t > 1
+        let spatialGrid = shared ? [THW(1, grid[0].h, grid[0].w)] : grid
         let positions = museInterpolatedPositionEmbeddings(
-            grid: grid, side: side, ijOrder: usesIJPositionEncoding
+            grid: spatialGrid, side: side, ijOrder: usesIJPositionEncoding
         ) {
             positionEmbeddingTable($0)
         }.asType(embeddings.dtype)
+        if shared {
+            let groups = embeddings.reshaped(grid[0].t, positions.dim(0), -1)
+            return (groups + positions).reshaped(embeddings.shape)
+        }
         return embeddings + positions
     }
 }
@@ -1286,28 +1293,43 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, InputOnlyE
         return perceptionEmbNorm(features)
     }
 
-    /// Encodes video a few temporal groups at a time. The tower attends, pools and merges
-    /// within one group, so the chunks give the same features as one pass, with peak memory
-    /// bounded by the chunk instead of the clip. Two typical 48×80 groups fit in 8192 patches.
-    func videoFeatures(
-        _ pixelValues: MLXArray, grid: [THW], patchesPerChunk: Int = 8192
+    /// Keep each image or temporal group intact because its patches attend to one another.
+    /// A single group larger than the budget runs alone.
+    func visionFeatures(
+        _ pixels: MLXArray, grid: [THW], poolFactor: Int, patchesPerChunk: Int = 8192
     ) throws -> MLXArray {
+        if pixels.dim(0) <= patchesPerChunk || (grid.count == 1 && grid[0].t == 1) {
+            return try encode(pixels, grid: grid, poolFactor: poolFactor)
+        }
+
         var features = [MLXArray]()
-        var row = 0
-        for video in grid {
-            let patchesPerGroup = video.h * video.w
-            let groupsPerChunk = max(1, patchesPerChunk / patchesPerGroup)
-            for first in stride(from: 0, to: video.t, by: groupsPerChunk) {
-                let groups = min(groupsPerChunk, video.t - first)
-                let rows = groups * patchesPerGroup
-                let chunk = try encode(
-                    pixelValues[row ..< (row + rows)], grid: [THW(groups, video.h, video.w)],
-                    poolFactor: config.visionConfiguration.videoPoolFactor)
-                eval(chunk)
-                features.append(chunk)
-                row += rows
+        var chunk = [THW]()
+        var start = 0
+        var rows = 0
+
+        func flush() throws {
+            let output = try encode(
+                pixels[start ..< (start + rows)], grid: chunk, poolFactor: poolFactor)
+            // Materialize the features so the tower's temporary buffers can be reused.
+            eval(output)
+            features.append(output)
+            start += rows
+            rows = 0
+            chunk.removeAll(keepingCapacity: true)
+        }
+
+        for frame in grid {
+            let area = frame.h * frame.w
+            var remaining = frame.t
+            while remaining > 0 {
+                if rows > 0 && rows + area > patchesPerChunk { try flush() }
+                let count = min(remaining, max(1, (patchesPerChunk - rows) / area))
+                chunk.append(THW(count, frame.h, frame.w))
+                rows += count * area
+                remaining -= count
             }
         }
+        try flush()
         return concatenated(features, axis: 0)
     }
 
@@ -1344,13 +1366,17 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, InputOnlyE
         var media = [(tokenId: Int, features: MLXArray)]()
         if let image {
             let grid = try checkedGrid(image.frames, pixels: image.pixels, pool: 1)
-            media.append((config.imageTokenId, try encode(image.pixels, grid: grid)))
+            media.append(
+                (config.imageTokenId, try visionFeatures(image.pixels, grid: grid, poolFactor: 1)))
         }
         if let video {
-            let grid = try checkedGrid(
-                video.frames, pixels: video.pixels, pool: config.visionConfiguration.videoPoolFactor
-            )
-            media.append((config.videoTokenId, try videoFeatures(video.pixels, grid: grid)))
+            let pool = config.visionConfiguration.videoPoolFactor
+            let grid = try checkedGrid(video.frames, pixels: video.pixels, pool: pool)
+            media.append(
+                (
+                    config.videoTokenId,
+                    try visionFeatures(video.pixels, grid: grid, poolFactor: pool)
+                ))
         }
 
         let tokenIds = ids.asArray(Int.self)

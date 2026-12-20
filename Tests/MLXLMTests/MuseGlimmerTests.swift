@@ -1597,12 +1597,36 @@ struct MuseGlimmerVideoTests {
         return (pixels, grid)
     }
 
+    @Test("image chunks preserve order across mixed grids and an oversized image")
+    func imageChunkParity() throws {
+        let model = try Self.model()
+        let grid = [THW(1, 4, 8), THW(1, 8, 4), THW(1, 8, 12), THW(1, 4, 4)]
+        let pixels = uniform(-1 ..< 1, [176, 1176], key: MLXRandom.key(9))
+        let whole = try model.visionFeatures(pixels, grid: grid, poolFactor: 1)
+        let chunked = try model.visionFeatures(
+            pixels, grid: grid, poolFactor: 1, patchesPerChunk: 64)
+        #expect(whole.dim(0) == 44)
+        #expect(arrayEqual(chunked, whole).item(Bool.self))
+    }
+
+    @Test("sharing spatial positions across temporal groups preserves video features")
+    func sharedVideoPositions() throws {
+        let model = try Self.model()
+        let pixels = uniform(-1 ..< 1, [192, 1176], key: MLXRandom.key(43))
+        let shared = try model.visionFeatures(pixels, grid: [THW(2, 8, 12)], poolFactor: 2)
+        let separate = try model.visionFeatures(
+            pixels, grid: [THW(1, 8, 12), THW(1, 8, 12)], poolFactor: 2)
+        #expect(arrayEqual(shared, separate).item(Bool.self))
+    }
+
     @Test("video encoded a temporal group at a time matches one pass")
     func chunkedEncodingIsExact() throws {
         let model = try Self.model()
         let (pixels, grid) = Self.videoPixels()
-        let whole = try model.videoFeatures(pixels, grid: grid, patchesPerChunk: .max)
-        let chunked = try model.videoFeatures(pixels, grid: grid, patchesPerChunk: 64)
+        let pool = model.config.visionConfiguration.videoPoolFactor
+        let whole = try model.visionFeatures(pixels, grid: grid, poolFactor: pool)
+        let chunked = try model.visionFeatures(
+            pixels, grid: grid, poolFactor: pool, patchesPerChunk: 64)
         #expect(whole.shape == [3 * 4 + 2, 32])
         #expect(allClose(chunked, whole, atol: 1e-5).item(Bool.self))
     }
