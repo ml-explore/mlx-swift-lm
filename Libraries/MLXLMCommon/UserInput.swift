@@ -237,6 +237,11 @@ public struct UserInput: Sendable {
 
                 var array: MLXArray = array
 
+                // A scalar takes the array's type, and an int8 array traps on 255.
+                if array.dtype != .uint8 {
+                    array = array.asType(.float32)
+                }
+
                 // convert to 0 .. 255
                 if array.max().item(Float.self) <= 1.0 {
                     array = array * 255
@@ -263,6 +268,9 @@ public struct UserInput: Sendable {
                     throw UserInputError.arrayError(
                         "channel dimension must be last and 3/4: \(array.shape)")
                 }
+
+                // CIImage reads one byte per component.
+                array = clip(array, min: 0, max: 255).asType(.uint8)
 
                 let arrayData = array.asData()
                 let (H, W, _) = array.shape3
