@@ -1649,11 +1649,17 @@ struct MuseGlimmerVideoTests {
         let model = try Self.model()
         let grid = [THW(1, 4, 8), THW(1, 8, 4), THW(1, 8, 12), THW(1, 4, 4)]
         let pixels = uniform(-1 ..< 1, [176, 1176], key: MLXRandom.key(9))
-        let whole = try model.visionFeatures(pixels, grid: grid, poolFactor: 1)
-        let chunked = try model.visionFeatures(
-            pixels, grid: grid, poolFactor: 1, patchesPerChunk: 64)
-        #expect(whole.dim(0) == 44)
-        #expect(arrayEqual(chunked, whole).item(Bool.self))
+        // Chunks change the matmul row count, which changes the reduction order on some
+        // backends. The CPU does, so this check holds without relying on the local GPU.
+        for device in [Device.gpu, Device.cpu] {
+            try Device.withDefaultDevice(device) {
+                let whole = try model.visionFeatures(pixels, grid: grid, poolFactor: 1)
+                let chunked = try model.visionFeatures(
+                    pixels, grid: grid, poolFactor: 1, patchesPerChunk: 64)
+                #expect(whole.dim(0) == 44)
+                #expect(allClose(chunked, whole, atol: 1e-5).item(Bool.self))
+            }
+        }
     }
 
     @Test("sharing spatial positions across temporal groups preserves video features")
