@@ -655,6 +655,33 @@ public protocol UserInputProcessor: Sendable {
     func prepare(input: UserInput) async throws -> LMInput
 }
 
+/// Optional processor capability for planning a video prompt without decoding frames.
+public protocol VideoTokenEstimating: UserInputProcessor {
+    /// Pass display dimensions in pixels, duration in seconds, and the intended sampling policy.
+    /// Decoding can skip frames or return different timestamps, so this is not an upper bound.
+    func estimateVideoTokens(
+        width: Int, height: Int, duration: Double, processing: UserInput.VideoProcessing
+    ) throws -> VideoTokenEstimate
+}
+
+/// The estimated prompt cost of one expanded video, excluding surrounding chat text.
+public struct VideoTokenEstimate: Sendable, Equatable {
+    /// Requested samples after applying the processor cap, before temporal grouping.
+    public let sampledFrames: Int
+    /// Positions occupied by visual features.
+    public let visualTokens: Int
+    /// Video markers, separators and timestamp labels.
+    public let overheadTokens: Int
+
+    public var totalTokens: Int { visualTokens + overheadTokens }
+
+    public init(sampledFrames: Int, visualTokens: Int, overheadTokens: Int) {
+        self.sampledFrames = sampledFrames
+        self.visualTokens = visualTokens
+        self.overheadTokens = overheadTokens
+    }
+}
+
 /// Applies a configured message generator before delegating input processing.
 ///
 /// This lets a model configuration override a VLM processor's built-in generator without

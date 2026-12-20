@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -1705,7 +1706,7 @@ func museSmartResize(height: Int, width: Int, factor: Int, maxTokens: Int) -> (I
     return (best.0 * factor, best.1 * factor)
 }
 
-public struct MuseGlimmerProcessor: UserInputProcessor {
+public struct MuseGlimmerProcessor: VideoTokenEstimating {
     private let config: MuseGlimmerProcessorConfiguration
     private let tokenizer: any Tokenizer
 
@@ -1794,6 +1795,57 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         tokenizer.convertTokenToId(token) ?? fallback
     }
 
+    private func videoResizeFactor() throws -> Int {
+        let image = config.imageProcessor
+        let video = config.videoProcessor
+        guard video.compressionRatio > 0, video.fps.isFinite, video.fps > 0,
+            video.maximumFrames > 0, video.maximumGroupTokens > 0,
+            image.patchSize > 0, image.mergeSize > 0, image.temporalPatchSize > 0
+        else {
+            throw VLMError.processing("Invalid Muse Glimmer video processor configuration")
+        }
+        let pool = Int(Double(video.compressionRatio).squareRoot())
+        guard pool * pool == video.compressionRatio else {
+            throw VLMError.processing("Invalid Muse Glimmer video compression ratio")
+        }
+        return image.patchSize * image.mergeSize * pool
+    }
+
+    // Drop an incomplete final group. Patchify repeats a lone frame to fill the first group.
+    private func videoFrameCount(_ sampled: Int) -> Int {
+        let temporal = config.imageProcessor.temporalPatchSize
+        return max(1, sampled / temporal * temporal)
+    }
+
+    public func estimateVideoTokens(
+        width: Int, height: Int, duration: Double, processing: UserInput.VideoProcessing
+    ) throws -> VideoTokenEstimate {
+        let factor = try videoResizeFactor()
+        let video = config.videoProcessor
+        let fps = processing.targetFramesPerSecond ?? video.fps
+        let time = CMTime(seconds: duration, preferredTimescale: 1_000_000_000)
+        guard width > 0, height > 0, time.isNumeric, time.seconds > 0,
+            (processing.targetFrames ?? 1) > 0, fps.isFinite, fps > 0,
+            time.seconds * fps < Double(Int.max)
+        else {
+            throw VLMError.processing("Invalid video dimensions, duration or sampling policy")
+        }
+
+        let times = MediaProcessing.sampleTimes(
+            duration: time, processing: processing, targetFPS: { _ in video.fps },
+            maxFrames: video.maximumFrames)
+        let starts = stride(
+            from: 0, to: videoFrameCount(times.count), by: config.imageProcessor.temporalPatchSize
+        ).map { times[$0].seconds }
+        let (h, w) = museSmartResize(
+            height: height, width: width, factor: factor, maxTokens: video.maximumGroupTokens)
+        // Expand only the framing and labels. Visual placeholders can number in the thousands.
+        let overhead = videoTokens(startTimes: starts, tokensPerGroup: 0).count
+        return VideoTokenEstimate(
+            sampledFrames: times.count, visualTokens: starts.count * (h / factor) * (w / factor),
+            overheadTokens: overhead)
+    }
+
     /// Samples, resizes, normalizes and patchifies one video.
     ///
     /// Frames are sampled at the checkpoint's rate unless `processing` sets a count or a
@@ -1808,11 +1860,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     {
         let imageConfig = config.imageProcessor
         let videoConfig = config.videoProcessor
-        let pool = Int(Double(videoConfig.compressionRatio).squareRoot())
-        guard pool * pool == videoConfig.compressionRatio, videoConfig.fps > 0 else {
-            throw VLMError.processing("Invalid Muse Glimmer video processor configuration")
-        }
-        let factor = imageConfig.patchSize * imageConfig.mergeSize * pool
+        let factor = try videoResizeFactor()
 
         let sequence = try await MediaProcessing.asProcessedSequence(
             video, processing: processing.video, targetFPS: { _ in videoConfig.fps },
@@ -1835,10 +1883,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             throw VLMError.processing("Muse Glimmer video frames must all have one size")
         }
 
-        // The reference samples whole temporal groups: an odd count drops its last frame,
-        // and a single frame repeats.
         let temporal = imageConfig.temporalPatchSize
-        let count = max(1, sequence.frames.count / temporal * temporal)
+        let count = videoFrameCount(sequence.frames.count)
         let frames = concatenated(Array(sequence.frames.prefix(count)), axis: 0)
         let gridH = frames.dim(2) / imageConfig.patchSize
         let gridW = frames.dim(3) / imageConfig.patchSize

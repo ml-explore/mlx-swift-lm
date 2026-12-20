@@ -1557,6 +1557,53 @@ struct MuseGlimmerVideoTests {
         #expect(input.text.tokens.asArray(Int.self) == expected)
     }
 
+    @Test("metadata estimates match prepared video tokens for whole and partial groups")
+    func estimateParity() async throws {
+        let processor = try Self.processor()
+        let frames = (0 ... 4).map { index in
+            UserInput.VideoFrame(
+                image: .ciImage(
+                    CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 168, height: 112))),
+                timeStamp: CMTime(value: Int64(index * 10), timescale: 1))
+        }
+        for count in [1, 3, 5] {
+            let sampling = UserInput.VideoProcessing(targetFrames: count)
+            let estimate = try processor.estimateVideoTokens(
+                width: 168, height: 112, duration: 40, processing: sampling)
+            let input = try await processor.prepare(
+                input: UserInput(
+                    chat: [.user("?", videos: [.frames(frames)])],
+                    processing: .init(video: sampling)))
+            let ids = input.text.tokens.asArray(Int.self)
+            #expect(estimate.sampledFrames == count)
+            #expect(estimate.visualTokens == ids.filter { $0 == 200_091 }.count)
+            // The stub template surrounds the video with two text tokens.
+            #expect(estimate.totalTokens == ids.count - 2)
+        }
+    }
+
+    @Test("metadata estimates respect the checkpoint rate, frame cap and sampling overrides")
+    func estimateSampling() throws {
+        let processor: any VideoTokenEstimating = try Self.processor()
+        let estimate = try processor.estimateVideoTokens(
+            width: 1920, height: 1080, duration: 32, processing: .init())
+        #expect(estimate.sampledFrames == 64)
+        #expect(estimate.visualTokens == 32 * 252)
+        let capped = try processor.estimateVideoTokens(
+            width: 1080, height: 1920, duration: 100, processing: .init(targetFramesPerSecond: 8))
+        #expect(capped.sampledFrames == 600)
+        #expect(capped.visualTokens == 300 * 252)
+        #expect(throws: VLMError.self) {
+            try processor.estimateVideoTokens(
+                width: 0, height: 1080, duration: 32, processing: .init())
+        }
+        #expect(throws: VLMError.self) {
+            try processor.estimateVideoTokens(
+                width: 1920, height: 1080, duration: 32,
+                processing: .init(targetFramesPerSecond: .infinity))
+        }
+    }
+
     /// A caller's frame count, as Lampo sets one. Three frames are one whole temporal
     /// group and a dropped third frame, as the reference samples them.
     @Test("an odd frame count drops its last frame instead of repeating it")
