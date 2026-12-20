@@ -86,6 +86,21 @@ final class RingSlidingKVCacheTests: XCTestCase {
         XCTAssertEqual(cache.prefillLength, 3)
     }
 
+    func testLayerClassificationSurvivesPrefillWrapCopyAndRestore() throws {
+        let cache = RingSlidingKVCache(windowSize: 2)
+        XCTAssertEqual(CacheLayerKind(cache: cache), .attention(maxSize: nil))
+        let (pk, pv) = prefill(length: 3)
+        _ = cache.update(keys: pk, values: pv)
+        XCTAssertEqual(CacheLayerKind(cache: cache), .attention(maxSize: nil))
+        let (dk, dv) = prefill(length: 3, value: 8)
+        _ = cache.update(keys: dk, values: dv)
+        XCTAssertEqual(CacheLayerKind(cache: cache), .attention(maxSize: nil))
+        XCTAssertEqual(CacheLayerKind(cache: cache.copy()), .attention(maxSize: nil))
+        let restored = try RingSlidingKVCache.restore(
+            state: cache.state, metaState: cache.metaState)
+        XCTAssertEqual(CacheLayerKind(cache: restored), .attention(maxSize: nil))
+    }
+
     func testDecodeRingOverwritesWhileOffsetKeepsGrowing() {
         let window = 3
         let prefillLen = 5

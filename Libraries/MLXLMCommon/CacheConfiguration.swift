@@ -290,6 +290,9 @@ extension CacheLayerKind {
         switch cache {
         case let rotating as RotatingKVCache:
             self = .rotatingAttention(maxSize: rotating.maxSize ?? 0, keep: rotating.keepCount)
+        case is RingSlidingKVCache:
+            // The complete prompt can grow between turns. The ring owns its decode window.
+            self = .attention(maxSize: nil)
         case is MambaCache:
             self = .stateSpace
         case let list as CacheList:
