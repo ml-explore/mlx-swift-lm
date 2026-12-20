@@ -41,6 +41,9 @@ enum MuseGlimmerPackedCheckpoint {
             let layer = try PackedLayer(module, in: &checkpoint.weights)
             let groupSize = try layer.groupSize()
             let (scales, biases) = layer.affine(groupSize: groupSize)
+            // Stream the large language matrices so their temporary buffers can be reused.
+            // Keep vision lazy until the loader releases the original signed weights.
+            if groupSize == 128 { asyncEval(scales, biases) }
             checkpoint.weights["\(module).weight"] = layer.bytes.view(dtype: .uint32)
             checkpoint.weights["\(module).scales"] = scales
             checkpoint.weights["\(module).biases"] = biases
@@ -51,6 +54,11 @@ enum MuseGlimmerPackedCheckpoint {
             perLayerQuantization: layers)
         return checkpoint
     }
+}
+
+// Fuse the two nibble reads and addition into one pass over the packed bytes.
+private let nibbleSums: @Sendable (MLXArray) -> MLXArray = compile(shapeless: true) { bytes in
+    (bytes & 0x0F) + (bytes >> 4)
 }
 
 /// One packed module, removed from the checkpoint tensors.
@@ -114,9 +122,10 @@ private struct PackedLayer {
         let scale = repeated(self.scale, count: count, axis: -1)
         let bias = repeated(self.bias, count: count, axis: -1)
 
-        let codes = bits == 4 ? (bytes & 0x0F) + (bytes >> 4) : bytes
+        // MLX sums UInt8 into UInt32. Even 128 codes of 255 sum exactly in Float32.
+        let codes = bits == 4 ? nibbleSums(bytes) : bytes
         let meanCode =
-            codes.asType(.float32).reshaped(bytes.dim(0), scale.dim(-1), -1).sum(axis: -1)
+            codes.reshaped(bytes.dim(0), scale.dim(-1), -1).sum(axis: -1).asType(.float32)
             / Float(groupSize)
 
         let scales = scale.asType(.bfloat16)

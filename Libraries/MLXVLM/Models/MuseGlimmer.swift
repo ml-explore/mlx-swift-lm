@@ -576,6 +576,11 @@ private class MuseGlimmerTextModel: Module {
         super.init()
     }
 
+    func embed(_ ids: MLXArray) -> MLXArray {
+        let h = embedNorm(embedTokens(ids))
+        return h.ndim == 2 ? h.expandedDimensions(axis: 0) : h
+    }
+
     func callAsFunction(
         _ inputs: MLXArray?,
         cache: [KVCache?]? = nil,
@@ -585,7 +590,7 @@ private class MuseGlimmerTextModel: Module {
         if let inputEmbedding {
             h = inputEmbedding
         } else {
-            h = embedNorm(embedTokens(inputs!))
+            h = embed(inputs!)
         }
 
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
@@ -1251,10 +1256,9 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     /// Encodes video a few temporal groups at a time. The tower attends, pools and merges
     /// within one group, so the chunks give the same features as one pass, with peak memory
-    /// bounded by the chunk instead of the clip. vLLM's `_VISION_MAX_PATCHES_PER_CHUNK` sets
-    /// the default.
+    /// bounded by the chunk instead of the clip. Two typical 48×80 groups fit in 8192 patches.
     func videoFeatures(
-        _ pixelValues: MLXArray, grid: [THW], patchesPerChunk: Int = 16384
+        _ pixelValues: MLXArray, grid: [THW], patchesPerChunk: Int = 8192
     ) throws -> MLXArray {
         var features = [MLXArray]()
         var row = 0
@@ -1281,15 +1285,11 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     /// The rank is part of the contract: ``prepare(_:cache:state:prefill:)``
     /// chunks along axis 1, so a 2-D result would silently chunk along the hidden
     /// dimension instead of the sequence.
-    private func inputEmbeddings(
-        inputIds: MLXArray, image: LMInput.ProcessedImage?, video: LMInput.ProcessedVideo?
-    ) throws -> MLXArray {
-        let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
-        let textModel = languageModel.model
-        var embeddings = textModel.embedNorm(textModel.embedTokens(ids))
-        if embeddings.ndim == 2 {
-            embeddings = embeddings.expandedDimensions(axis: 0)
-        }
+    private func mediaEmbeddings(
+        _ ids: MLXArray, image: LMInput.ProcessedImage?, video: LMInput.ProcessedVideo?
+    ) throws -> MLXArray? {
+        guard image != nil || video != nil else { return nil }
+        let embeddings = languageModel.model.embed(ids)
 
         // Features are already normalized by `perception_emb_norm`; they deliberately do
         // not go through `embed_norm`.
@@ -1301,7 +1301,6 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
             media.append(
                 (config.videoTokenId, try videoFeatures(video.pixels, grid: video.frames ?? [])))
         }
-        guard !media.isEmpty else { return embeddings }
 
         let tokenIds = ids.asArray(Int.self)
         for (tokenId, features) in media {
@@ -1328,8 +1327,12 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
 
-        let embeddings = try inputEmbeddings(
-            inputIds: tokens, image: input.image, video: input.video)
+        // Embed text one chunk at a time. Only media prompts need a full placeholder map.
+        let embeddings = try mediaEmbeddings(tokens, image: input.image, video: input.video)
+        func chunk(_ range: Range<Int>) -> MLXArray {
+            if let embeddings { return embeddings[0..., range, 0...] }
+            return languageModel.model.embed(tokens[0..., range])
+        }
 
         // Chunked prefill is not optional here: a full-resolution image can add
         // thousands of tokens on top of the prompt, and a single pass through 52
@@ -1338,15 +1341,14 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // No mask is passed — the text model derives both the sliding and the
         // full mask from the per-layer caches, which a single `.causal` mode
         // could not express.
-        let totalPositions = embeddings.dim(1)
+        let totalPositions = tokens.dim(1)
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel(
-                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...])
+            _ = languageModel.model(nil, cache: convertedCache, inputEmbedding: chunk(range))
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
         let result = languageModel(
-            nil, cache: convertedCache, inputEmbedding: embeddings[0..., processed..., 0...])
+            nil, cache: convertedCache, inputEmbedding: chunk(processed ..< totalPositions))
         prefill.progress?(totalPositions, totalPositions)
         return .logits(result)
     }

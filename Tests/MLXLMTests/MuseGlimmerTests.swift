@@ -862,6 +862,34 @@ struct MuseGlimmerForwardTests {
         #expect(output.logits.dim(-1) == 64)
     }
 
+    @Test("chunked text embeddings preserve logits and cache across the sliding window")
+    func textChunkParity() throws {
+        let model = try Self.model()
+        let tokens = MLXArray((0 ..< 13).map { Int32($0 * 3) })
+        let cache = try model.newCache(parameters: nil)
+        guard
+            case .logits(let output) = try model.prepare(
+                LMInput(tokens: tokens), cache: cache, state: nil,
+                prefill: PrefillParameters(stepSize: 4))
+        else { throw VLMError.processing("expected logits") }
+
+        let reference = try model.newCache(parameters: nil)
+        let batched = tokens.expandedDimensions(axis: 0)
+        for start in stride(from: 0, to: 12, by: 4) {
+            _ = model(batched[0..., start ..< (start + 4)], cache: reference)
+            eval(reference)
+        }
+        let expected = model(batched[0..., 12...], cache: reference)
+        #expect(arrayEqual(output.logits, expected).item(Bool.self))
+        for (actual, wanted) in zip(cache, reference) {
+            #expect(actual.offset == wanted.offset)
+            #expect(actual.state.count == wanted.state.count)
+            for (a, b) in zip(actual.state, wanted.state) {
+                #expect(arrayEqual(a, b).item(Bool.self))
+            }
+        }
+    }
+
     @Test("image prefill splices features and produces logits")
     func imagePrefill() throws {
         let model = try Self.model()
@@ -1052,13 +1080,11 @@ struct MuseGlimmerQuantizedCacheTests {
 
     @Test("a 4-bit strategy compresses the full layers from the first token")
     func fullLayersStartCompressed() throws {
-        let model = MuseGlimmer(
-            try JSONDecoder().decode(
-                MuseGlimmerConfiguration.self,
-                from: Data(
-                    MuseGlimmerForwardTests.tinyJSON.replacingOccurrences(
-                        of: "\"head_dim\": 8", with: "\"head_dim\": 32"
-                    ).utf8)))
+        let json = MuseGlimmerForwardTests.tinyJSON.replacingOccurrences(
+            of: "\"head_dim\": 8", with: "\"head_dim\": 32")
+        let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8))
+        // The relative error of the 8-bit cache depends on the initial weights.
+        let model = withRandomState(MLXRandom.RandomState(seed: 42)) { MuseGlimmer(config) }
         var parameters = GenerateParameters()
         parameters.kvCache = KVCacheConfiguration(
             strategy: .affine(try .init(bits: 4, groupSize: 32)))
@@ -1069,7 +1095,13 @@ struct MuseGlimmerQuantizedCacheTests {
         #expect(cache.map { $0 is RotatingKVCache } == full.map { !$0 })
 
         let tokens = MLXArray((0 ..< 20).map { Int32($0 * 7 % 60) }).expandedDimensions(axis: 0)
-        _ = try Self.logits(model, cache, tokens)
+        let actual = try Self.logits(model, cache, tokens)
+        var explicit = try model.newCache(parameters: nil)
+        for i in full.indices where full[i] {
+            explicit[i] = QuantizedKVCache(groupSize: 32, bits: 4)
+        }
+        let expected = try Self.logits(model, explicit, tokens)
+        #expect(arrayEqual(actual, expected).item(Bool.self))
         #expect(cache.map { $0 is QuantizedKVCache } == full)
         #expect(cache.allSatisfy { $0.offset == 20 })
 
@@ -1689,6 +1721,20 @@ struct MuseGlimmerPackedCheckpointTests {
 
         let error = abs(weights - MLXArray(codes.map { Float($0) * scale })).max()
         #expect(error.item(Float.self) < 0.004 * scale)
+    }
+
+    @Test("INT8 bias correction uses the full unsigned group sum")
+    func unsignedGroupSum() throws {
+        // The shifted codes sum to 8160. A byte accumulator would wrap to 224.
+        let scale: Float = 1 + 3.0 / 1024
+        let source = ModelCheckpoint(weights: [
+            "m.weight": MLXArray(Array(repeating: Int8(127), count: 32), [1, 32]),
+            "m.weight_scale": MLXArray([scale], [1, 1]).asType(.float16),
+        ])
+        let checkpoint = try MuseGlimmerPackedCheckpoint.convert(source)
+        let bias = try #require(checkpoint.weights["m.biases"])
+        let expected = -128 * scale + 255 * (scale - 1)
+        #expect(bias.item(Float.self) == MLXArray(expected).asType(.bfloat16).item(Float.self))
     }
 
     /// The tiny model with every eligible matrix in a packed layout: the language model in
