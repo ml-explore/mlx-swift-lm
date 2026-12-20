@@ -270,10 +270,55 @@ public struct DecisionExecutionOptions: Sendable, Equatable {
     /// A question longer than the budget still runs, alone in its batch.
     public var tokenBudget: Int
 
+    /// A reading mode the model defines, one of ``DecisionCapabilities/modes``. `nil` reads
+    /// in the model's default mode.
+    public var mode: DecisionMode?
+
+    /// Model-specific settings, by the names in ``DecisionCapabilities/parameters``.
+    public var parameters: [String: DecisionJSON]
+
     /// Create execution options.
-    public init(tokenBudget: Int = 16_384) {
+    public init(
+        tokenBudget: Int = 16_384, mode: DecisionMode? = nil,
+        parameters: [String: DecisionJSON] = [:]
+    ) {
         self.tokenBudget = tokenBudget
+        self.mode = mode
+        self.parameters = parameters
     }
+
+    /// Options that read in `mode`, with optional model-specific `parameters`.
+    ///
+    /// ```swift
+    /// try await decider.predict(
+    ///     state: ticket, questions: questions,
+    ///     options: .mode("jevbench", parameters: ["attention_mode": "causal"]))
+    /// ```
+    public static func mode(_ mode: DecisionMode, parameters: [String: DecisionJSON] = [:])
+        -> Self
+    {
+        .init(mode: mode, parameters: parameters)
+    }
+}
+
+/// A reading mode a decision model defines, such as H2O-Lightning's `"jevbench"`.
+///
+/// Modes are names, not a closed set: each model lists its own in
+/// ``DecisionCapabilities/modes``. A string literal is a mode.
+public struct DecisionMode: RawRepresentable, Sendable, Hashable, ExpressibleByStringLiteral,
+    CustomStringConvertible
+{
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(stringLiteral value: String) {
+        self.init(rawValue: value)
+    }
+
+    public var description: String { rawValue }
 }
 
 /// The answer to one named question.
@@ -340,14 +385,30 @@ public struct DecisionCapabilities: Sendable, Hashable {
     /// The most levels a score question may have, if the model limits them.
     public let maximumScoreLevels: Int?
 
+    /// The reading modes ``DecisionExecutionOptions/mode`` may name. Empty when the model
+    /// reads one way.
+    public let modes: Set<DecisionMode>
+
+    /// The mode a request without one reads in.
+    public let defaultMode: DecisionMode?
+
+    /// The names ``DecisionExecutionOptions/parameters`` may use.
+    public let parameters: Set<String>
+
     init(
         questionKinds: Set<DecisionQuestionKind>,
         media: Set<DecisionMediaKind>,
-        maximumScoreLevels: Int? = nil
+        maximumScoreLevels: Int? = nil,
+        modes: Set<DecisionMode> = [],
+        defaultMode: DecisionMode? = nil,
+        parameters: Set<String> = []
     ) {
         self.questionKinds = questionKinds
         self.media = media
         self.maximumScoreLevels = maximumScoreLevels
+        self.modes = modes
+        self.defaultMode = defaultMode
+        self.parameters = parameters
     }
 }
 
@@ -395,6 +456,10 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
     case invalidAudio(String)
     /// An execution option is out of range.
     case invalidExecutionOption(name: String, value: Int)
+    /// The model has no such mode.
+    case unsupportedMode(DecisionMode)
+    /// The model has no such parameter, or it cannot take this value.
+    case invalidParameter(name: String, reason: String)
     /// The model returned malformed probabilities.
     case invalidProbabilities(String)
 
@@ -443,6 +508,10 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
             "Failed to load audio: \(message)"
         case .invalidExecutionOption(let name, let value):
             "\(name) must be positive, got \(value)"
+        case .unsupportedMode(let mode):
+            "This model has no mode '\(mode)'"
+        case .invalidParameter(let name, let reason):
+            "Parameter '\(name)': \(reason)"
         case .invalidProbabilities(let message):
             message
         }

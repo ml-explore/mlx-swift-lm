@@ -47,7 +47,7 @@ public final class DecisionContainer: ModelMemoryReporting {
 
     /// Evict cached on-demand components. Their next use loads them again.
     ///
-    /// d1-3B reads its vision tower for the first request with images and keeps it. Evict
+    /// d1-3B, OneJev and H2O-Lightning load vision on the first request with images. Evict
     /// `.vision` to give that memory back when only text requests follow.
     ///
     /// - Returns: The components whose cached modules were evicted.
@@ -112,6 +112,14 @@ func validateDecisionRequest(
     guard options.tokenBudget > 0 else {
         throw DecisionError.invalidExecutionOption(
             name: "tokenBudget", value: options.tokenBudget)
+    }
+    if let mode = options.mode, !capabilities.modes.contains(mode) {
+        throw DecisionError.unsupportedMode(mode)
+    }
+    if let name = options.parameters.keys.sorted().first(where: {
+        !capabilities.parameters.contains($0)
+    }) {
+        throw DecisionError.invalidParameter(name: name, reason: "this model has no such parameter")
     }
     if !request.images.isEmpty, !capabilities.media.contains(.images) {
         throw DecisionError.unsupportedMedia(.images)

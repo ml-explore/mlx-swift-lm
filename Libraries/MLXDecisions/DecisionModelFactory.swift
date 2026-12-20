@@ -57,9 +57,11 @@ public final class DecisionModelFactory: Sendable {
         useLatest: Bool = false,
         progressHandler: @Sendable @escaping (Progress) -> Void = { _ in }
     ) async throws -> DecisionContainer {
+        // H2O-Lightning's calibration head ships its weights as `.npz`.
         let resolved = try await resolve(
             configuration: configuration,
             from: downloader,
+            matching: modelDownloadPatterns + ["*.npz"],
             useLatest: useLatest,
             progressHandler: progressHandler)
         return try await loadContainer(
@@ -83,13 +85,13 @@ public final class DecisionModelFactory: Sendable {
 
     /// Whether `directory` holds a decision checkpoint this factory loads.
     ///
-    /// Reads `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json` to
-    /// select a model. Loading also requires compatible weights and a tokenizer.
+    /// Checks `config.json` and any decision metadata in `decision_config.json`
+    /// or `serve_config.json`. Loading also requires compatible weights and a tokenizer.
     ///
     /// - Parameter directory: Directory containing the model configuration.
     /// - Returns: `false` when the configuration names no supported decision model.
     /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
-    ///   ModernBERT `decision_config.json` is present but malformed.
+    ///   decision sidecar (`decision_config.json` or `serve_config.json`) is malformed.
     public func supports(_ directory: URL) throws -> Bool {
         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
     }
@@ -144,6 +146,14 @@ public final class DecisionModelFactory: Sendable {
             return try await loadDecisionModel(
                 resolved: resolved, modelID: modelID, using: tokenizerLoader
             ) { try D1Omni(configurationData: $0) }
+        case .h2oLightning:
+            guard let contract = descriptor.h2oLightning else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            let (model, tokenizer) = try await loadH2OLightning(
+                resolved: resolved, contract: contract, tokenizerLoader: tokenizerLoader)
+            return DecisionModelContainer(model: model, tokenizer: tokenizer)
+                .decisionContainer(modelID: modelID)
         case nil:
             throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
         }
@@ -166,32 +176,79 @@ public final class DecisionModelFactory: Sendable {
         return (D1(base, imageSettings: processor.imageSettings), context.tokenizer)
     }
 
+    /// Load the Qwen3.5 prompt reader and optional calibration head.
+    func loadH2OLightning(
+        resolved: ResolvedModelConfiguration, contract: H2OLightningContract,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> (H2OLightning, any Tokenizer) {
+        let directory = resolved.modelDirectory
+        let imageProcessing = try resolved.configurationFile("preprocessor_config.json") {
+            try JSONDecoder().decode(Qwen3VLProcessorConfiguration.self, from: $0)
+        }
+        let calibration = try contract.calibrationHead.flatMap { name in
+            try resolved.optionalConfigurationFile(name) {
+                try H2OLightningCalibration(manifest: $0, directory: directory)
+            }
+        }
+
+        let probes = try resolved.optionalConfigurationFile("tokenizer_contract.json") {
+            try JSONDecoder().decode(H2OLightningPrompt.TokenizerContract.self, from: $0)
+        }
+
+        // A decision looks up only the prompt and label rows of the tied table.
+        var resolved = resolved
+        if resolved.embeddingStorage == .automatic { resolved.embeddingStorage = .backed }
+        let (base, tokenizer) = try await loadModel(resolved: resolved, using: tokenizerLoader) {
+            let config = try JSONDecoder.json5().decode(Qwen35Configuration.self, from: $0)
+            guard config.modelType == "qwen3_5" else {
+                throw DecisionError.unsupportedModel("\(resolved.name) is not a Qwen3.5 model.")
+            }
+            let text = config.textConfiguration
+            if let calibration {
+                guard calibration.dimensions == text.hiddenSize,
+                    calibration.layers.allSatisfy({ (0 ..< text.hiddenLayers).contains($0) })
+                else {
+                    throw DecisionError.unsupportedModel(
+                        "The calibration head does not match the Qwen3.5 layers.")
+                }
+            }
+            guard
+                contract.labels.allSatisfy({ label in
+                    label.ids.allSatisfy { (0 ..< text.vocabularySize).contains($0) }
+                })
+            else {
+                throw DecisionError.unsupportedModel("serve_config.json has invalid label IDs.")
+            }
+            return Qwen35(forDecisions: config)
+        }
+        try probes?.check(tokenizer)
+        let model = H2OLightning(
+            base, contract: contract, calibration: calibration, imageProcessing: imageProcessing)
+        return (model, tokenizer)
+    }
+
     /// Load a decision model that has no generative counterpart: build it from `config.json`
     /// with `create`, load its weights and tokenizer, and wrap it.
-    func loadDecisionModel(
+    func loadDecisionModel<Model: DecisionModel>(
         resolved: ResolvedModelConfiguration,
         modelID: String,
         using tokenizerLoader: any TokenizerLoader,
-        create: (Data) throws -> any DecisionModel
+        create: (Data) throws -> Model
     ) async throws -> DecisionContainer {
-        let modelDirectory = resolved.modelDirectory
-        let configurationURL = modelDirectory.appending(component: "config.json")
-        let configData: Data
-        do {
-            configData = try Data(contentsOf: configurationURL)
-        } catch {
-            throw ModelFactoryError.configurationFileError(
-                configurationURL.lastPathComponent, resolved.name, error)
-        }
+        let (model, tokenizer) = try await loadModel(
+            resolved: resolved, using: tokenizerLoader, create: create)
+        return DecisionModelContainer(model: model, tokenizer: tokenizer)
+            .decisionContainer(modelID: modelID)
+    }
 
-        let baseConfig: BaseConfiguration
-        let model: any DecisionModel
-        do {
-            baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
-            model = try create(configData)
-        } catch let error as DecodingError {
-            throw ModelFactoryError.configurationDecodingError(
-                configurationURL.lastPathComponent, resolved.name, error)
+    private func loadModel<Model: BaseLanguageModel>(
+        resolved: ResolvedModelConfiguration, using tokenizerLoader: any TokenizerLoader,
+        create: (Data) throws -> Model
+    ) async throws -> (Model, any Tokenizer) {
+        let modelDirectory = resolved.modelDirectory
+        let (baseConfig, model) = try resolved.configurationFile("config.json") { data in
+            let config = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
+            return (config, try create(data))
         }
 
         async let tokenizerTask = tokenizerLoader.load(from: resolved.tokenizerDirectory)
@@ -203,48 +260,63 @@ public final class DecisionModelFactory: Sendable {
             embeddingStorage: resolved.embeddingStorage)
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
-        return DecisionModelContainer(model: model, tokenizer: tokenizer)
-            .decisionContainer(modelID: modelID)
+        return (model, tokenizer)
     }
 
     private func loadDescriptor(_ resolved: ResolvedModelConfiguration) throws
         -> DecisionDescriptor
     {
-        let url = resolved.modelDirectory.appending(component: "config.json")
-        var descriptor: DecisionDescriptor
-        do {
-            descriptor = try JSONDecoder.json5().decode(
-                DecisionDescriptor.self, from: Data(contentsOf: url))
-        } catch let error as DecodingError {
-            throw ModelFactoryError.configurationDecodingError(
-                url.lastPathComponent, resolved.name, error)
-        } catch {
-            throw ModelFactoryError.configurationFileError(
-                url.lastPathComponent, resolved.name, error)
+        var descriptor = try resolved.configurationFile("config.json") {
+            try JSONDecoder.json5().decode(DecisionDescriptor.self, from: $0)
         }
         if descriptor.modelType == "qwen3_5" {
             struct DecisionConfig: Decodable {
-                let format_id: String
+                let format_id: String?
             }
-            let marker = resolved.modelDirectory.appending(component: "decision_config.json")
-            descriptor.formatID = try? JSONDecoder().decode(
-                DecisionConfig.self, from: Data(contentsOf: marker)
-            ).format_id
-        }
-        if descriptor.modelType == "modernbert" {
-            let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
-            // Optional: a ModernBERT checkpoint without it is not a GLiDE decision model.
-            if let data = try? Data(contentsOf: sidecar) {
-                do {
-                    descriptor.glide = try JSONDecoder().decode(
-                        GLiDEConfiguration.self, from: data)
-                } catch let error as DecodingError {
-                    throw ModelFactoryError.configurationDecodingError(
-                        sidecar.lastPathComponent, resolved.name, error)
+            descriptor.formatID = try resolved.optionalConfigurationFile("decision_config.json") {
+                try JSONDecoder().decode(DecisionConfig.self, from: $0).format_id
+            }
+            if descriptor.architecture == nil {
+                descriptor.h2oLightning = try resolved.optionalConfigurationFile(
+                    "serve_config.json"
+                ) {
+                    try H2OLightningContract(serveConfiguration: $0)
                 }
             }
         }
+        if descriptor.modelType == "modernbert" {
+            descriptor.glide = try resolved.optionalConfigurationFile("decision_config.json") {
+                try JSONDecoder().decode(GLiDEConfiguration.self, from: $0)
+            }
+        }
         return descriptor
+    }
+}
+
+extension ResolvedModelConfiguration {
+    fileprivate func configurationFile<T>(_ file: String, decode: (Data) throws -> T) throws -> T {
+        let data: Data
+        do {
+            data = try Data(contentsOf: modelDirectory.appending(component: file))
+        } catch {
+            throw ModelFactoryError.configurationFileError(file, name, error)
+        }
+        do {
+            return try decode(data)
+        } catch let error as DecodingError {
+            throw ModelFactoryError.configurationDecodingError(file, name, error)
+        }
+    }
+
+    /// A missing sidecar is normal for a checkpoint of the underlying architecture.
+    fileprivate func optionalConfigurationFile<T>(_ file: String, decode: (Data) throws -> T?)
+        throws -> T?
+    {
+        do {
+            return try configurationFile(file, decode: decode)
+        } catch ModelFactoryError.configurationFileError {
+            return nil
+        }
     }
 }
 
@@ -256,6 +328,8 @@ enum DecisionArchitecture: Sendable, Equatable {
     case glide
     /// OneJev reads answer labels from the tied Qwen3.5 embedding table.
     case oneJev
+    /// H2O-Lightning: Qwen3.5 weights read through H2O's serving contract.
+    case h2oLightning
 }
 
 /// The configuration fields that select a decision architecture.
@@ -264,6 +338,7 @@ struct DecisionDescriptor: Decodable, Sendable {
     var autoModel: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
+    var h2oLightning: H2OLightningContract?
 
     /// The decision architecture to load.
     var architecture: DecisionArchitecture? {
@@ -276,6 +351,8 @@ struct DecisionDescriptor: Decodable, Sendable {
             .oneJev
         case "d1_omni":
             .d1Omni
+        case "qwen3_5":
+            h2oLightning != nil ? .h2oLightning : nil
         default:
             nil
         }

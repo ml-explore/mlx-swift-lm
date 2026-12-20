@@ -6,10 +6,11 @@ import Foundation
 /// prompts match the reference token for token.
 enum PythonJSON {
     /// `json.dumps(value, ensure_ascii=False, indent=indent)`. With an indent, items are
-    /// separated by `,` and a newline; without one, by `, `. Keys are always followed by `: `.
-    static func dumps(_ value: DecisionJSON, indent: Int? = nil) -> String {
+    /// separated by `,` and a newline; without one, by `, `. Keys are followed by `: `.
+    /// `compact` is `separators=(",", ":")`: no spaces after either.
+    static func dumps(_ value: DecisionJSON, indent: Int? = nil, compact: Bool = false) -> String {
         var out = ""
-        write(value, indent: indent, depth: 0, into: &out)
+        write(value, indent: indent, compact: compact, depth: 0, into: &out)
         return out
     }
 
@@ -77,7 +78,7 @@ enum PythonJSON {
     }
 
     private static func write(
-        _ value: DecisionJSON, indent: Int?, depth: Int, into out: inout String
+        _ value: DecisionJSON, indent: Int?, compact: Bool, depth: Int, into out: inout String
     ) {
         switch value {
         case .null: out += "null"
@@ -87,23 +88,26 @@ enum PythonJSON {
         case .string(let text): out += quoted(text)
         case .array(let items):
             writeContainer(
-                open: "[", close: "]", count: items.count, indent: indent, depth: depth, into: &out
+                open: "[", close: "]", count: items.count, indent: indent, compact: compact,
+                depth: depth, into: &out
             ) { index, out in
-                write(items[index], indent: indent, depth: depth + 1, into: &out)
+                write(items[index], indent: indent, compact: compact, depth: depth + 1, into: &out)
             }
         case .object(let members):
             writeContainer(
-                open: "{", close: "}", count: members.count, indent: indent, depth: depth,
-                into: &out
+                open: "{", close: "}", count: members.count, indent: indent, compact: compact,
+                depth: depth, into: &out
             ) { index, out in
-                out += quoted(members[index].key) + ": "
-                write(members[index].value, indent: indent, depth: depth + 1, into: &out)
+                out += quoted(members[index].key) + (compact ? ":" : ": ")
+                write(
+                    members[index].value, indent: indent, compact: compact, depth: depth + 1,
+                    into: &out)
             }
         }
     }
 
     private static func writeContainer(
-        open: String, close: String, count: Int, indent: Int?, depth: Int,
+        open: String, close: String, count: Int, indent: Int?, compact: Bool, depth: Int,
         into out: inout String, item: (Int, inout String) -> Void
     ) {
         guard count > 0 else {
@@ -120,10 +124,28 @@ enum PythonJSON {
             out += "\n" + String(repeating: " ", count: indent * depth) + close
         } else {
             for index in 0 ..< count {
-                if index > 0 { out += ", " }
+                if index > 0 { out += compact ? "," : ", " }
                 item(index, &out)
             }
             out += close
         }
+    }
+}
+
+/// Python's `str` methods the prompts use.
+enum PythonText {
+    /// `str.strip()`, `str.lstrip()` or `str.rstrip()`: Unicode white space plus the
+    /// separators U+001C to U+001F.
+    static func strip(_ text: String, leading: Bool = true, trailing: Bool = true) -> String {
+        func isSpace(_ scalar: Unicode.Scalar) -> Bool {
+            scalar.properties.isWhitespace || (0x1C ... 0x1F).contains(scalar.value)
+        }
+        let scalars = Array(text.unicodeScalars)
+        guard let first = scalars.firstIndex(where: { !isSpace($0) }),
+            let last = scalars.lastIndex(where: { !isSpace($0) })
+        else { return "" }
+        let start = leading ? first : 0
+        let end = trailing ? last : scalars.count - 1
+        return String(String.UnicodeScalarView(scalars[start ... end]))
     }
 }

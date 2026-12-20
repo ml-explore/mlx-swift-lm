@@ -197,6 +197,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 | `modernbert` with GLiDE encoder metadata in `decision_config.json` | `fastino/GLiDE-0.4B` answers questions about text and JSON. Requires `readout.safetensors`. |
 | `qwen3_5` with `onejev-slot-v2` in `decision_config.json` | OmniJev OneJev1.6-0.8B for text, JSON and images. |
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
+| `qwen3_5` with H2O's `serve_config.json` | `h2oai/h2o-lightning-4b`: decisions about text, JSON, and images, read two-way. `VLMModelFactory` loads it as a plain Qwen3.5 chat model. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
 d1-3B to use on an iPhone, and `LiquidAI/d1-omni-600M-MLX-8bit`.
