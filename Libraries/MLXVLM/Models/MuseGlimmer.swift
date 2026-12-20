@@ -953,6 +953,20 @@ private class MuseGlimmerPatchEmbedder: Module {
     }
 }
 
+/// The vision tower's 2D rope on queries and keys, `x * cos + rotateHalf(x) * sin` in
+/// `float32`. Args: `[q, k, cos, sin]`.
+///
+/// Uncompiled, the casts, slices and concatenation run as separate kernels over every
+/// patch, 13% of the tower's time on a 60-frame video. Compiled, they fuse with the same
+/// arithmetic, bit for bit. Not shapeless: `rotateHalf` slices the head axis.
+private let _visionRope: @Sendable ([MLXArray]) -> [MLXArray] = compile { args in
+    let (q, k, cos, sin) = (args[0], args[1], args[2], args[3])
+    return [q, k].map {
+        ($0.asType(.float32) * cos + QwenVL.rotateHalf($0).asType(.float32) * sin)
+            .asType($0.dtype)
+    }
+}
+
 private class MuseGlimmerVisionAttention: Module {
     @ModuleInfo(key: "q_proj") var queryProj: Linear
     @ModuleInfo(key: "k_proj") var keyProj: Linear
@@ -982,25 +996,18 @@ private class MuseGlimmerVisionAttention: Module {
         sin: MLXArray
     ) -> MLXArray {
         let length = hiddenStates.dim(0)
-        var q = queryProj(hiddenStates).reshaped(1, length, heads, -1)
-        var k = keyProj(hiddenStates).reshaped(1, length, heads, -1)
+        let q = queryProj(hiddenStates).reshaped(1, length, heads, -1)
+        let k = keyProj(hiddenStates).reshaped(1, length, heads, -1)
         let v = valueProj(hiddenStates).reshaped(1, length, heads, -1)
 
         // 2D rope: cos/sin are already full head-width, so this is a plain
         // rotate-half application (no tiling, unlike Qwen 2.5-VL).
         let cosExpanded = expandedDimensions(expandedDimensions(cos, axis: 0), axis: 2)
         let sinExpanded = expandedDimensions(expandedDimensions(sin, axis: 0), axis: 2)
-        let qDtype = q.dtype
-        let kDtype = k.dtype
-        q =
-            (q.asType(.float32) * cosExpanded
-            + QwenVL.rotateHalf(q).asType(.float32) * sinExpanded).asType(qDtype)
-        k =
-            (k.asType(.float32) * cosExpanded
-            + QwenVL.rotateHalf(k).asType(.float32) * sinExpanded).asType(kDtype)
+        let rotated = _visionRope([q, k, cosExpanded, sinExpanded])
 
-        let queries = q.transposed(0, 2, 1, 3)
-        let keys = k.transposed(0, 2, 1, 3)
+        let queries = rotated[0].transposed(0, 2, 1, 3)
+        let keys = rotated[1].transposed(0, 2, 1, 3)
         let values = v.transposed(0, 2, 1, 3)
 
         var output: MLXArray
