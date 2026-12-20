@@ -1,8 +1,9 @@
 // Copyright © 2026 Apple Inc.
 //
 // torchvision's antialiased uint8 resize, as transformers' `TorchvisionBackend.resize` runs it,
-// and the float32 weights of `F.interpolate(mode="bilinear", antialias=True)`. The LFM2-VL image
-// processor and the SigLIP2 position embeddings use them.
+// and the float32 weights of `F.interpolate(mode="bilinear", antialias=True)` and of Pillow's
+// antialiased bicubic filter. The LFM2-VL image processor, the SigLIP2 position embeddings,
+// the EmbeddingGemma2 image processor and the DeepSeek-OCR position embeddings use them.
 //
 // Core Image and `bicubicInterpolate` resize in float and differ from torchvision by up to 33
 // levels when shrinking. This runs on the CPU, or for large images in a Metal kernel with the
@@ -442,6 +443,29 @@ func antialiasedBilinearWeights(inputSize: Int, outputSize: Int) -> [Float] {
         }
     }
     return weights
+}
+
+/// `[outputSize, inputSize]` weights of the antialiased bicubic filter
+/// (a = -0.5) of Pillow and `F.interpolate(mode="bicubic", antialias=True)`, normalized in double
+/// and rounded to float32 once.
+func antialiasedBicubicWeights(inputSize: Int, outputSize: Int) -> MLXArray {
+    let scale = Double(inputSize) / Double(outputSize)
+    let filterScale = max(scale, 1)
+    let support = ResampleFilter.bicubic.support * filterScale
+    var weights = [Float](repeating: 0, count: outputSize * inputSize)
+    for i in 0 ..< outputSize {
+        let center = (Double(i) + 0.5) * scale
+        let xmin = max(Int(center - support + 0.5), 0)
+        let xmax = min(Int(center + support + 0.5), inputSize)
+        let taps = (xmin ..< xmax).map {
+            ResampleFilter.bicubic.weight((Double($0) - center + 0.5) / filterScale)
+        }
+        let total = taps.reduce(0, +)
+        for (j, tap) in taps.enumerated() where total != 0 {
+            weights[i * inputSize + xmin + j] = Float(tap / total)
+        }
+    }
+    return MLXArray(weights, [outputSize, inputSize])
 }
 
 extension ResampleTaps {
