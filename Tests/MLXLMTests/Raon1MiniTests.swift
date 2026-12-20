@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXNN
+import MLXScriptedLM
 import Testing
 import os
 
@@ -59,6 +60,7 @@ struct Raon1MiniTests {
             return (next.logits, iterator.state)
         }
 
+        #expect(throws: Raon1MiniError.self) { try step(.init("unknown")) }
         let (high, defaultState) = try step(nil)
         let (explicitHigh, _) = try step(.high)
         let (off, offState) = try step(.off)
@@ -127,10 +129,120 @@ struct Raon1MiniTests {
         #expect(Raon1MiniModel(config).supportedReasoningEfforts.isEmpty)
     }
 
+    private struct Loader: TokenizerLoader {
+        func load(from directory: URL) async throws -> any Tokenizer { PseudoWordTokenizer() }
+    }
+
+    @Test("A saved dense checkpoint reloads with the same predictions and a file-backed table")
+    func reloadCheckpoint() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(Self.json().utf8).write(to: directory.appendingPathComponent("config.json"))
+        let source = try Self.preparedModel()
+        let weights = Dictionary(uniqueKeysWithValues: source.parameters().flattened())
+        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+        let configuration = ModelConfiguration(directory: directory, embeddingStorage: .backed)
+            .resolved(modelDirectory: directory, tokenizerDirectory: directory)
+        let context = try await LLMModelFactory.shared._load(
+            configuration: configuration, tokenizerLoader: Loader())
+        let loaded = try #require(context.model as? Raon1MiniModel)
+        #expect(loaded.model.embedTokens is FileBackedEmbedding)
+        let tokens = MLXArray((0 ..< 16).map { Int32($0 * 3) })[.newAxis]
+        let before = source(tokens, cache: try source.newCache(parameters: nil))
+        let after = loaded(tokens, cache: try loaded.newCache(parameters: nil))
+        #expect(arrayEqual(before, after).item(Bool.self))
+        for input in [
+            UserInput(prompt: "test", images: [.init(source: .url(directory))]),
+            UserInput(prompt: "test", videos: [.init(source: .url(directory))]),
+            UserInput(prompt: "test", audios: [.init(source: .url(directory))]),
+        ] {
+            await #expect(throws: GenerateError.self) {
+                _ = try await context.processor.prepare(input: input)
+            }
+        }
+        var missing = weights
+        missing["model.layers.2.moe.reasoning_effort_steering"] = nil
+        let fresh = Raon1MiniModel(try Self.configuration())
+        let invalid = MLXArray.full([256], values: MLXArray(Float.nan))
+        #expect(throws: Raon1MiniError.self) {
+            try fresh.sanitize(weights: ["model.layers.2.moe.reasoning_effort_steering": invalid])
+        }
+        let checkpoint = try fresh.prepareCheckpoint(.init(weights: missing))
+        #expect(throws: (any Error).self) { try applyCheckpoint(checkpoint, to: fresh) }
+    }
+
+    @Test("Padding consumes no convolution history or MLA cache positions")
+    func maskedScoring() throws {
+        let model = try Self.preparedModel()
+        let prompt = LMInput.Text(
+            tokens: MLXArray([9, 1, 2, 8, 3, 7])[.newAxis],
+            mask: MLXArray([0, 1, 1, 0, 1, 0])[.newAxis])
+        let compact = MLXArray([1, 2, 3])[.newAxis]
+        let expected = model(compact, cache: try model.newCache(parameters: nil))
+        var cache = try model.newCache(parameters: nil)
+        cache[0] = MambaCache()
+        let logits = model(prompt, cache: cache, state: nil).logits
+        #expect(arrayEqual(take(logits, MLXArray([1, 2, 4]), axis: 1), expected).item(Bool.self))
+        #expect(cache.allSatisfy { $0.offset == 3 })
+        let last = model.nextTokenLogits(
+            prompt, cache: try model.newCache(parameters: nil), state: nil)
+        #expect(Self.relativeDrift(last.logits, expected[0..., (-1)...]) < 1e-2)
+    }
+
+    @Test(
+        "Invalid input fails before plain or speculative prefill mutates any layer",
+        arguments: [false, true])
+    func prefillGuards(speculating: Bool) throws {
+        let model = try Self.preparedModel()
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = speculating
+        let tokens = MLXArray([1, 2, 3, 4])
+        let text = LMInput.Text(tokens: tokens)
+        let cache = try model.newCache(parameters: nil)
+        func prepare(_ input: LMInput, _ entries: [KVCache]) throws {
+            _ = try model.prepare(input, cache: entries, state: state, prefill: .init(stepSize: 2))
+        }
+        for input in [
+            LMInput(text: text, image: .init(pixels: tokens)),
+            LMInput(text: text, video: .init(pixels: tokens)),
+            LMInput(text: text, audio: .init(features: tokens)),
+            LMInput(tokens: tokens, mask: MLXArray([0, 1, 1, 1])),
+            LMInput(tokens: tokens, mask: MLXArray([1, 1])),
+            LMInput(tokens: tokens.reshaped(2, 2)),
+        ] {
+            #expect(throws: GenerateError.self) { try prepare(input, cache) }
+        }
+        for index in [0, 3] {
+            var invalid = cache
+            invalid[index] = index == 0 ? KVCacheSimple() : MambaCache()
+            #expect(throws: Raon1MiniError.self) { try prepare(.init(text: text), invalid) }
+        }
+        #expect(throws: Raon1MiniError.self) { try prepare(.init(text: text), []) }
+        #expect(cache.allSatisfy { $0.offset == 0 })
+    }
+
+    @Test("MLA cache compression must support both channel widths")
+    func cacheCompression() throws {
+        var config = try Self.configuration()
+        config.kvLoraRank = 512
+        let model = Raon1MiniModel(config)
+        var parameters = GenerateParameters()
+        parameters.kvScheme = "turbo4"
+        #expect(throws: KVCacheConfigurationError.self) {
+            try model.newCache(parameters: parameters)
+        }
+        parameters.kvScheme = nil
+        parameters.kvBits = 4
+        parameters.kvGroupSize = 128
+        #expect(try model.newCache(parameters: parameters).count == 4)
+    }
+
     // MARK: - Checkpoint
 
     @Test(
-        "sanitize merges the convolutions, splits kv_b_proj, fills a missing steering vector and drops extra layers"
+        "sanitize merges the convolutions, splits kv_b_proj, preserves steering and drops extra layers"
     )
     func sanitizeConvertsTheReleaseLayout() throws {
         let config = try Self.configuration()
@@ -145,6 +257,7 @@ struct Raon1MiniTests {
             "model.layers.3.self_attn.kv_b_proj.weight": kvB,
             "model.layers.1.moe.switch_mlp.gate_up.weight": gateUp,
             "model.layers.1.moe.gate.weight": MLXArray.zeros([8, 256], dtype: .bfloat16),
+            "model.layers.2.moe.reasoning_effort_steering": MLXArray.ones([256]),
             "model.layers.4.eh_proj.weight": MLXArray.zeros([4]),
         ])
 
@@ -641,14 +754,17 @@ struct Raon1MiniTests {
         #expect(!arrayEqual(approximate, exact).item(Bool.self))
     }
 
-    @Test("The candidate search returns the largest values of each row")
-    func largestFindsTheTopValues() {
-        // Distinct values, so the largest 256 are one set.
+    @Test(
+        "The target and drafter find the largest values in each row",
+        arguments: [(256, 65_536), (16, 259_840), (16, 127)])
+    func largestFindsTheTopValues(count: Int, vocabulary: Int) {
         let scores = withRandomState(MLXRandom.RandomState(seed: 31)) {
-            argSort(MLXRandom.uniform(low: 0, high: 1, [2, 65_536]), axis: -1).asType(.float32)
+            argSort(MLXRandom.uniform(low: 0, high: 1, [1, 2, vocabulary]), axis: -1).asType(
+                .float32)
         }
-        let found = sorted(Raon1MiniModel.largest(256, of: scores).asType(.int32), axis: -1)
-        let expected = sorted(argSort(-scores, axis: -1)[0..., ..<256].asType(.int32), axis: -1)
+        let found = sorted(Raon1MiniModel.largest(count, of: scores).asType(.int32), axis: -1)
+        let expected = sorted(
+            argSort(-scores, axis: -1)[.ellipsis, ..<count].asType(.int32), axis: -1)
         #expect(arrayEqual(found, expected).item(Bool.self))
     }
 
@@ -666,6 +782,11 @@ struct Raon1MiniTests {
         #expect(model.shortlistHead?.bits == 2)
         #expect(checkpoint.weights["lm_head_stage1.weight"]?.shape == [65_536, 16])
         #expect(checkpoint.weights["weight"] == nil)
+
+        let reloaded = Raon1MiniModel(config)
+        let converted = try reloaded.prepareCheckpoint(checkpoint)
+        #expect(reloaded.shortlistHead?.bits == 2)
+        #expect(converted.weights.keys == checkpoint.weights.keys)
 
         let mismatched = Raon1MiniModel(config)
         var wrong = tensors

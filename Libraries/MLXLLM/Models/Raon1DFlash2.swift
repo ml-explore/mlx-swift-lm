@@ -460,7 +460,7 @@ public final class Raon1DFlash2DraftModel: Module, ResumableMTPDrafterModel {
 
         let logits = head(hidden).asType(.float32)
         let topK = configuration.dflash.selectorTopK
-        let candidates = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        let candidates = Raon1MiniModel.largest(topK, of: logits)
         let scores = selector.scores(
             hidden: hidden, candidates: candidates, logits: logits, bonus: bonus)
         if n == 2 {

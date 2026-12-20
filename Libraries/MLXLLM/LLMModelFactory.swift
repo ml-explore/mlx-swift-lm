@@ -732,17 +732,24 @@ private struct LLMUserInputProcessor: UserInputProcessor {
     let tokenizer: Tokenizer
     let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
+    let textOnlyModel: String?
 
     internal init(
         tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator
+        messageGenerator: MessageGenerator, textOnlyModel: String?
     ) {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.messageGenerator = messageGenerator
+        self.textOnlyModel = textOnlyModel
     }
 
     func prepare(input: UserInput) throws -> LMInput {
+        if let textOnlyModel,
+            !input.images.isEmpty || !input.videos.isEmpty || !input.audios.isEmpty
+        {
+            throw GenerateError.unsupportedMultimodalGeneration(textOnlyModel)
+        }
         let messages = messageGenerator.generate(from: input)
         do {
             let promptTokens = try tokenizer.applyChatTemplate(
@@ -942,7 +949,8 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator)
+            messageGenerator: messageGenerator,
+            textOnlyModel: model is Raon1MiniModel ? "Raon-1 mini" : nil)
 
         try pipeline?.synchronize()
 
@@ -959,6 +967,9 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     }
 
     public static func drafters() -> [any MTPDrafterArchitecture.Type] {
-        [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self, Qwen4ExpMTPDraftModel.self, Raon1DFlash2DraftModel.self]
+        [
+            Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self, Qwen4ExpMTPDraftModel.self,
+            Raon1DFlash2DraftModel.self,
+        ]
     }
 }

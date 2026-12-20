@@ -120,7 +120,20 @@ code or structured output keeps deep drafts, while free prose does not. Pass
 times and acceptance, up to `blockSize`. The iterator then decodes without
 drafts when drafting does not pay.
 
-### Raon-1 mini DFlash2 speculative decoding
+### Raon-1 mini
+
+On memory-constrained Macs, set `ModelConfiguration.embeddingStorage` to
+`.backed` to read the untied BF16 input table from disk. The release table
+occupies 1.24 GiB. Keep the checkpoint in place while the model is loaded.
+Start with a prefill step size of 512 and reduce it to 256 to lower peak memory.
+
+Pass one unpadded text prompt per generation. Use the caches returned by
+`newCache(parameters:)` so each recurrent layer keeps its convolution and
+delta state. The MLA layers support full precision and affine caches.
+TurboQuant assumes equal key and value widths and cannot store this model's
+512-channel latent and 64 shared channels.
+
+#### DFlash2 speculative decoding
 
 Use the same MTP generation path and load the drafter from the Raon checkpoint's
 `dflash2/` directory. DFlash2

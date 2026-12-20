@@ -233,8 +233,10 @@ extension Raon1MiniConfiguration: ModelConfigurationValidating {
             "num_experts_per_token must be between 1 and num_experts")
         if let effortSteering {
             try require(
-                effortSteering.layers.allSatisfy { (0 ..< hiddenLayers).contains($0) },
-                "reasoning_effort_steering layers must be layer indices")
+                effortSteering.layers.allSatisfy {
+                    (0 ..< hiddenLayers).contains($0) && isMoELayer($0)
+                },
+                "reasoning_effort_steering layers must be MoE layer indices")
         }
     }
 }
@@ -854,7 +856,9 @@ final class Raon1RDA: Raon1PreparedModule {
         } else {
             cache[0] = convolutionState
             cache[1] = recurrentState
-            cache.advance(recurrence[0].dim(1))
+            let length = recurrence[0].dim(1)
+            cache.offset += length
+            cache.advance(length)
         }
     }
 
@@ -1465,7 +1469,7 @@ final class Raon1DecoderLayer: Module {
         let x = attentionSite.x.reshaped(shape.B, shape.L, hidden)
         let attended =
             if isRDA {
-                (attention as! Raon1RDA)(x, mask: ssmMask, cache: cache as? MambaCache)
+                (attention as! Raon1RDA)(x, mask: ssmMask, cache: cache.map { $0 as! MambaCache })
             } else {
                 (attention as! Raon1MLA)(x, mask: attentionMask, cache: cache)
             }
@@ -1620,15 +1624,48 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
     public func callAsFunction(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        let effort = state?[reasoningEffortKey]
-        guard let tapping = Self.drafterTaps(state) else {
-            let h = model(input.tokens, cache: cache, effort: effort)
-            return .init(logits: projectLogits(h), state: state)
+        let tapping = Self.drafterTaps(state)
+        let output = forward(
+            input, cache: cache, effort: state?[reasoningEffortKey], tapping: tapping ?? [])
+        guard tapping != nil else {
+            return .init(logits: projectLogits(output.hidden), state: state)
         }
-        let output = model.forward(input.tokens, cache: cache, effort: effort, tapping: tapping)
         return .init(
             logits: generationLogits(output.hidden, state: state),
             state: Self.drafterState(state, features: output.taps ?? output.hidden))
+    }
+
+    // Compact before the convolution so padding consumes neither history nor cache slots.
+    // Restore the original positions for callers that score every token.
+    private func forward(
+        _ input: LMInput.Text, cache: [KVCache]?, effort: ReasoningEffort?, tapping: Set<Int>
+    ) -> (hidden: MLXArray, taps: MLXArray?) {
+        guard let mask = input.mask else {
+            return model.forward(input.tokens, cache: cache, effort: effort, tapping: tapping)
+        }
+        let tokens = input.tokens
+        let batch = tokens.dim(0)
+        precondition(
+            mask.size == tokens.size && (batch == 1 || cache == nil),
+            "Cached masked forwards require one sequence and a mask value per token")
+        let valid = mask.asType(.bool).reshaped(batch, -1)
+        var hidden = [MLXArray]()
+        var taps = [MLXArray]()
+        for row in 0 ..< batch {
+            var positions = [Int32]()
+            var restore = [Int32]()
+            for (index, keep) in valid[row].asArray(Bool.self).enumerated() {
+                if keep { positions.append(Int32(index)) }
+                restore.append(Int32(max(0, positions.count - 1)))
+            }
+            precondition(!positions.isEmpty, "A Raon sequence cannot be entirely masked")
+            let compact = take(tokens[row ..< (row + 1)], MLXArray(positions), axis: 1)
+            let output = model.forward(compact, cache: cache, effort: effort, tapping: tapping)
+            let indices = MLXArray(restore)
+            hidden.append(take(output.hidden, indices, axis: 1))
+            if let features = output.taps { taps.append(take(features, indices, axis: 1)) }
+        }
+        return (concatenated(hidden, axis: 0), taps.isEmpty ? nil : concatenated(taps, axis: 0))
     }
 
     /// Prefills in chunks. When a drafter asks, also emits the drafter's target features of the
@@ -1636,11 +1673,49 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        guard let tapping = Self.drafterTaps(state) else {
-            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
+        guard input.image == nil, input.video == nil, input.audio == nil,
+            input.multimodalTokenTypes == nil
+        else {
+            throw GenerateError.unsupportedMultimodalGeneration("Raon-1 mini")
         }
-        var tokens = input.text.tokens
-        if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
+        if let effort = state?[reasoningEffortKey], !supportedReasoningEfforts.contains(effort) {
+            throw Raon1MiniError.unsupportedConfiguration("unknown reasoning effort \(effort)")
+        }
+        let prompt = input.text.tokens
+        guard prompt.size > 0 else {
+            throw GenerateError.invalidAttentionMask("Raon-1 mini needs at least one prompt token.")
+        }
+        guard prompt.ndim == 1 || (prompt.ndim == 2 && prompt.dim(0) == 1) else {
+            throw GenerateError.unsupportedBatchSize(
+                modelName: "Raon-1 mini", batchSize: prompt.ndim == 0 ? 0 : prompt.dim(0))
+        }
+        // The iterator commits every prompt position to the cache timeline.
+        if let mask = input.text.mask {
+            guard mask.size == prompt.size, mask.asType(.bool).all().item(Bool.self) else {
+                throw GenerateError.invalidAttentionMask(
+                    "Remove padding before generating with Raon-1 mini.")
+            }
+        }
+        guard cache.count == model.layers.count else {
+            throw Raon1MiniError.unsupportedConfiguration("expected one cache per layer")
+        }
+        for (index, entry) in cache.enumerated() {
+            let compatible =
+                configuration.isRDALayer(index)
+                ? type(of: entry) == MambaCache.self || entry is RewindableGatedDeltaCache
+                : entry is KVCacheSimple || entry is RotatingKVCache
+                    || entry is QuantizedKVCacheProtocol || entry is VarianceNormalizedKVCache
+            guard compatible else {
+                throw Raon1MiniError.unsupportedConfiguration(
+                    "incompatible cache at layer \(index)")
+            }
+        }
+
+        guard let tapping = Self.drafterTaps(state) else {
+            return try prepareInChunks(
+                LMInput(tokens: prompt.flattened()), cache: cache, state: state, prefill: prefill)
+        }
+        let tokens = prompt.reshaped(1, -1)
         let total = tokens.dim(1)
         let context = min(total, state?[mtpTargetContextLengthKey] ?? total)
         let effort = state?[reasoningEffortKey]
@@ -1697,7 +1772,7 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        let h = model(input.tokens, cache: cache, effort: state?[reasoningEffortKey])
+        let h = forward(input, cache: cache, effort: state?[reasoningEffortKey], tapping: []).hidden
         let last = h[0..., (-1)...]
         return .init(logits: generationLogits(last, state: state), state: state)
     }
@@ -1745,22 +1820,31 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
         return logits.reshaped(Array(h.shape.dropLast()) + [vocabularySize])
     }
 
-    /// The indices of the `count` largest values of each row of `scores` `[N, V]`.
-    ///
-    /// The `count` 256-value chunks with the largest maxima hold every value of rank up to
-    /// `count`, so the second partition reads `count × 256` values instead of `V`.
+    /// The top chunks by maximum contain the top scores. Balance the two partitions
+    /// so neither has to search the full vocabulary.
     static func largest(_ count: Int, of scores: MLXArray) -> MLXArray {
-        let (rows, vocabulary) = (scores.dim(0), scores.dim(1))
-        let chunks = scores.reshaped(rows, vocabulary / 256, 256)
+        let vocabulary = scores.dim(-1)
+        let width = count <= 16 ? 128 : 32
+        guard vocabulary.isMultiple(of: width), vocabulary / width >= count else {
+            return argPartition(-scores, kth: count - 1, axis: -1)[.ellipsis, ..<count]
+        }
+        let chunks = scores.reshaped(-1, vocabulary / width, width)
         let top = argPartition(-chunks.max(axis: -1), kth: count - 1, axis: -1)[0..., ..<count]
         let values = takeAlong(chunks, top.expandedDimensions(axis: -1), axis: 1)
-            .reshaped(rows, count * 256)
+            .reshaped(-1, count * width)
         let local = argPartition(-values, kth: count - 1, axis: -1)[0..., ..<count]
-        return takeAlong(top, floorDivide(local, 256), axis: -1) * 256 + local % 256
+        let indices = takeAlong(top, floorDivide(local, width), axis: -1) * width + local % width
+        return indices.reshaped(Array(scores.shape.dropLast()) + [count])
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        try model.layers.map { layer in
+        // TurboQuant reshapes both tensors to the key width. MLA uses different widths.
+        if configuration.kvLoraRank != configuration.qkRopeHeadDim,
+            try parameters?.resolvedKVCacheConfiguration()?.strategy.identifier == .turboQuant
+        {
+            throw KVCacheConfigurationError.noCompatibleLayers(strategy: .turboQuant)
+        }
+        return try model.layers.map { layer in
             if layer.isRDA {
                 return RewindableGatedDeltaCache(
                     rollbackCapacity: maximumNativeTargetCacheRewind + 1)
@@ -1786,8 +1870,19 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = checkpoint
         var weights = checkpoint.weights
+        // The release uses a dense BF16 table despite the default NVFP4 quantization.
+        if lmHead != nil, weights["model.embed_tokens.weight"] != nil,
+            weights["model.embed_tokens.scales"] == nil
+        {
+            model.embedTokens.freeze()
+            checkpoint.perLayerQuantization?.perLayerQuantization["model.embed_tokens"] = .skip
+        }
+
         let names = ["weight", "scales", "biases"]
-        let tensors = names.compactMap { weights.removeValue(forKey: $0) }
+        let tensors = names.compactMap { name in
+            let sidecar = weights.removeValue(forKey: name)
+            return weights.removeValue(forKey: "lm_head_stage1.\(name)") ?? sidecar
+        }
         let (vocabulary, hidden) = (configuration.vocabularySize, configuration.hiddenSize)
         if lmHead != nil, tensors.count == names.count,
             vocabulary % 256 == 0, vocabulary / 256 >= Self.shortlistCandidates,
@@ -1799,6 +1894,7 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
                 bits: 2, mode: .affine)
             try update(
                 modules: ModuleChildren.unflattened(["lm_head_stage1": head]), verify: .none)
+            checkpoint.perLayerQuantization?.perLayerQuantization["lm_head_stage1"] = .skip
             for (name, tensor) in zip(names, tensors) {
                 weights["lm_head_stage1.\(name)"] = tensor
             }
@@ -1861,12 +1957,15 @@ public class Raon1MiniModel: Module, LLMModel, AdditionalWeightFilesProviding,
                 weights["\(experts).gate_proj.global_scale"] = scale
             }
             let vector = "\(moe).reasoning_effort_steering"
-            if steered.contains(index) {
-                weights[vector] =
-                    weights[vector]?.asType(.float32)
-                    ?? MLXArray.zeros([config.hiddenSize], dtype: .float32)
-            } else {
+            if !steered.contains(index) {
                 weights[vector] = nil
+            } else if let value = weights[vector] {
+                guard value.shape == [config.hiddenSize], all(isFinite(value)).item(Bool.self)
+                else {
+                    throw Raon1MiniError.unsupportedConfiguration(
+                        "invalid steering vector at layer \(index)")
+                }
+                weights[vector] = value.asType(.float32)
             }
         }
         return weights
