@@ -1011,7 +1011,7 @@ package final class NemoPredictionHead: Module {
     fileprivate var indexHeadDim: Int { layers[0].attention.indexer.dsa.headDim }
     let norm: RMSNorm
 
-    init(_ args: NemoChonkConfiguration) {
+    package init(_ args: NemoChonkConfiguration) {
         let width = args.hiddenSize
         _embeddingNorm.wrappedValue = RMSNorm(dimensions: width, eps: args.rmsNormEps)
         _hiddenNorm.wrappedValue = RMSNorm(dimensions: width, eps: args.rmsNormEps)
@@ -1024,6 +1024,11 @@ package final class NemoPredictionHead: Module {
         let x = projection(concatenated([embeddingNorm(embeddings), hiddenNorm(hidden)], axis: -1))
         return norm(layers[0](x, cache: cache))
     }
+
+    /// A fresh cache for one drafting stream.
+    package func newCache() -> [KVCache] {
+        [CacheList(KVCacheSimple(), NemoIndexerCache(headDim: indexHeadDim))]
+    }
 }
 
 /// A text-only NemoChonk model with recurrent and sparse attention blocks.
@@ -1031,7 +1036,6 @@ package final class NemoPredictionHead: Module {
 public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
     InputOnlyEmbeddingsProviding
 {
-    @ModuleInfo private var mtp: NemoPredictionHead?
     private let model: NemoChonkModelInner
     private let fp32Logits: Bool
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -1039,12 +1043,7 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
     public var inputOnlyEmbeddings: [Embedding] { [model.embedTokens] }
     public var kvCacheStart: KVCacheStart { .deferred }
 
-    public convenience init(_ args: NemoChonkConfiguration) {
-        self.init(args, withMTP: false)
-    }
-
-    package init(_ args: NemoChonkConfiguration, withMTP: Bool) {
-        if withMTP { _mtp.wrappedValue = NemoPredictionHead(args) }
+    public init(_ args: NemoChonkConfiguration) {
         _ = NemoIndexerCache.registration
         model = NemoChonkModelInner(args)
         fp32Logits = args.unembLogitsInFP32 == true
@@ -1067,13 +1066,6 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
     package func logits(_ hidden: MLXArray) -> MLXArray {
         // Cast before projection so close candidates stay distinct during sampling.
         projectRows(lmHead, fp32Logits ? hidden.asType(.float32) : hidden)
-    }
-
-    package var predictionHead: NemoPredictionHead? { mtp }
-
-    package func draftCache(for head: NemoPredictionHead) -> [KVCache] {
-        let width = head.indexHeadDim
-        return [CacheList(KVCacheSimple(), NemoIndexerCache(headDim: width))]
     }
 
     package func predict(
@@ -1189,7 +1181,7 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
         }
     }
 
-    public var excludedCheckpointNamespaces: [String] { mtp == nil ? ["mtp"] : [] }
+    public var excludedCheckpointNamespaces: [String] { ["mtp"] }
 
     public var loraLayers: [Module] { model.layers }
 }

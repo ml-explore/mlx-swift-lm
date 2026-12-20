@@ -711,7 +711,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func drafters() -> [any MTPDrafterArchitecture.Type] {
         [
             Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
-            Qwen35VLMNextNDraftModel.self, Qwen4MoEMTPDraftModel.self,
+            Qwen35VLMNextNDraftModel.self, Qwen4MoEMTPDraftModel.self, NemoChonkMTPDraftModel.self,
         ]
     }
 }

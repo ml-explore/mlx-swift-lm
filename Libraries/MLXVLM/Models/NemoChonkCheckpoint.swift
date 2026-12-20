@@ -114,9 +114,22 @@ struct NemoChonkCheckpoint {
         rows.reshaped(heads, reflections, -1).swappedAxes(0, 1).reshaped(rows.shape)
     }
 
+    /// The weights of the target, without the prediction head.
     func prepare(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
+        try convert(source, head: false)
+    }
+
+    /// The weights of the prediction head alone, named as the drafter's `mtp` module.
+    func prepareHead(_ source: ModelCheckpoint) throws -> ModelCheckpoint {
+        let prefix = "language_model."
+        return try convert(source, head: true).mapNames { name in
+            name.hasPrefix(prefix) ? String(name.dropFirst(prefix.count)) : nil
+        }
+    }
+
+    private func convert(_ source: ModelCheckpoint, head: Bool) throws -> ModelCheckpoint {
         var checkpoint = try source.mapNames { name in
-            if !supportsMTP && name.hasPrefix("language_model.mtp.") { return nil }
+            if name.hasPrefix("language_model.mtp.") != head { return nil }
             var key = name
             if let range = key.range(of: ".self_attn."),
                 recurrent.contains(String(key[..<range.upperBound].dropLast()))

@@ -348,8 +348,8 @@ struct NemoChonkVisionTests {
         #expect(boundaries.withLock { $0 } == [4, 8])
     }
 
-    private func predictionModel() throws -> NemoChonkVLM {
-        let raw = String(decoding: Self.config, as: UTF8.self)
+    private static var predictionConfig: Data {
+        let raw = String(decoding: config, as: UTF8.self)
         let text = raw.replacingOccurrences(
             of: #""text_config":{"#,
             with: """
@@ -357,19 +357,42 @@ struct NemoChonkVisionTests {
                  "is_moe":true,"nope":"nope","target_activation_layers":"-1","norm_strategy":"megatron",
                  "dsa":{"topk":4,"head_dim":32,"n_heads":2,"norm_eps":0.000001}},
                 """)
-        return try withRandomState(MLXRandom.RandomState(seed: 42)) {
-            try NemoChonkVLM(data: Data(text.utf8))
+        return Data(text.utf8)
+    }
+
+    private func predictionModel() throws -> NemoChonkVLM {
+        try withRandomState(MLXRandom.RandomState(seed: 42)) {
+            try NemoChonkVLM(data: Self.predictionConfig)
         }
     }
 
-    @Test func loadingAndEvictingVisionPreservesPredictionHead() throws {
+    private func predictionDrafter() throws -> NemoChonkMTPDraftModel {
+        try withRandomState(MLXRandom.RandomState(seed: 7)) {
+            try NemoChonkMTPDraftModel(
+                modelType: "mistral_large5", configuration: Self.predictionConfig)
+        }
+    }
+
+    /// A checkpoint folder holding the target and its head, as the model's own tensors name them.
+    private func writeCheckpoint(
+        target: NemoChonkVLM, drafter: NemoChonkMTPDraftModel
+    ) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try predictionModel()
-        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        var weights = Dictionary(uniqueKeysWithValues: target.parameters().flattened())
+        for (key, value) in drafter.parameters().flattened() {
+            weights["language_model." + key] = value
+        }
         try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+        try Self.predictionConfig.write(to: directory.appendingPathComponent("config.json"))
+        return directory
+    }
+
+    @Test func targetLoadsWithoutThePredictionHead() throws {
+        let model = try predictionModel()
+        let directory = try writeCheckpoint(target: model, drafter: try predictionDrafter())
+        defer { try? FileManager.default.removeItem(at: directory) }
         let input = LMInput(
             text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
             image: .init(pixels: MLXArray.ones([28 * 56, 3]), frames: [THW(1, 28, 56)]))
@@ -380,6 +403,7 @@ struct NemoChonkVisionTests {
             guard case .logits(let output) = result else { throw VLMError.imageRequired }
             return output.logits
         }
+        #expect(!model.parameters().flattened().contains { $0.0.contains(".mtp.") })
         try loadWeights(modelDirectory: directory, model: model, componentLoading: .immediate)
         let expected = try logits()
         eval(expected)
@@ -391,57 +415,85 @@ struct NemoChonkVisionTests {
         for _ in 0 ..< 2 {
             let actual = try logits()
             #expect(arrayEqual(expected, actual).item(Bool.self))
-            #expect(nemoChonkDrafter(for: model) != nil)
             #expect(model.evict([.vision]) == [.vision])
         }
     }
 
-    @Test func reloadingCheckpointRestoresPredictionHead() throws {
+    @Test func factoryLoadsThePredictionHeadFromTheTargetCheckpoint() async throws {
         let model = try predictionModel()
-        let full = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        let stripped = full.filter { !$0.key.hasPrefix("language_model.mtp.") }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
-            UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let saved = try predictionDrafter()
+        let directory = try writeCheckpoint(target: model, drafter: saved)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("model.safetensors")
-        try MLX.save(arrays: full, url: url)
-        try loadWeights(modelDirectory: directory, model: model)
-        let original = try #require(nemoChonkDrafter(for: model))
-        try original.validateCompatibility(with: model)
+        let context = try await MTPDrafterModelFactory.visionLanguage.load(
+            from: directory, using: NoTokenizerLoader())
+        let drafter = try #require(context.model as? NemoChonkMTPDraftModel)
+        let expected = Dictionary(uniqueKeysWithValues: saved.parameters().flattened())
+        let actual = Dictionary(uniqueKeysWithValues: drafter.parameters().flattened())
+        #expect(!expected.isEmpty)
+        #expect(Set(actual.keys) == Set(expected.keys))
+        for (key, value) in expected {
+            let loaded = try #require(actual[key])
+            #expect(arrayEqual(value, loaded).item(Bool.self), "\(key)")
+        }
+        try drafter.validateCompatibility(with: model)
 
-        try MLX.save(arrays: stripped, url: url)
-        try loadWeights(modelDirectory: directory, model: model)
-        #expect(nemoChonkDrafter(for: model) == nil)
+        // The head drafts for the target the checkpoint came from.
+        let input = LMInput(
+            text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
+            image: .init(pixels: MLXArray.ones([28 * 56, 3]), frames: [THW(1, 28, 56)]))
+        var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+        parameters.prefill = .init(stepSize: 2)
+        var plain = try TokenIterator(input: input, model: model, parameters: parameters)
+        var mtp = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: model, drafter: drafter, parameters: parameters, blockSize: 2)
+        for _ in 0 ..< 8 {
+            let next = plain.next()
+            let expectedToken = try #require(next)
+            #expect(mtp.next() == expectedToken)
+        }
+        #expect(mtp.passthroughReason == nil)
+        #expect(mtp.proposedCount > 0)
+    }
 
-        try MLX.save(arrays: full, url: url)
-        try loadWeights(modelDirectory: directory, model: model)
-        let replacement = try #require(nemoChonkDrafter(for: model))
-        try replacement.validateCompatibility(with: model)
+    @Test func headRequiresTargetOfItsConfiguration() throws {
+        let drafter = try predictionDrafter()
+        let model = try predictionModel()
+        try drafter.validateCompatibility(with: model)
+        // The head fits any target of its text configuration, such as another quantization.
+        let plain: any LanguageModel = try NemoChonkVLM(data: Self.config)
+        try drafter.validateCompatibility(with: plain)
+        let wider = String(decoding: Self.predictionConfig, as: UTF8.self)
+            .replacingOccurrences(of: #""hidden_size":128"#, with: #""hidden_size":256"#)
+        let other: any LanguageModel = try NemoChonkVLM(data: Data(wider.utf8))
         #expect(throws: MTPDrafterCompatibilityError.self) {
-            try original.validateCompatibility(with: model)
+            try drafter.validateCompatibility(with: other)
+        }
+        #expect(throws: MTPDrafterCompatibilityError.self) {
+            try drafter.validateCompatibility(with: try predictionTextOnly())
         }
     }
 
-    @Test func headRequiresMatchingTarget() throws {
-        let plain: any LanguageModel = try NemoChonkVLM(data: Self.config)
-        #expect(nemoChonkDrafter(for: plain) == nil)
-        #expect(!(plain is any StatefulMTPDrafterModel))
-        let model = try predictionModel()
-        let head = try #require(nemoChonkDrafter(for: model))
-        try head.validateCompatibility(with: model)
-        #expect(throws: MTPDrafterCompatibilityError.self) {
-            try head.validateCompatibility(with: plain)
+    private func predictionTextOnly() throws -> NemoChonkModel {
+        let checkpoint = try NemoChonkCheckpoint(data: Self.predictionConfig)
+        return NemoChonkModel(checkpoint.language)
+    }
+
+    @Test func checkpointWithoutAHeadHasNoDrafter() throws {
+        #expect(throws: ModelFactoryError.self) {
+            try NemoChonkMTPDraftModel(modelType: "mistral_large5", configuration: Self.config)
         }
     }
 
     @Test(arguments: [true, false])
     func predictionMatchesGreedy(accept: Bool) throws {
         let model = try predictionModel()
-        let head = try #require(nemoChonkDrafter(for: model))
+        let head = try predictionDrafter()
         // A zero output gives token zero. Force agreement or make only the head propose zero.
-        let key = accept ? "language_model.lm_head.weight" : "language_model.mtp.norm.weight"
-        let weight = try #require(model.parameters().flattened().first { $0.0 == key }?.1)
+        let weight = try #require(
+            accept
+                ? model.parameters().flattened().first { $0.0 == "language_model.lm_head.weight" }?
+                    .1
+                : head.parameters().flattened().first { $0.0 == "mtp.norm.weight" }?.1)
         weight[0...] = MLXArray.zeros(weight.shape)
         let input = LMInput(
             text: .init(tokens: MLXArray([1, 10, 10, 13, 4]).reshaped(1, -1)),
@@ -470,7 +522,7 @@ struct NemoChonkVisionTests {
     func predictionAfterVerificationMatchesFreshDrafter(accept: Bool) throws {
         let model = try predictionModel()
         model.train(false)
-        let drafter = try #require(nemoChonkDrafter(for: model))
+        let drafter = try predictionDrafter()
         let sampler = ArgMaxSampler()
         var params = GenerateParameters(temperature: 0)
         params.prefill = .init(stepSize: 2)
@@ -511,7 +563,7 @@ struct NemoChonkVisionTests {
     @Test func cancelledDrafterPrefillDoesNotSeedPrediction() async throws {
         try await Task {
             let model = try predictionModel()
-            let drafter = try #require(nemoChonkDrafter(for: model))
+            let drafter = try predictionDrafter()
             var params = GenerateParameters(temperature: 0)
             params.prefill = .init(stepSize: 2)
             var state = drafter.makeState(parameters: params)
@@ -557,5 +609,11 @@ struct NemoChonkVisionTests {
                 #expect(abs(a - b).max().item(Float.self) < 1e-5)
             }
         }
+    }
+}
+
+private struct NoTokenizerLoader: TokenizerLoader {
+    func load(from url: URL) async throws -> any Tokenizer {
+        throw ModelFactoryError.invalidConfiguration("A drafter borrows the target tokenizer.")
     }
 }
