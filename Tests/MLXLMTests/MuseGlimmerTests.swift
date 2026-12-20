@@ -1035,6 +1035,60 @@ struct MuseGlimmerImageBudgetTests {
     }
 }
 
+/// 1.5 is trained with 4-bit keys and values on the full-attention layers only.
+@Suite("MuseGlimmer quantized KV cache")
+struct MuseGlimmerQuantizedCacheTests {
+
+    private static func logits(
+        _ model: MuseGlimmer, _ cache: [any KVCache], _ tokens: MLXArray
+    ) throws -> MLXArray {
+        guard
+            case .logits(let output) = try model.prepare(
+                LMInput(text: .init(tokens: tokens)), cache: cache, state: nil,
+                prefill: PrefillParameters(stepSize: 4))
+        else { throw VLMError.processing("expected logits") }
+        return output.logits
+    }
+
+    @Test("a 4-bit strategy compresses the full layers from the first token")
+    func fullLayersStartCompressed() throws {
+        let model = MuseGlimmer(
+            try JSONDecoder().decode(
+                MuseGlimmerConfiguration.self,
+                from: Data(
+                    MuseGlimmerForwardTests.tinyJSON.replacingOccurrences(
+                        of: "\"head_dim\": 8", with: "\"head_dim\": 32"
+                    ).utf8)))
+        var parameters = GenerateParameters()
+        parameters.kvCache = KVCacheConfiguration(
+            strategy: .affine(try .init(bits: 4, groupSize: 32)))
+        let cache = try model.newCache(parameters: parameters)
+        let full = model.config.textConfiguration.layerTypes.map { $0 == "full_attention" }
+        #expect(full.contains(true) && full.contains(false))
+        #expect(cache.map { $0 is QuantizedKVCache } == full)
+        #expect(cache.map { $0 is RotatingKVCache } == full.map { !$0 })
+
+        let tokens = MLXArray((0 ..< 20).map { Int32($0 * 7 % 60) }).expandedDimensions(axis: 0)
+        _ = try Self.logits(model, cache, tokens)
+        #expect(cache.map { $0 is QuantizedKVCache } == full)
+        #expect(cache.allSatisfy { $0.offset == 20 })
+
+        // At 8 bits the noise is small, so this checks the compressed route itself. The error
+        // grows 4x for every 2 bits removed, as quantization noise does.
+        var eightBit = GenerateParameters()
+        eightBit.kvCache = KVCacheConfiguration(
+            strategy: .affine(try .init(bits: 8, groupSize: 32)))
+        let quantized = try Self.logits(model, try model.newCache(parameters: eightBit), tokens)
+        let reference = try Self.logits(model, try model.newCache(parameters: nil), tokens)
+        let error = (norm(quantized - reference) / norm(reference)).item(Float.self)
+        #expect(error < 0.03, "relative error \(error)")
+
+        parameters.kvCache = KVCacheConfiguration(
+            strategy: .affine(try .init(bits: 4, groupSize: 32, compressionStart: 16)))
+        #expect(try model.newCache(parameters: parameters).allSatisfy { !($0 is QuantizedKVCache) })
+    }
+}
+
 @Suite("MuseGlimmer text-only prepare")
 struct MuseGlimmerTextOnlyPrepareTests {
 

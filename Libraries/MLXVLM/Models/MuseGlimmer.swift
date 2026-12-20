@@ -614,7 +614,7 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
 
     let config: MuseGlimmerTextConfiguration
     var kvHeads: [Int]
-    var kvCacheStart: KVCacheStart { .deferred }
+    var kvCacheStart: KVCacheStart { .compressed(headDim: config.headDimensions) }
 
     init(_ config: MuseGlimmerTextConfiguration) {
         self.config = config
@@ -626,12 +626,17 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
 
     /// Sliding layers get a rotating cache bounded by the architecture window;
     /// full layers honor the requested capacity and are otherwise unbounded.
+    ///
+    /// A compressed strategy applies to the full layers only, from the first token. 1.5 is
+    /// trained with 4-bit keys and values on exactly these layers
+    /// (`qat_quantization_spec.json`). Affine 4-bit in groups of 32 costs 0.1-0.3% NLL
+    /// against bf16 on 8K tokens of code and prose, within noise.
     func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try config.layerTypes.map { layerType in
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
+                usesSlidingWindow: layerType == "sliding_attention", start: kvCacheStart)
         }
     }
 
@@ -1196,7 +1201,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
-    public var kvCacheStart: KVCacheStart { .deferred }
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
     public var toolCallFormat: ToolCallFormat? { .atem }
     public var reasoningConfig: ReasoningConfig? { OnyxReasoningProtocol.glimmer }
 
