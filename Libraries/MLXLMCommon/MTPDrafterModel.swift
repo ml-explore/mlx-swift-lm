@@ -203,6 +203,7 @@ extension MTPChunkedPromptPrefillModel {
 /// MTP iterator and passed only to the drafter.
 public struct MTPDrafterState {
     public var cache: [KVCache]
+    package var promptPrefill = PrefillParameters()
 
     /// Absolute next position in a drafter-owned autoregressive cache.
     public var nextPosition: Int

@@ -237,6 +237,20 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
 @Suite(.serialized) struct KVCacheTests {
     // MARK: - Predictive trimmability
 
+    @Test func testSpeculativeRewindUsesShortestChild() {
+        let first = KVCacheSimple()
+        let second = KVCacheSimple()
+        let kv = MLXArray.ones([1, 1, 2, 4])
+        _ = first.update(keys: kv, values: kv)
+        _ = second.update(keys: kv, values: kv)
+        _ = second.trim(1)
+        let cache = CacheList(first, second)
+        #expect(rewindSpeculativePromptCache([cache], numTokens: 2) == 0)
+        #expect(first.offset == 2 && second.offset == 1)
+        #expect(rewindSpeculativePromptCache([cache], numTokens: 1) == 1)
+        #expect(first.offset == 1 && second.offset == 0)
+    }
+
     @Test func testRotatingKVCachePredictsStrictTrimBoundary() {
         let cache = RotatingKVCache(maxSize: 8)
         cache.offset = 3

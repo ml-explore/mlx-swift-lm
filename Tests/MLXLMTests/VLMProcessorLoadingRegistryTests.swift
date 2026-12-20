@@ -68,6 +68,26 @@ final class VLMProcessorLoadingRegistryTests: XCTestCase {
             "LaterChoice")
     }
 
+    func testNemoChonkUsesModelSettingsUnlessOverridden() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data = Data(#"{"processor_class":"Mistral3Processor"}"#.utf8)
+        try data.write(to: directory.appending(component: "preprocessor_config.json"))
+        let context = context(modelType: "mistral_large5")
+        let builtin = try await resolveProcessorConfiguration(
+            from: directory, context: context, registry: .shared)
+        XCTAssertEqual(builtin.processorType, "NemoChonkProcessor")
+        XCTAssertEqual(builtin.data, context.configurationData)
+
+        let registry = VLMProcessorLoadingRegistry(resolvers: [
+            TestResolver(processorType: "CustomProcessor")
+        ])
+        let custom = try await resolveProcessorConfiguration(
+            from: directory, context: context, registry: registry)
+        XCTAssertEqual(custom.processorType, "CustomProcessor")
+        XCTAssertEqual(custom.data, data)
+    }
+
     func testCheckpointConfigurationDoesNotInvokeFallbackResolver() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

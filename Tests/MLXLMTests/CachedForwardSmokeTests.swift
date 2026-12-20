@@ -35,8 +35,10 @@ final class CachedForwardSmokeTests: XCTestCase {
         for (i, layerCache) in cache.enumerated() {
             switch layerCache {
             case let list as CacheList:
-                // Composite layout (e.g. BaichuanM1): sub-cache 0 holds recurrent
-                // conv state, sub-cache 1 is the KV cache that tracks the offset.
+                // BaichuanM1 keeps convolution state in the first slot instead of keys.
+                if !(list[0] is ArraysCache) {
+                    XCTAssertEqual(list[0].offset, tokenCount, file: file, line: line)
+                }
                 XCTAssertEqual(
                     list[1].offset, tokenCount,
                     "layer \(i) KV sub-cache advanced by \(list[1].offset) for \(tokenCount) tokens",
@@ -171,6 +173,12 @@ final class CachedForwardSmokeTests: XCTestCase {
             }
             """)
         try assertCacheAdvancesOnce(Qwen3NextModel(config), expectedLayers: 4)
+    }
+
+    // MARK: - NemoChonk (recurrent state, sparse attention and index keys)
+
+    func testNemoChonkForwardPassUpdatesCacheExactlyOnce() throws {
+        try assertCacheAdvancesOnce(NemoChonkTests.makeModel(), expectedLayers: 3)
     }
 
     // MARK: - Qwen4Exp (QSA attention + indexer key cache + PLE recurrent slots)
