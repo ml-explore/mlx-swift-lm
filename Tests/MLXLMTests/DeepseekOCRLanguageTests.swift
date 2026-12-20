@@ -258,6 +258,49 @@ final class DeepseekOCRLanguageTests: XCTestCase {
         }
     }
 
+    func testWarmRingPrefillMatchesFullPromptAtExactCapacity() throws {
+        let model = try makeDenseModel(slidingWindowSize: 2)
+        let warm = try model.newCache(parameters: nil)
+        let prompt = (0 ..< 12).map(Int32.init)
+        _ = try prefillLogits(model, cache: warm, prefill: .init(), tokens: Array(prompt.prefix(4)))
+        for token in prompt[4 ..< 6] {
+            let output = model(
+                .init(tokens: MLXArray([token]).reshaped(1, 1)), cache: warm, state: nil)
+            eval(output.logits)
+        }
+        let ring = try XCTUnwrap(warm.first as? RingSlidingKVCache)
+        XCTAssertEqual(ring.offset, 6)
+        XCTAssertEqual(ring.offset, ring.maxSize)
+
+        let warmLogits = try prefillLogits(
+            model, cache: warm, prefill: .init(stepSize: 2), tokens: Array(prompt.suffix(6)))
+        let coldLogits = try prefillLogits(
+            model, cache: try model.newCache(parameters: nil), prefill: .init(), tokens: prompt)
+        XCTAssertEqual(ring.prefillLength, 12)
+        XCTAssertEqual(ring.offset, 12)
+        XCTAssertTrue(
+            allClose(
+                warmLogits[0..., -1, 0...], coldLogits[0..., -1, 0...], rtol: 1e-2, atol: 1e-2
+            ).item(Bool.self))
+    }
+
+    func testPrepareRejectsLostRingHistoryBeforeChangingAnyLayer() throws {
+        let model = try makeDenseModel(slidingWindowSize: 2)
+        let intact = RingSlidingKVCache(windowSize: 2)
+        let lossy = RingSlidingKVCache(windowSize: 2)
+        let token = MLXArray.zeros([1, 1, 1, 1])
+        for _ in 0 ..< 4 {
+            _ = lossy.update(keys: token, values: token)
+        }
+        // The tiny model has one layer. The extra cache entry must still be checked
+        // before prepare mutates the first one.
+        let metadata = lossy.metaState
+        XCTAssertThrowsError(try prefillLogits(model, cache: [intact, lossy], prefill: .init()))
+        XCTAssertNil(intact.prefillLength)
+        XCTAssertEqual(intact.offset, 0)
+        XCTAssertEqual(lossy.metaState, metadata)
+    }
+
     private final class ProgressLog: @unchecked Sendable {
         private let lock = NSLock()
         private var storage: [[Int]] = []
@@ -269,9 +312,10 @@ final class DeepseekOCRLanguageTests: XCTestCase {
 
     /// Prefills a 12-token prompt and returns the logits `prepare` hands to the iterator.
     private func prefillLogits(
-        _ model: DeepseekOCR, cache: [KVCache], prefill: PrefillParameters
+        _ model: DeepseekOCR, cache: [KVCache], prefill: PrefillParameters,
+        tokens: [Int32] = (0 ..< 12).map(Int32.init)
     ) throws -> MLXArray {
-        let tokens = MLXArray((0 ..< 12).map { Int32($0) }).reshaped(1, 12)
+        let tokens = MLXArray(tokens).reshaped(1, tokens.count)
         let result = try model.prepare(
             LMInput(text: .init(tokens: tokens)), cache: cache, state: nil, prefill: prefill)
         guard case .logits(let output) = result else {

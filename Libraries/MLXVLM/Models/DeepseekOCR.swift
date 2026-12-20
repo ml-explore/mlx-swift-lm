@@ -1091,12 +1091,21 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         return layers.map { _ in RingSlidingKVCache(windowSize: slidingWindowSize) }
     }
 
+    private struct LostRingHistory: LocalizedError {
+        var errorDescription: String? {
+            "The ring cache has overwritten prompt history. Use a fresh cache and the full prompt."
+        }
+    }
+
     public func prepare(
         _ input: LMInput,
         cache: [any KVCache],
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        let rings = cache.compactMap { $0 as? RingSlidingKVCache }
+        guard !rings.contains(where: \.hasLostHistory) else { throw LostRingHistory() }
+
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
         let pixels = input.image?.pixels.asType(samModel.patchEmbed.proj.weight.dtype)
@@ -1117,7 +1126,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         // mlx-vlm's schedule: chunks of exactly `stepSize` (`.balanced` strides too), then the
         // last prompt position alone. `.unchunked` is one forward.
         let total = embeddings.dim(1)
-        for case let ring as RingSlidingKVCache in cache {
+        for ring in rings {
             ring.beginPrefill(promptLength: total)
         }
         var schedule = prefill

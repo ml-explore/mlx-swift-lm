@@ -75,15 +75,30 @@ final class RingSlidingKVCacheTests: XCTestCase {
         XCTAssertEqual(k[0, 0, 6, 0].item(Float.self), 23)
     }
 
-    func testBeginPrefillLeavesAMarkedPrefixAlone() {
+    func testFollowUpPromotesReplyAndChunkedPromptAtExactCapacity() {
         let cache = RingSlidingKVCache(windowSize: 2)
         let (pk, pv) = prefill(length: 3)
         _ = cache.update(keys: pk, values: pv)
-        _ = cache.update(keys: token(value: 9).0, values: token(value: 9).1)
-        XCTAssertEqual(cache.prefillLength, 3)
+        for value: Float in [8, 9] {
+            let (k, v) = token(value: value)
+            _ = cache.update(keys: k, values: v)
+        }
+        XCTAssertEqual(cache.offset, cache.maxSize)
 
-        cache.beginPrefill(promptLength: 7)
-        XCTAssertEqual(cache.prefillLength, 3)
+        cache.beginPrefill(promptLength: 4)
+        XCTAssertEqual(cache.prefillLength, 9)
+        let (fk, fv) = prefill(length: 3, value: 10)
+        _ = cache.update(keys: fk, values: fv)
+        let (lk, lv) = token(value: 11)
+        _ = cache.update(keys: lk, values: lv)
+        for value: Float in [20, 21, 22] {
+            let (k, v) = token(value: value)
+            _ = cache.update(keys: k, values: v)
+        }
+
+        XCTAssertEqual(
+            cache.state[0][0, 0, 0..., 0].asArray(Float.self),
+            [1, 1, 1, 8, 9, 10, 10, 10, 11, 22, 21])
     }
 
     func testLayerClassificationSurvivesPrefillWrapCopyAndRestore() throws {

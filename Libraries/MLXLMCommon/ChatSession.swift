@@ -367,6 +367,10 @@ public final class ChatSession {
                 })
             else { return 0 }
 
+            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
+            let lostHistory = cache.hasLostRingHistory
+            guard !(pipelineStage?.allAny(lostHistory) ?? lostHistory) else { return 0 }
+
             let next = calls[results.count]
             let withResults = try await render(messages)
             // Not empty: a template can skip an empty message.
@@ -377,7 +381,6 @@ public final class ChatSession {
                 withResults.text.tokens.asArray(Int.self), withNext.text.tokens.asArray(Int.self)
             ).prefix { $0 == $1 }.map(\.0)
 
-            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
             let localCheckpoint = checkpoints.longest(prefixing: stable)
             let localMaxTrimCount = cache.cache.map(\.maxTrimCount).min() ?? 0
             let (syncedMaxTrimCount, syncedCheckpointLength) = ChatSession.coordinatedCacheLimits(
@@ -958,6 +961,8 @@ public final class ChatSession {
     /// > Important: A raw cache does not carry the structured chat transcript.
     /// > This initializer therefore preserves fragment-based continuation behavior.
     /// > Use a history initializer when later turns must re-render the full conversation.
+    /// > A ring cache that has overwritten history throws ``ChatSessionError/noHistoryAvailable``.
+    /// > Use a history initializer or restore an intact image-prefix snapshot to recover.
     ///
     /// - Parameters:
     ///   - model: the ``ModelContainer``
@@ -1026,6 +1031,8 @@ public final class ChatSession {
     ///
     /// > Important: A raw cache does not carry the structured chat transcript.
     /// > This initializer therefore preserves fragment-based continuation behavior.
+    /// > A ring cache that has overwritten history cannot continue. Initialize from the
+    /// > transcript or restore an intact snapshot taken after prefilling the image.
     /// > Use a history initializer when later turns must re-render the full conversation.
     ///
     /// - Parameters:
@@ -1092,6 +1099,8 @@ public final class ChatSession {
     /// > vision encoders that attend across image boundaries so do the new
     /// > image's features, since it is encoded alone rather than beside the cached one.
     /// > Use a history initializer when later turns must re-render the full conversation.
+    /// > A ring cache that has overwritten history throws ``ChatSessionError/noHistoryAvailable``.
+    /// > Restore an intact image-prefix snapshot for independent questions.
     public convenience init(
         _ model: ModelContainer,
         instructions: String? = nil,
@@ -1527,6 +1536,7 @@ public final class ChatSession {
                     let model = await model.perform { context in
                         SendableBox(context.model)
                     }.consume()
+                    let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
                     let kvCachePlan = try generateParameters.kvCachePlan()
 
                     var kvCache: KVCacheStorage
@@ -1633,6 +1643,14 @@ public final class ChatSession {
 
                     // loop can restart on tool calls
                     restart: while !pendingMessages.isEmpty {
+                        if conversation == nil {
+                            let lostHistory =
+                                kvCache.hasLostRingHistory
+                                || draftKVCache?.hasLostRingHistory == true
+                            if pipelineStage?.allAny(lostHistory) ?? lostHistory {
+                                throw ChatSessionError.noHistoryAvailable
+                            }
+                        }
                         var speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason?
                         let messageCheckpoint = conversation?.messages.count
                         let committedToolResults =
@@ -1872,7 +1890,6 @@ public final class ChatSession {
                                 usesSpeculativeDecoding: speculationIsEligibleForParameters,
                                 canSplitPreparedMedia: model is PreparedInputSplitting,
                                 canRewindModelState: model is ModelStateRewinding)
-                            let pipelineStage = (model as? any PipelineParallelModel)?.pipelineStage
                             let localCheckpoint = currentConversation.checkpoints.longest(
                                 prefixing: promptTokenIds)
                             let localMaxTrimCount =
@@ -1891,8 +1908,14 @@ public final class ChatSession {
                                 maxTrimCount: syncedMaxTrimCount,
                                 checkpointLength: syncedCheckpointLength)
 
-                            var decision = promptCachePolicy.decide(
-                                turn: turn, cache: cacheState)
+                            var decision: PromptCacheReuseDecision
+                            if kvCache.hasLostRingHistory
+                                || draftKVCache?.hasLostRingHistory == true
+                            {
+                                decision = .rebuild
+                            } else {
+                                decision = promptCachePolicy.decide(turn: turn, cache: cacheState)
+                            }
 
                             if mtpSupportsResumption, !mtpSpeculativeStateIsReady,
                                 currentConversation.allowsMTPRecovery,
@@ -2935,6 +2958,7 @@ public final class ChatSession {
     /// > conversation-aware structured tool continuations. Persist the messages separately,
     /// > restore them with a history initializer, and hand that session the snapshot with
     /// > ``attachCache(_:)`` when the transcript is required.
+    /// > To reuse an image prefix with a ring cache, save it before decode overwrites any tokens.
     ///
     /// - Parameter url: the file URL to write the cache to
     /// - Throws: ``ChatSessionError/noCacheAvailable`` if no generation has occurred yet,
@@ -2957,8 +2981,8 @@ public final class ChatSession {
 public enum ChatSessionError: LocalizedError {
     /// ``ChatSession/saveCache(to:)`` was called before any generation occurred.
     case noCacheAvailable
-    /// A raw cache has no transcript from which to rebuild after eviction, or after a
-    /// cancelled prefill left it unusable.
+    /// A raw cache needs a transcript to rebuild after eviction, ring overwrite, or an
+    /// interrupted prefill that left the cache unusable.
     case noHistoryAvailable
     /// The processor produced no tokens for generation.
     case emptyPreparedInput
@@ -2973,7 +2997,7 @@ public enum ChatSessionError: LocalizedError {
         case .noCacheAvailable:
             "No KV cache is available. Call respond() or streamResponse() before saveCache(to:)."
         case .noHistoryAvailable:
-            "Cannot rebuild a cache without its conversation history. Clear the session to start a new conversation, or restore the prompt cache in a new session."
+            "Cannot rebuild a cache without its conversation history. Initialize from the full history, restore an intact image-prefix snapshot, or clear the session to start again."
         case .emptyPreparedInput:
             "The chat template produced no uncached tokens for generation."
         case .kvCacheConfigurationChanged:

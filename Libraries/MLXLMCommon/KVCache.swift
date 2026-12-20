@@ -1444,10 +1444,16 @@ public class RingSlidingKVCache: BaseKVCache, CustomDebugStringConvertible {
         [self.keys, self.values].compactMap { $0 }
     }
 
-    /// Fixes the reference prefix at `offset + promptLength` before a chunked prefill, as
-    /// mlx-vlm does on a fresh cache, so a prompt token that arrives alone joins the prefix.
+    /// The ring has overwritten at least one token since the prefix was marked.
+    package var hasLostHistory: Bool {
+        guard let capacity = maxSize else { return false }
+        return offset > capacity
+    }
+
+    /// Protects all cached tokens and the incoming prompt before a chunked prefill.
+    /// A cache that has overwritten history must be rebuilt from the full prompt first.
     public func beginPrefill(promptLength: Int) {
-        guard prefillLength == nil else { return }
+        guard !hasLostHistory else { return }
         prefillLength = offset + promptLength
     }
 
