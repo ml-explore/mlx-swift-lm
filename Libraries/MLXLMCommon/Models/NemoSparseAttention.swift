@@ -185,3 +185,22 @@ func nemoSelectedPrefillAttention(
         queries: queries, keys: keys, values: values, cache: cache, scale: scale,
         mask: .array(selected & causal))
 }
+
+// Gather the selected rows of a quantized cache so decode reads topK rows instead of
+// attending to the whole prefix under a mask.
+func nemoSelectedQuantizedDecode(
+    queries: MLXArray, keys: (MLXArray, MLXArray, MLXArray?),
+    values: (MLXArray, MLXArray, MLXArray?), indices: MLXArray, scale: Float,
+    groupSize: Int, bits: Int, mode: QuantizationMode
+) -> MLXArray {
+    let rows = indices.swappedAxes(2, 3)
+    func gather(_ array: MLXArray) -> MLXArray {
+        takeAlong(array, broadcast(rows, to: [rows.dim(0), 1, rows.dim(2), array.dim(3)]), axis: 2)
+    }
+    func gather(_ tuple: (MLXArray, MLXArray, MLXArray?)) -> (MLXArray, MLXArray, MLXArray?) {
+        (gather(tuple.0), gather(tuple.1), tuple.2.map { gather($0) })
+    }
+    return quantizedCacheAttention(
+        queries: queries, quantizedKeys: gather(keys), quantizedValues: gather(values),
+        scale: scale, mask: .none, groupSize: groupSize, bits: bits, mode: mode)
+}

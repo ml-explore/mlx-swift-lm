@@ -623,6 +623,13 @@ private final class NemoAttention: Module {
                     values: takeAlong(v, rows, axis: 2), scale: scale, mask: .none)
             }
             y = t == 1 ? attendRow(0) : concatenated([attendRow(0), attendRow(1)], axis: 2)
+        } else if t == 1, n > topK, let quantized = kv as? any QuantizedKVCacheProtocol {
+            let keys = indexer.keys(x, cache: indexCache)
+            let (cachedKeys, cachedValues) = quantized.updateQuantized(keys: k, values: v)
+            y = nemoSelectedQuantizedDecode(
+                queries: q, keys: cachedKeys, values: cachedValues,
+                indices: indexer(x, keys: keys[0..., 0..., ..<n]), scale: scale,
+                groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
         } else if n <= topK {
             // Every causal key fits. Save index keys for later decode without scoring them.
             if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }

@@ -584,6 +584,51 @@ struct NemoChonkTests {
         #expect(list[1].offset == 10)
     }
 
+    @Test("Selected decode over a quantized cache reads only the selected rows", arguments: [4, 8])
+    func selectedQuantizedDecode(bits: Int) throws {
+        let n = 48
+        let scale = Float(0.125)
+        let queries = MLXRandom.normal([1, 4, 1, 64], key: MLXRandom.key(1))
+        let keys = MLXRandom.normal([1, 1, n, 64], key: MLXRandom.key(2))
+        let values = MLXRandom.normal([1, 1, n, 64], key: MLXRandom.key(3))
+        let indices = MLXArray([0, 3, 7, 12, 19, 25, 40, 47] as [UInt32]).reshaped(1, 1, 1, 8)
+        func quantizedPrefix() throws -> QuantizedKVCache {
+            let simple = KVCacheSimple()
+            _ = simple.update(
+                keys: keys[0..., 0..., ..<(n - 1)], values: values[0..., 0..., ..<(n - 1)])
+            return try simple.toQuantized(groupSize: 32, bits: bits)
+        }
+        let last = (keys[0..., 0..., (n - 1)...], values[0..., 0..., (n - 1)...])
+
+        let reference = nemoSelectedPrefillAttention(
+            queries: queries, keys: last.0, values: last.1, indices: indices, offset: n - 1,
+            width: n, cache: try quantizedPrefix(), scale: scale)
+
+        let cache = try quantizedPrefix()
+        let (cachedKeys, cachedValues) = cache.updateQuantized(keys: last.0, values: last.1)
+        func decode(
+            _ keys: (MLXArray, MLXArray, MLXArray?), _ values: (MLXArray, MLXArray, MLXArray?)
+        )
+            -> MLXArray
+        {
+            nemoSelectedQuantizedDecode(
+                queries: queries, keys: keys, values: values, indices: indices, scale: scale,
+                groupSize: cache.groupSize, bits: cache.bits, mode: cache.mode)
+        }
+        let actual = decode(cachedKeys, cachedValues)
+        #expect(abs(actual - reference).max().item(Float.self) < MatmulPrecision.splitTolerance)
+
+        // Rows outside the selection must not reach the result, even when they are not finite.
+        let selected = putAlong(
+            MLXArray.zeros([1, 1, n, 1], dtype: .bool), indices.swappedAxes(2, 3),
+            values: MLXArray(true), axis: 2)
+        let nan = MLXArray(Float.nan)
+        let corrupted = decode(
+            (cachedKeys.0, which(selected, cachedKeys.1, nan), cachedKeys.2),
+            (cachedValues.0, which(selected, cachedValues.1, nan), cachedValues.2))
+        #expect(arrayEqual(corrupted, actual).item(Bool.self))
+    }
+
     @Test("DeltaProduct matches the CPU recurrence for multiple tokens and reflections")
     func deltaProductFallback() {
         func run() -> (MLXArray, MLXArray) {
