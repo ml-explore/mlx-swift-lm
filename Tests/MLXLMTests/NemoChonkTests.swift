@@ -61,6 +61,27 @@ struct NemoChonkTests {
         }
     }
 
+    @Test func warmPrefillRequiresAttentionToHoldTheRecurrentPrefix() throws {
+        let json = Self.configJSON
+            .replacingOccurrences(of: "\"num_hidden_layers\": 6", with: "\"num_hidden_layers\": 4")
+            .replacingOccurrences(of: "M-*EME", with: "M*E*")
+        let config = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+        let model = withRandomState(MLXRandom.RandomState(seed: 3)) { NemoChonkModel(config) }
+        let warm = try model.newCache(parameters: nil)
+        eval(model(MLXArray([1, 2, 3]).reshaped(1, -1), cache: warm))
+        let next = LMInput.Text(tokens: MLXArray([4, 5]).reshaped(1, -1))
+        #expect(model.promptValidationError(next, cache: warm) == nil)
+
+        let fresh = try model.newCache(parameters: nil)
+        // The attention layers are 1 and 2.
+        var oneLayerReset = warm
+        oneLayerReset[2] = fresh[2]
+        var attentionReset = oneLayerReset
+        attentionReset[1] = fresh[1]
+        #expect(model.promptValidationError(next, cache: oneLayerReset) != nil)
+        #expect(model.promptValidationError(next, cache: attentionReset) != nil)
+    }
+
     @Test func quantizedInputEmbeddingCanBeFileBacked() throws {
         let model = try Self.makeModel()
         quantize(model: model, groupSize: 64, bits: 8) { path, _ in

@@ -162,8 +162,11 @@ struct NemoChonkCheckpoint {
                     let reflected =
                         projection != "qkv_proj"
                         && (name == "k_proj" || name == "v_proj" || name == "beta_proj")
-                    checkpoint.weights["\(prefix)\(name).\(suffix)"] =
-                        reflected ? reflectionMajor(part) : part
+                    let split = "\(prefix)\(name).\(suffix)"
+                    if sourceWeights[split] != nil {
+                        throw ModelCheckpoint.MappingError.collision(key, split, destination: split)
+                    }
+                    checkpoint.weights[split] = reflected ? reflectionMajor(part) : part
                     start += size
                 }
             } else if key.hasSuffix(".linear_attn.conv1d.weight"), let packed = widths["wqkv_gate"]

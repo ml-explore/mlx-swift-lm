@@ -59,6 +59,20 @@ struct NemoChonkVisionTests {
         }
     }
 
+    @Test func packedProjectionDoesNotOverwriteASplitOne() throws {
+        let checkpoint = try NemoChonkCheckpoint(data: Self.config)
+        let layer = "language_model.model.layers.0."
+        var weights = [
+            layer + "self_attn.wqkv_gate.weight": MLXArray(0 ..< 512).reshaped(512, 1),
+            layer + "linear_attn.q_proj.weight": MLXArray.zeros([64, 1]),
+        ]
+        #expect(throws: ModelCheckpoint.MappingError.self) {
+            try checkpoint.prepare(.init(weights: weights))
+        }
+        weights.removeValue(forKey: layer + "linear_attn.q_proj.weight")
+        #expect(try checkpoint.prepare(.init(weights: weights)).weights.count == 4)
+    }
+
     @Test func packedReflectionsKeepChannelsAligned() throws {
         let checkpoint = try NemoChonkCheckpoint(data: Self.config)
         let layer = "language_model.model.layers.0."
@@ -276,6 +290,21 @@ struct NemoChonkVisionTests {
         }
     }
 
+    @Test func rejectsFreshAttentionCacheOverRecurrentHistory() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        let cache = try model.newCache(parameters: nil)
+        eval(model(MLXArray([1, 2, 3]).reshaped(1, -1), cache: cache))
+        let fresh = try model.newCache(parameters: nil)
+        var mixed = cache
+        for (index, entry) in fresh.enumerated() where entry is CacheList { mixed[index] = entry }
+        #expect(throws: VLMError.self) {
+            try model.prepare(
+                LMInput(tokens: MLXArray([4, 5])), cache: mixed, state: nil,
+                prefill: .init(stepSize: 64))
+        }
+        #expect(cache.contains { ($0 as? CacheList)?[0].offset == 3 })
+    }
+
     @Test func rejectsUnsupportedPreparedMedia() throws {
         let model = try NemoChonkVLM(data: Self.config)
         let text = LMInput.Text(tokens: MLXArray([1, 2, 3]))
@@ -326,6 +355,17 @@ struct NemoChonkVisionTests {
         }
         #expect(text.tokens.shape == [3])
         #expect(text.mask?.shape == [3])
+    }
+
+    @Test func nextTokenLogitsProjectsOnlyTheLastRows() throws {
+        let model = try NemoChonkVLM(data: Self.config)
+        quantize(model: model.language, groupSize: 64, bits: 8) { path, _ in path == "lm_head" }
+        let tokens = MLXArray(0 ..< 200).reshaped(1, -1)
+        let expected = model(tokens, cache: try model.newCache(parameters: nil))
+        let result = model.nextTokenLogits(
+            .init(tokens: tokens), cache: try model.newCache(parameters: nil), state: nil)
+        #expect(result.logits.dim(1) < tokens.dim(1))
+        #expect(arrayEqual(result.logits[0..., -1], expected[0..., -1]).item(Bool.self))
     }
 
     @Test(arguments: [false, true])
@@ -453,6 +493,15 @@ struct NemoChonkVisionTests {
         }
         #expect(mtp.passthroughReason == nil)
         #expect(mtp.proposedCount > 0)
+    }
+
+    @Test func loadedPredictionHeadRunsInInferenceMode() async throws {
+        let directory = try writeCheckpoint(
+            target: try predictionModel(), drafter: try predictionDrafter())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let context = try await MTPDrafterModelFactory.visionLanguage.load(
+            from: directory, using: NoTokenizerLoader())
+        #expect(context.model.namedModules().allSatisfy { !$0.1.training })
     }
 
     @Test func headRequiresTargetOfItsConfiguration() throws {

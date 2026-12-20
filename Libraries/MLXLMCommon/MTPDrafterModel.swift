@@ -409,6 +409,8 @@ public struct MTPDrafterContext {
     public var model: any MTPDrafterModel
 
     public init(configuration: ModelConfiguration, model: any MTPDrafterModel) {
+        // MLX modules default to training mode, like the model in ``ModelContext``.
+        model.train(false)
         self.configuration = configuration
         self.model = model
     }

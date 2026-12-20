@@ -1123,6 +1123,7 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
             return entry is MambaCache && !entry.state.isEmpty
         }
         let batch = input.tokens.ndim == 2 ? input.tokens.dim(0) : 1
+        var attentionOffset: Int?
         for (index, layer) in model.layers.enumerated() {
             guard let attention = layer.attention else {
                 // RewindableConvolutionCache stores convolution history in the recurrent slot.
@@ -1160,6 +1161,15 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
                 return
                     "Mistral 5 layer \(index) requires unbounded KV and index caches at the same offset."
             }
+            guard kv.offset == (attentionOffset ?? kv.offset) else {
+                return "Mistral 5 layer \(index) requires the same cached length as earlier layers."
+            }
+            attentionOffset = kv.offset
+        }
+        // The recurrent state has no position of its own, so a fresh attention cache would
+        // continue from a prefix that attention no longer sees.
+        if attentionOffset == 0, hasHistory {
+            return "Mistral 5 recurrent state requires attention caches holding the same prefix."
         }
         return nil
     }

@@ -192,6 +192,15 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
             .init(logits: language.logits(last[0..., (-1)..., 0...]), state: emit ? output : nil))
     }
 
+    func nextTokenLogits(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        guard state?[mtpEmitFlagKey] != true else {
+            return callAsFunction(input, cache: cache, state: state)
+        }
+        return language.nextTokenLogits(input, cache: cache, state: state)
+    }
+
     func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
         -> LMOutput
     {
