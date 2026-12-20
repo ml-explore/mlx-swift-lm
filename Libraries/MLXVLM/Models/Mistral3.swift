@@ -929,6 +929,8 @@ public struct Mistral3MessageGenerator: MessageGenerator {
 // MARK: - Processor
 
 public struct Mistral3VLMProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .single) }
+
     private let config: Mistral3VLMProcessorConfiguration
     private let tokenizer: any Tokenizer
     private let imageToken: String

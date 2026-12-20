@@ -315,6 +315,8 @@ public struct Inkling2ProcessorLoadingResolver: VLMProcessorLoadingResolver {
 }
 
 public struct Inkling2Processor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: Inkling2ProcessorConfiguration
     private let tokenizer: any Tokenizer
 

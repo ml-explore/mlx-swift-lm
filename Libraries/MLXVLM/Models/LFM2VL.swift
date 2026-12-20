@@ -377,6 +377,8 @@ package final class PixelUnshuffleBlock: Module, UnaryLayer {
 /// `VLMError.processing`, except that extra `<image>` outside user messages are read as text. A
 /// video also throws.
 public struct LFM2VLProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: LFM2VLProcessorConfiguration
     private let tokenizer: any Tokenizer
 

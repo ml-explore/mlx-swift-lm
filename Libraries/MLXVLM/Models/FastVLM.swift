@@ -970,6 +970,8 @@ public struct FastVLMProcessorConfiguration: Codable, Sendable {
 }
 
 public struct FastVLMProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .single) }
+
     private let config: FastVLMProcessorConfiguration
     private let tokenizer: any Tokenizer
 

@@ -56,6 +56,14 @@ final class Qwen3VLProcessorTests: XCTestCase {
             config, tokenizer: ProcessorTokenizer(promptTokens: promptTokens))
     }
 
+    func testMediaCapabilitiesAllowMultipleImagesAndVideosTogether() throws {
+        let processor = try makeProcessor(promptTokens: [1, 2, 3])
+        XCTAssertEqual(processor.mediaCapabilities.images, .multiple)
+        XCTAssertEqual(processor.mediaCapabilities.videos, .multiple)
+        XCTAssertTrue(processor.mediaCapabilities.supports([.image, .video]))
+        XCTAssertEqual(processor.mediaCapabilities.audio, .unsupported)
+    }
+
     func testTextOnlyInputDoesNotCarryRedundantAttentionMask() async throws {
         let processor = try makeProcessor(promptTokens: [1, 2, 3])
 

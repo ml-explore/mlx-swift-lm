@@ -1023,6 +1023,8 @@ public struct PixtralProcessorConfiguration: Codable, Sendable {
 // MARK: - Processor
 
 public struct PixtralProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .single) }
+
     private let config: PixtralProcessorConfiguration
     private let tokenizer: any Tokenizer
     private let imageTokenId: Int

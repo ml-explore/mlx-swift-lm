@@ -2278,6 +2278,10 @@ public struct Gemma4MessageGenerator: MessageGenerator {
 }
 
 public struct Gemma4Processor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities {
+        config.videoTokenId == nil ? .init(images: .multiple) : .imagesAndVideos
+    }
+
     private let config: Gemma4ProcessorConfiguration
     private let tokenizer: any Tokenizer
 
@@ -2824,6 +2828,8 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
 }
 
 public struct Gemma4UnifiedProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: Gemma4UnifiedProcessorConfiguration
     private let tokenizer: any Tokenizer
 

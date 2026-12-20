@@ -501,6 +501,7 @@ private class DensityRouter: Module {
 ///
 /// This is meant to be used with ``GraniteDocling`` and is typically created by ``VLMModelFactory``.
 public struct GraniteDoclingProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
 
     /// The `UserInput.additionalContext` key that selects the connector path.
     ///

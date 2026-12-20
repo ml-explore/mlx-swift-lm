@@ -362,6 +362,10 @@ extension DiffusionGemma {
 }
 
 public struct DiffusionGemma4Processor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities {
+        videoTokenId == nil ? .init(images: .multiple) : .imagesAndVideos
+    }
+
     private let config: DiffusionGemma4ProcessorConfiguration
     private let tokenizer: any Tokenizer
     private let videoTokenId: Int?

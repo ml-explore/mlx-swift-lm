@@ -61,6 +61,8 @@ struct LFM3VLMessageGenerator: MessageGenerator {
 }
 
 struct LFM3VLProcessor: UserInputProcessor {
+    var mediaCapabilities: UserInput.MediaCapabilities { .imagesAndVideos }
+
     let config: LFM3VLProcessorConfiguration
     let tokenizer: any Tokenizer
 

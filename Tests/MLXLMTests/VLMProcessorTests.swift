@@ -105,6 +105,57 @@ private func testVideoFrames(count: Int, edge: CGFloat = 8) -> [VideoFrame] {
 }
 
 final class VLMProcessorTests: XCTestCase {
+    func testMediaCombinationsAreExactAndOrderIndependent() {
+        let capabilities = UserInput.MediaCapabilities(
+            images: .multiple, videos: .single, audio: .single,
+            supportedCombinations: [[.image, .video], [.image, .audio]])
+
+        XCTAssertTrue(capabilities.supports([.video, .image]))
+        XCTAssertTrue(capabilities.supports([.image, .audio]))
+        XCTAssertFalse(capabilities.supports([.video, .audio]))
+        XCTAssertFalse(capabilities.supports([.image, .video, .audio]))
+    }
+
+    func testMediaCombinationsRespectIndividualLimits() {
+        let capabilities = UserInput.MediaCapabilities(
+            images: .single, supportedCombinations: [[.image, .audio]])
+
+        XCTAssertTrue(capabilities.supports([]))
+        XCTAssertTrue(capabilities.supports([.image]))
+        XCTAssertFalse(capabilities.supports([.audio]))
+        XCTAssertFalse(capabilities.supports([.image, .audio]))
+    }
+
+    func testMediaLimitsSurviveTypeErasureAndMessageGeneratorOverrides() {
+        let processor: any UserInputProcessor = SmolVLMProcessor(
+            smolProcessorConfig(), tokenizer: FixedTokenizer())
+        let wrapped = MessageGeneratorUserInputProcessor(
+            processor: processor, messageGenerator: DefaultMessageGenerator())
+
+        XCTAssertEqual(processor.mediaCapabilities, .init(images: .single, videos: .single))
+        XCTAssertEqual(wrapped.mediaCapabilities, processor.mediaCapabilities)
+        XCTAssertFalse(wrapped.mediaCapabilities.supports([.image, .video]))
+        XCTAssertEqual(StandInUserInputProcessor().mediaCapabilities, .init())
+    }
+
+    func testDiffusionGemmaNeedsAVideoTokenToAcceptVideo() throws {
+        let config = try JSONDecoder().decode(
+            DiffusionGemma4ProcessorConfiguration.self, from: Data("{}".utf8))
+        let images = DiffusionGemma4Processor(config, tokenizer: FixedTokenizer())
+        let video = DiffusionGemma4Processor(
+            config, tokenizer: FixedTokenizer(tokenIds: ["<|video|>": 42]))
+
+        XCTAssertEqual(images.mediaCapabilities, .init(images: .multiple))
+        XCTAssertEqual(video.mediaCapabilities, .imagesAndVideos)
+    }
+
+    func testUnifiedProcessorAdvertisesOnlyTheImagesItPrepares() throws {
+        let config = try JSONDecoder().decode(
+            Gemma4UnifiedProcessorConfiguration.self, from: Data("{}".utf8))
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: FixedTokenizer())
+        XCTAssertEqual(processor.mediaCapabilities, .init(images: .multiple))
+    }
+
     func testFastVLMBaseConfigurationExposesCorrectlySpelledModelMaxLength() throws {
         let data = Data(
             """

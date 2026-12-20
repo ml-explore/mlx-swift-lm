@@ -883,6 +883,8 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
 // MARK: - Processor
 
 public struct Idefics3Processor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .single) }
+
     private let config: Idefics3ProcessorConfiguration
     private let tokenizer: any Tokenizer
     private let fixedImageSize = 384
