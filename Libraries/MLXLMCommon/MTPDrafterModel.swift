@@ -79,10 +79,9 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// taps recorded in their checkpoint configuration.
     var targetLayerIds: [Int]? { get }
 
-    /// The most recent target positions the drafter attends, or `nil` for all of them.
-    ///
-    /// A prompt prefill or a warm continuation then needs the hidden states of only the last
-    /// this-many prompt positions, and a target may emit just those.
+    /// The number of recent prompt positions the drafter attends, or `nil` for all.
+    /// A positive limit applies to both cold prefill and warm continuation.
+    /// Token IDs still cover the whole input so the drafter can recover absolute positions.
     var targetContextLength: Int? { get }
 
     /// K-step drafting from a constant position.
@@ -128,6 +127,10 @@ public protocol MTPDrafterModel: BaseLanguageModel {
 extension MTPDrafterModel {
     public func isCompatible(with target: any LanguageModel) -> Bool {
         (try? validateCompatibility(with: target)) != nil
+    }
+
+    func supportsSampling(_ parameters: GenerateParameters) -> Bool {
+        !requiresGreedySampling || parameters.temperature == 0
     }
 
     public var maximumBlockSize: Int? { nil }
@@ -253,6 +256,7 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState
 
     /// Prefill drafter-owned state from the target's prompt hidden states.
+    /// With a `targetContextLength`, `targetHidden` covers only the trailing window.
     func prepareDrafterState(
         target: any LanguageModel,
         promptTokens: MLXArray,
@@ -319,9 +323,9 @@ public protocol ResumableMTPDrafterModel: StatefulMTPDrafterModel {
     /// speculative round.
     ///
     /// `targetBoundaryHidden` is the hidden state of the final token already
-    /// represented by the warm target cache. `suffixTargetHidden` contains one
-    /// row per newly evaluated suffix token, and `firstBonus` is the token
-    /// sampled after that suffix.
+    /// represented by the warm target cache. `suffixTargetHidden` covers the new
+    /// suffix up to the trailing `targetContextLength` window. `firstBonus` is
+    /// the token sampled after that suffix.
     func resumeDrafterState(
         target: any LanguageModel,
         suffixTokens: MLXArray,

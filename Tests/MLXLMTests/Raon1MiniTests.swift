@@ -442,6 +442,34 @@ struct Raon1MiniTests {
         #expect(Self.relativeDrift(actual, expected[0..., (-2)...]) < 1e-2)
     }
 
+    @Test("DFlash2 resumes across its 32-token feature window", arguments: [31, 32, 35])
+    func dflashWarmWindow(suffixLength: Int) throws {
+        let model = try Self.preparedModel()
+        let drafter = Raon1DFlash2DraftModel(
+            Self.draftConfiguration(streams: model.configuration.mhcStreams))
+        var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+        parameters.prefill.stepSize = 8
+        var first = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3, 4])), mainModel: model,
+            drafter: drafter, parameters: parameters, blockSize: 4)
+        let sampled = first.next()
+        let bonus = try #require(sampled)
+        first.finalizeGeneration()
+        let continuation = try #require(first.mtpDrafterContinuation)
+        let suffix = [Int32(bonus)] + (1 ..< suffixLength).map(Int32.init)
+        parameters.maxTokens = 4
+        var resumed = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(suffix)), mainModel: model, drafter: drafter,
+            mainCacheStorage: first.mainCacheStorage, mainState: first.state,
+            mtpContinuation: continuation, parameters: parameters, blockSize: 4)
+        #expect(resumed.drafterState?.nextPosition == 4 + suffixLength)
+        while resumed.next() != nil {}
+        resumed.finalizeGeneration()
+        #expect(resumed.proposedCount > 0)
+        #expect(resumed.passthroughReason == nil)
+        #expect(resumed.mtpDrafterContinuation?.targetProcessedTokenCount == 4 + suffixLength + 3)
+    }
+
     private struct DraftAcceptance: LogitProcessor {
         private var sampled = 0
 

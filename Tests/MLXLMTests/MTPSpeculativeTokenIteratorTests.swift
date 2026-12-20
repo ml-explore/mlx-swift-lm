@@ -17,6 +17,10 @@ private let preservedStateKey = LMOutput.Key<Int>("tests.mtp.preservedState")
 private final class MockDrafter: Module, StatefulMTPDrafterModel {
     private(set) var draftBlockCallCount = 0
     var proposalLimit: Int?
+    var proposalShape: [Int]?
+    var targetContextLength: Int?
+    private(set) var prefilledFeatures: MLXArray?
+    private(set) var makeStateCount = 0
     var draftedTokenValue: Int32
     let requiresPromptPrefill: Bool
     let requiresGreedySampling: Bool
@@ -50,7 +54,16 @@ private final class MockDrafter: Module, StatefulMTPDrafterModel {
     }
 
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: [CountingKVCache()])
+        makeStateCount += 1
+        return MTPDrafterState(cache: [CountingKVCache()])
+    }
+
+    func prepareDrafterState(
+        target _: any LanguageModel, promptTokens _: MLXArray, targetHidden: MLXArray,
+        firstBonus _: MLXArray, positionDeltas _: MLXArray?, state _: inout MTPDrafterState,
+        sampler _: any LogitSampler
+    ) {
+        prefilledFeatures = targetHidden
     }
 
     func draftBlock(
@@ -93,6 +106,7 @@ private final class MockDrafter: Module, StatefulMTPDrafterModel {
         receivedPositionDeltaValues.append(positionDeltas?.item(Int.self))
         let mutableCache = state.cache.first as? MutableOffsetKVCache
         receivedCacheOffsets.append(mutableCache?.offset)
+        if let proposalShape { return MLXArray.zeros(proposalShape, dtype: .int32) }
         let count = min(proposalLimit ?? blockSize - 1, blockSize - 1)
         mutableCache?.offset += count
         let batch = lastToken.dim(0)
@@ -201,7 +215,10 @@ private final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvid
             emittedSharedKVSpans.append(kvSpan)
             var out = LMOutput.State()
             out[preservedStateKey] = state?[preservedStateKey]
-            out[mtpLastHiddenStatesKey] = MLXArray.zeros([1, positions, 4])
+            out[mtpTargetLayerIdsKey] = [1]
+            out[mtpTargetContextLengthKey] = state?[mtpTargetContextLengthKey]
+            out[mtpLastHiddenStatesKey] = MLXArray(0 ..< (positions * 4)).asType(.float32)
+                .reshaped(1, positions, 4)
             if emitEmptySharedKVState {
                 out[mtpSharedKVStatesKey] = [:]
                 out[mtpSharedKVSourceIndicesKey] = [:]
@@ -387,6 +404,130 @@ struct MTPGenerateReadsPromptTests {
 
         #expect(probe.forwardCountsAtDecode.first == 0)
         #expect(main.callCount > 0)
+    }
+}
+
+@Suite("MTP drafter lifecycle")
+struct MTPDrafterLifecycleTests {
+    private let input = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
+
+    @Test(
+        "Sampling skips greedy-only drafter setup for either prefill result",
+        arguments: [false, true])
+    func greedyOnlyFallback(returnsLogits: Bool) throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 5, 6])
+        if returnsLogits { main.prepareLogitsStateValue = 42 }
+        let drafter = MockDrafter(requiresPromptPrefill: true, requiresGreedySampling: true)
+        var parameters = GenerateParameters(maxTokens: 2, temperature: 0.6)
+        parameters.prefill.stepSize = 2
+        let cache = CountingKVCache()
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: main, drafter: drafter, mainCache: [cache],
+            parameters: parameters, blockSize: 4)
+
+        #expect(main.lastPreparePrefill?.stepSize == 2)
+        #expect(main.lastIncomingEmitFlag != true)
+        #expect(main.emittedSharedKVSpans.isEmpty)
+        #expect(drafter.makeStateCount == 0)
+        #expect(drafter.prefilledFeatures == nil)
+        #expect(cache.offset == 3)
+        #expect(iterator.next() == 5)
+        #expect(iterator.next() == 6)
+        #expect(cache.offset == 4)
+        #expect(drafter.draftBlockCallCount == 0)
+    }
+
+    @Test(
+        "Invalid proposals leave the target at the last committed position",
+        arguments: [[1, 0], [1, 3], [2, 1], [2]])
+    func invalidProposal(shape: [Int]) throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 5, 6, 8])
+        let drafter = MockDrafter()
+        drafter.proposalShape = shape
+        let cache = CountingKVCache()
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: main, drafter: drafter, mainCache: [cache],
+            parameters: GenerateParameters(maxTokens: 3, temperature: 0), blockSize: 3)
+        #expect(iterator.next() == 5)
+        #expect(iterator.next() == 6)
+        #expect(iterator.next() == 8)
+        #expect(iterator.passthroughReason != nil)
+        #expect(iterator.drafterState == nil)
+        #expect(iterator.proposedCount == 0)
+        #expect(drafter.draftBlockCallCount == 1)
+        #expect(cache.offset == 5)
+    }
+
+    @Test("A bonus forward cannot replace missing prompt features")
+    func missingPromptFeatures() throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 5, 6])
+        main.prepareLogitsStateValue = 42
+        let drafter = MockDrafter(requiresPromptPrefill: true)
+        drafter.targetContextLength = 1
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: main, drafter: drafter,
+            parameters: GenerateParameters(maxTokens: 2, temperature: 0), blockSize: 2)
+        #expect(iterator.passthroughReason != nil)
+        #expect(iterator.state?[preservedStateKey] == 42)
+        #expect(drafter.prefilledFeatures == nil)
+        #expect(iterator.next() == 5)
+        #expect(iterator.next() == 6)
+        #expect(main.incomingPreservedStateValues == [42])
+    }
+
+    @Test("A bounded drafter can use a target that emits the entire prompt")
+    func boundedPrefill() throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 5])
+        let drafter = MockDrafter(requiresPromptPrefill: true)
+        drafter.targetContextLength = 2
+        _ = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: main, drafter: drafter,
+            parameters: GenerateParameters(maxTokens: 3, temperature: 0), blockSize: 3)
+        let features = try #require(drafter.prefilledFeatures)
+        #expect(features.shape == [1, 2, 4])
+        #expect(features.asArray(Float.self) == (4 ..< 12).map(Float.init))
+    }
+
+    @Test("Invalid feature windows fail before prefill", arguments: [0, -1])
+    func invalidWindow(length: Int) {
+        let main = MockMainModel(nextLogitTokens: [])
+        let drafter = MockDrafter(requiresPromptPrefill: true)
+        drafter.targetContextLength = length
+        #expect(throws: MTPInitializationError.self) {
+            _ = try MTPSpeculativeTokenIterator(
+                input: input, mainModel: main, drafter: drafter,
+                parameters: GenerateParameters(temperature: 0), blockSize: 3)
+        }
+        #expect(main.lastPreparePrefill == nil)
+        #expect(drafter.makeStateCount == 0)
+    }
+
+    @Test("Missing verification features drain accepted tokens before plain generation")
+    func missingVerificationFeatures() throws {
+        let main = MockMainModel(nextLogitTokens: [0, 0, 5, 7, 7, 8, 9])
+        let drafter = MockDrafter(requiresPromptPrefill: true)
+        drafter.targetContextLength = 2
+        var parameters = GenerateParameters(maxTokens: 5, temperature: 0)
+        parameters.reasoningEffort = .low
+        parameters.logitsAccuracy = .allowApproximate
+        let cache = CountingKVCache()
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: main, drafter: drafter, mainCache: [cache],
+            parameters: parameters, blockSize: 3)
+        #expect(iterator.state?[mtpTargetLayerIdsKey] == nil)
+        #expect(iterator.state?[mtpTargetContextLengthKey] == nil)
+        #expect(iterator.next() == 5)
+        main.omitDrafterState = true
+        #expect(iterator.next() == 7)
+        #expect(iterator.passthroughReason != nil)
+        #expect(iterator.drafterState == nil)
+        #expect(iterator.next() == 7)
+        #expect(iterator.next() == 8)
+        #expect(iterator.next() == 9)
+        #expect(iterator.state?[reasoningEffortKey] == .low)
+        #expect(iterator.state?[logitsAccuracyKey] == .allowApproximate)
+        #expect(cache.offset == 7)
+        #expect(drafter.draftBlockCallCount == 1)
     }
 }
 

@@ -1781,8 +1781,7 @@ public final class ChatSession {
                         let speculationIsEligibleForParameters: Bool
                         if let mtpDrafter {
                             speculationIsEligibleForParameters =
-                                !mtpDrafter.requiresGreedySampling
-                                || generateParameters.temperature == 0
+                                mtpDrafter.supportsSampling(generateParameters)
                         } else {
                             speculationIsEligibleForParameters = speculativeDecoding != nil
                         }
