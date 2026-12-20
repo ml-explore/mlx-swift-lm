@@ -36,7 +36,7 @@ enum D1Prompt {
     /// Labels that are all single letters are their own codes; otherwise `A`…`Z`, or
     /// `00`, `01`, … past 26 options.
     static func optionCodes(_ labels: [String]) -> [String] {
-        let stripped = labels.map(pythonStrip)
+        let stripped = labels.map { PythonText.strip($0) }
         if !stripped.isEmpty, stripped.allSatisfy(isSingleLetter) {
             return stripped
         }
@@ -210,18 +210,6 @@ enum D1Prompt {
             order = order.dropFirst(size)
         }
         return out
-    }
-
-    /// Python `str.strip()`: Unicode white space plus the separators U+001C to U+001F.
-    private static func pythonStrip(_ text: String) -> String {
-        func isSpace(_ scalar: Unicode.Scalar) -> Bool {
-            scalar.properties.isWhitespace || (0x1C ... 0x1F).contains(scalar.value)
-        }
-        let scalars = Array(text.unicodeScalars)
-        guard let first = scalars.firstIndex(where: { !isSpace($0) }),
-            let last = scalars.lastIndex(where: { !isSpace($0) })
-        else { return "" }
-        return String(String.UnicodeScalarView(scalars[first ... last]))
     }
 
     /// Python `len(k) == 1 and k.isalpha()`: one code point in a letter category.

@@ -116,3 +116,35 @@ They take under a minute on an M3 Ultra, not counting the build.
 
 `python tools/d1_fixtures.py tiny-audio` prints the expected values of the tiny audio
 model test in `D1OmniAudioTests`. It needs no checkpoint.
+
+## H2O-Lightning parity tests on real weights
+
+`H2OLightningParityTests` compares H2O-Lightning-4B with H2O's own serving code: the script
+imports `h2o_lightning_shim.py` and `calhead_head.py` from the checkpoint and runs the shim's
+reads in process over mlx-vlm's Qwen3.5, two-way as NetProjects' MLX server runs it. Both
+sides run in float32. The cases cover the three modes and one-way, the text re-read, the
+image re-read, the calibration head, the commit floor and the "I don't know" rule. Text cases
+must match to 2e-3 in probability, image cases to 0.05 (see the MLXDecisions precision
+notes). The tests feed Python's token ids through a lookup table.
+
+| Variable | Value |
+| --- | --- |
+| `MLX_H2O_LIGHTNING_MODEL` | An `h2oai/h2o-lightning-4b` snapshot with `calhead_4b_yfr.npz` |
+| `MLX_H2O_LIGHTNING_FIXTURES` | The directory `tools/h2o_lightning_fixtures.py` writes |
+
+```bash
+pip install mlx mlx-vlm numpy tokenizers transformers torch torchvision pillow
+hf download h2oai/h2o-lightning-4b --revision 16910602afefc1ac381cc2a2e6f4fd51856b8ac4 \
+    --local-dir ~/h2o-lightning-4b
+python tools/h2o_lightning_fixtures.py write --model ~/h2o-lightning-4b --out ~/h2o-fixtures
+
+export TEST_RUNNER_MLX_H2O_LIGHTNING_MODEL=~/h2o-lightning-4b
+export TEST_RUNNER_MLX_H2O_LIGHTNING_FIXTURES=~/h2o-fixtures
+xcodebuild test -scheme mlx-swift-lm-Package -destination 'platform=macOS' \
+    -skipPackagePluginValidation -only-testing:MLXLMTests/H2OLightningParityTests
+```
+
+`H2OLightningBenchmarks` uses the decision loader and reports file-backed weights, read
+speed and peak active MLX memory above the weights from 64 to 32K tokens. It needs
+`MLX_H2O_LIGHTNING_MODEL` and `MLX_H2O_LIGHTNING_BENCH=1`; build it in Release with
+`-configuration Release ENABLE_TESTABILITY=YES`.

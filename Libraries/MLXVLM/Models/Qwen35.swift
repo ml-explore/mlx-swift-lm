@@ -406,11 +406,11 @@ public enum Qwen35Language {
         }
 
         func callAsFunction(_ hiddenStates: MLXArray, gate: MLXArray? = nil) -> MLXArray {
-            var x = MLXFast.rmsNorm(hiddenStates, weight: weight, eps: eps)
-            if let gate {
-                x = x * silu(gate)
-            }
-            return x
+            let x = MLXFast.rmsNorm(hiddenStates, weight: weight, eps: eps)
+            // Some checkpoints keep this norm in float32. Gate in that precision, then
+            // restore the activation dtype before the output projection, as in vLLM.
+            let gated = gate.map { x * silu($0.asType(x.dtype)) } ?? x
+            return gated.asType(hiddenStates.dtype)
         }
     }
 
@@ -1149,7 +1149,7 @@ public enum Qwen35Language {
             return h + mlpForward(postAttentionLayerNorm(h), allowCompiledDecode: false)
         }
 
-        private func mlpForward(_ x: MLXArray, allowCompiledDecode: Bool) -> MLXArray {
+        func mlpForward(_ x: MLXArray, allowCompiledDecode: Bool) -> MLXArray {
             if let moe = mlp as? SparseMoeBlock, type(of: moe) == SparseMoeBlock.self {
                 return allowCompiledDecode ? moe(x) : moe.forward(x)
             }
@@ -1159,7 +1159,7 @@ public enum Qwen35Language {
 
     open class Model: Module {
         @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
-        @ModuleInfo(key: "layers") fileprivate var layers: [DecoderLayer]
+        @ModuleInfo(key: "layers") var layers: [DecoderLayer]
         @ModuleInfo(key: "norm") var norm: RMSNorm
 
         let ssmIdx: Int?
@@ -1671,7 +1671,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         try languageModel.prepare()
     }
 
-    private func vision() throws -> Qwen3VLVision.VisionModel {
+    func vision() throws -> Qwen3VLVision.VisionModel {
         if let visionModel { return visionModel }
         return try onDemandVision.load().model
     }

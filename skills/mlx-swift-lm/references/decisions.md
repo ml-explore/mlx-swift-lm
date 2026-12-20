@@ -2,7 +2,7 @@
 
 ## Overview
 
-A decision model answers typed questions about a state in one forward pass. It returns the
+A decision model answers typed questions about a state. It returns the
 probability of each answer option and generates no tokens. The state can be text, JSON,
 images, or audio, depending on the model. Everything is in the `MLXDecisions` library
 product. The DocC page `Libraries/MLXDecisions/Documentation.docc/Documentation.md` is the
@@ -19,7 +19,8 @@ full reference, with the precision notes.
 | `DecisionState` | `.text(String)` or `.json(DecisionJSON)`; a string literal is text |
 | `DecisionJSON` | JSON whose objects keep member order |
 | `DecisionRequest` | State, named questions, images, audio |
-| `DecisionExecutionOptions` | `tokenBudget` (default 16,384) |
+| `DecisionExecutionOptions` | `tokenBudget` (default 16,384), `mode`, `parameters` |
+| `DecisionMode` | A mode name the model defines (string literal); see `capabilities.modes` |
 | `DecisionResponse` | `answers` in request order, `inputTokens`, `modelID`, `response["name"]` |
 | `DecisionAnswer` | `value`, `probabilities` in option order, `confidence` |
 | `DecisionCapabilities` | Question kinds, media, and score level limit of a loaded model |
@@ -35,6 +36,7 @@ full reference, with the precision notes.
 | `LiquidAI/d1-omni-600M` (float32) | text, JSON, images or audio | 2.3 GB |
 | `LiquidAI/d1-omni-600M-MLX-8bit` | text, JSON, images or audio | 0.7 GB |
 | `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
+| `h2oai/h2o-lightning-4b` (bfloat16) | text, JSON, images | 9.3 GB |
 
 - On an iPhone, use `LiquidAI/d1-3B-MLX-4bit`: the bfloat16 d1-3B does not fit in an app's
   memory. d1-omni-600M runs in float32 or 8-bit.
@@ -64,9 +66,10 @@ let readsAudio = decider.capabilities.media.contains(.audio)  // false for d1-3B
 ```
 
 `loadContainer(from: directoryURL, using:)` loads a model directory that is already on disk.
-`try DecisionModelFactory.shared.supports(directoryURL)` checks `config.json`, and for
-ModernBERT or Qwen3.5 also `decision_config.json`, to tell whether that directory holds a
-decision checkpoint the factory loads.
+`try DecisionModelFactory.shared.supports(directoryURL)` checks `config.json` and the
+decision metadata in `decision_config.json` for ModernBERT and Qwen3.5. For Qwen3.5 without
+the OneJev marker it checks `serve_config.json` for H2O's contract. Missing decision metadata
+returns `false`. A decoding error names the file.
 
 ## Asking Questions
 
@@ -94,7 +97,7 @@ if case .choice(let team) = response["team"]?.value {
 
 - Answers keep the order of the `questions:` literal. Names must be unique.
 - Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels
-  for d1, 2 to 255 for GLiDE, or up to 256 on OneJev, lowest first.
+  for d1, 2 to 255 for GLiDE and H2O-Lightning, or up to 256 on OneJev, lowest first.
 - To build questions at run time, pass `DecisionRequest(state:questions:images:audio:)` with an
   array of `DecisionRequest.NamedQuestion` to `predict(_:options:)`.
 
@@ -119,6 +122,25 @@ reference counts them.
 - The library does not download media. Download remote files first: other URLs throw
   `invalidImage` or `invalidAudio`.
 
+## Modes and Parameters
+
+Check `decider.capabilities.modes`, `.defaultMode` and `.parameters` for the settings a
+model accepts. d1, GLiDE and OneJev define none. H2O-Lightning uses the names from
+H2O's serving code.
+
+```swift
+let response = try await decider.predict(
+    state: ticket, questions: questions,
+    options: .mode("decision_index", parameters: ["attention_mode": "causal"]))
+```
+
+- Modes: `aa` (default, also `auto`), `decision_index` (no yes/no commit floor or "I don't
+  know" rule), `jevbench` (16,000 state tokens, no text re-reads).
+- Parameters: `attention_mode` (`"bidirectional"` default, or `"causal"`), `max_state_tokens`
+  (positive Int), `calhead` (Bool).
+- Two-way reads share the first three layers of the state. Causal reads share all layers.
+  A 32K-token two-way read used about 1 GiB above the weights on an M5 Max.
+
 ## Memory and Token Budget
 
 - `predict(..., options: DecisionExecutionOptions(tokenBudget: 8_192))` bounds the padded token
@@ -130,9 +152,11 @@ reference counts them.
 - `try await decider.memory()` returns a `ModelMemory`: the model's tensor buffers, plus each
   on-demand component that has loaded. `DecisionContainer` is a `ModelMemoryReporting`.
 - OneJev loads 1.5 GB for text. The first image adds 0.2 GB, released by `await decider.evict([.vision])`.
-- d1-3B reads its vision tower with the first request that has images (0.85 GB on the 8-bit
-  checkpoint) and keeps it. `await decider.evict([.vision])` releases it; the next request
-  with images reads it again, so keep the checkpoint files in place.
+- H2O-Lightning has 8.41 GB of text weights, including a 1.27 GB embedding table that
+  defaults to file-backed storage on Apple platforms. Check `memory.backed` and
+  `memory.paged` when sharing memory with another model. Keep the checkpoint unchanged.
+- The first image loads a vision tower (0.67 GB for H2O-Lightning, 0.85 GB for 8-bit
+  d1-3B). `await decider.evict([.vision])` releases it. The next image loads it again.
 
 ## Errors and Concurrency
 

@@ -1,6 +1,6 @@
 # ``MLXDecisions``
 
-Load decision models that answer typed questions about a state in one forward pass.
+Load decision models that answer typed questions without generating tokens.
 
 ## Overview
 
@@ -43,14 +43,16 @@ let decider = try await DecisionModelFactory.shared.loadContainer(
 
 `decider.capabilities` lists the question kinds and media the loaded model accepts.
 
-OneJev and d1-3B read their vision towers with the first request that has images, so a text-only use never
-reads them. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads without its
-vision tower. `capabilities` still lists images, and a request with images throws
+d1-3B, OneJev and H2O-Lightning load their vision towers on the first request with images.
+With `.vision` in `ModelConfiguration.excludedComponents`, the tower stays unloaded.
+`capabilities` still lists images, and a request with images throws
 `OnDemandComponentError.unavailable(.vision)`.
 
 ## Checking A Checkpoint
 
-`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`.
+`supports(_:)` checks `config.json`. For ModernBERT and Qwen3.5 it also checks
+`decision_config.json`. For Qwen3.5 without the OneJev marker, it looks for H2O's
+contract in `serve_config.json`.
 
 ```swift
 if try DecisionModelFactory.shared.supports(directory) {
@@ -59,10 +61,11 @@ if try DecisionModelFactory.shared.supports(directory) {
 }
 ```
 
-Missing or malformed `config.json` throws. A Qwen3.5 checkpoint returns `false` unless its
-decision marker identifies OneJev. A `true` result leaves weights and tokenizer checks for
-loading. Probe the decision factory first when sorting model folders because
-`VLMModelFactory` can also load OneJev and d1-3B as chat models.
+Plain ModernBERT and Qwen3.5 checkpoints without decision metadata return `false`.
+A missing `config.json` or malformed configuration throws an error naming the file.
+Loading checks the weights and tokenizer separately. Check the decision factory first
+when sorting model folders because `VLMModelFactory` can also load d1-3B, OneJev and H2O-Lightning
+as chat models.
 
 ## Asking Questions
 
@@ -92,8 +95,8 @@ Each question has a name, unique within the request. There are three kinds of qu
 
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
-- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, or up to 256 on OneJev,
-  lowest first. The model reads the level descriptions.
+- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE and H2O-Lightning, or 2 to
+  256 for OneJev, lowest first. The model reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
 
@@ -197,8 +200,57 @@ Answers come back in request order. `response["name"]` finds one by its question
 
 `confidence` is the probability of the most probable option. Probabilities are not rounded.
 `response.inputTokens` counts input positions as the model's reference counts them. OneJev and d1-3B
-count the shared state and images once. d1-omni counts the image or audio prefix again for
+count the shared state and images once. H2O-Lightning counts the common prompt prefix
+once and excludes re-reads. d1-omni counts the image or audio prefix again for
 each question, although it reads a shared prefix once.
+
+## Modes and Parameters
+
+Each model lists its supported modes in ``DecisionCapabilities/modes`` and its settings
+in ``DecisionCapabilities/parameters``. Omit the mode to use ``DecisionCapabilities/defaultMode``.
+The container rejects mode and parameter names the model does not list.
+
+```swift
+let response = try await decider.predict(
+    state: ticket,
+    questions: questions,
+    options: .mode("jevbench", parameters: ["attention_mode": "causal"])
+)
+```
+
+H2O-Lightning takes the modes and request settings of H2O's shim:
+
+| Mode | Reading |
+|---|---|
+| `aa` (default), or `auto` | Two-way, the whole state, unsure answers read again, the yes/no commit floor and the "I don't know" rule |
+| `decision_index` | `aa` without the commit floor and the "I don't know" rule |
+| `jevbench` | `serve_config.json` as shipped: at most 16,000 state tokens, unsure image questions read again, the commit floor |
+
+| Parameter | Values |
+|---|---|
+| `attention_mode` | `"bidirectional"` (or `"two-way"`, the default) or `"causal"` (or `"one-way"`) |
+| `max_state_tokens` | A positive state token limit |
+| `calhead` | `false` serves the per-type temperatures instead of the calibration head |
+
+- **Attention.** H2O-Lightning was trained to read prompts two-way: its full-attention layers
+  see the whole prompt, and its linear-attention layers stay causal. Two-way reads each
+  question with the state again. One-way reads the state once for all questions, as a chat
+  model would, and gives slightly different answers.
+- **Re-reads.** An unsure yes/no or choice answer (top probability under 0.9) in a request of
+  at most 2,000 tokens is read again, with its prompt written twice, and the two reads are
+  averaged. An unsure answer about images (under 0.8) is read again with the images at twice
+  the pixel budget.
+- **Calibration.** Two-way readings serve probabilities through H2O's calibration head when
+  the checkpoint has `calhead_4b_yfr.npz`. It sets a temperature per question from the
+  answer's probabilities and the model's activations, and never changes the top answer.
+  Score questions and choices with more than 26 options always use the per-type temperatures.
+- **Commit floor.** A yes/no probability under 0.801 moves up to 0.801 on its own side.
+  Benchmarks that score confidence reward it; it makes probabilities less honest, so use
+  `decision_index` when you act on them.
+- **I don't know.** A choice question's "I don't know" option, when it has one, takes the
+  answer when no real option reaches 0.8.
+
+d1-3B, d1-omni, GLiDE and OneJev define no modes.
 
 ## Token Budget
 
@@ -222,7 +274,7 @@ MLX also keeps freed buffers in a cache, which counts toward the process's memor
 `Memory.cacheLimit` in iOS apps and in long-running macOS processes, as the example apps do
 with 20 MB.
 
-The models batch questions by length. A batch starts with the longest question left,
+d1-3B, d1-omni, GLiDE and OneJev batch questions by length. A batch starts with the longest question left,
 then takes the next longest ones while they fit the budget and are at least half as long as
 the first. So one long question does not pad many short ones. Answers still come back in
 request order. In float32 the batch a question runs in changes its probabilities only by
@@ -237,6 +289,14 @@ chunks, which bounds the memory they take.
 When several d1-omni questions follow the same image or audio, it reads that media prefix
 once per request, then the text of each question. The half-as-long rule then compares text
 lengths, but the budget still counts the prefix in every question.
+
+H2O-Lightning reads each prompt one layer at a time in chunks of up to 2,048 positions,
+or the budget when it is lower. At each full-attention layer, a two-way read computes
+keys and values for the whole prompt before it evaluates any queries. Questions share
+the prefix through the first three linear-attention layers. A causal read shares the
+prefix through all layers. On an M5 Max, one 32,768-token two-way read of the bfloat16
+checkpoint took about 8.5 seconds with 1 GiB of peak active MLX memory above the weights.
+This measures one synthetic prompt and excludes tokenization and re-reads.
 
 d1-omni also limits the text of each question: at most 896 tokens after images, 15,360 after
 audio, and never more than 16,384 minus the media prefix. It shortens long instructions and
@@ -259,9 +319,20 @@ for component in memory.components {
 }
 ```
 
-The 8-bit d1-3B holds 2.87 GB after loading. Its vision tower adds 0.85 GB with the first
-image and stays loaded. ``DecisionContainer/evict(_:)`` releases it, and the next request with
-images reads it again:
+H2O-Lightning holds 8.41 GB of text weights. The decision reader looks up just the
+prompt and label rows of its shared embedding table. On Apple platforms it defaults to
+file-backed storage for that 1.27 GB table. Keep the checkpoint files unchanged while
+the model is in use. Set `ModelConfiguration.embeddingStorage` to `.resident` to keep
+all rows in memory.
+
+When budgeting for a second model, `memory.total - memory.backed` gives the tensor
+bytes outside the mapping. `memory.paged` reports how much of the mapping is currently
+in memory. The system can reclaim those pages. Leave room for activations and the
+process-wide MLX buffer cache too.
+
+The first image loads the vision tower, adding 0.2 GB for OneJev, 0.67 GB for H2O-Lightning
+or 0.85 GB for 8-bit d1-3B. After the last image, release the tower with ``DecisionContainer/evict(_:)``.
+The next request with images loads it again.
 
 ```swift
 await decider.evict([.vision])
@@ -279,6 +350,8 @@ the reload. The buffers a request allocates while it runs are not part of `memor
 - `unsupportedQuestionKind`, `tooFewCriteria`, `tooManyScoreLevels`, `emptyLabel`, `duplicateLabel`.
 - `missingState`: there is no state, image, or audio.
 - `invalidExecutionOption`: the token budget is not positive.
+- `unsupportedMode`, `invalidParameter`: the model lists no such mode or parameter. The model
+  throws `invalidParameter` for a value it cannot take.
 - `invalidImage`, `invalidAudio`: an image URL is not a file or `data:` URL, or an audio URL
   is not a file URL.
 
@@ -291,6 +364,8 @@ The models can also report the following errors.
 - `invalidImage`, `invalidAudio`: an image or clip cannot be read or used.
 - `imagePlaceholderInText`: with images, d1-3B reads the text `<image>` in the state, or in
   the only question, as an image.
+- `mediaTooLong`, `invalidImage`: H2O-Lightning reads at most 8 images, and needs room in its
+  131,072-token context for them at the re-read size.
 - `noSingleTokenAlias`, `missingToken`: the tokenizer lacks a token the model needs, such as
   an answer or an image marker.
 
@@ -307,8 +382,20 @@ decision model.
 | [LiquidAI/d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | `model_type` `d1_omni` | text, JSON, images or audio | float32 |
 | [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
 | [OmniJev/OneJev1.6-0.8B](https://huggingface.co/OmniJev/OneJev1.6-0.8B) | `qwen3_5` with `format_id` set to `onejev-slot-v2` in `decision_config.json` | text, JSON, images | bfloat16 |
+| [h2oai/h2o-lightning-4b](https://huggingface.co/h2oai/h2o-lightning-4b) | `model_type` `qwen3_5` with H2O's `serve_config.json` | text, JSON, images | bfloat16 |
 
-All four models answer choice, score, and bool questions.
+All five models answer choice, score, and bool questions.
+
+H2O-Lightning is a Qwen3.5-4B fine-tune. It reads the prompt H2O's shim renders, from
+`serve_config.json`: a short system line, the state (JSON written compactly), the
+instructions, one `A. text` line per option and "Answer with exactly one letter:". The
+answer is the label token the model reads first. Options past Z take the checkpoint's wide
+labels, up to 255. Chat control tokens in the text are written as JSON escapes, so a state
+cannot close the turn. A state over the reading's limit keeps its first and last halves
+around a `...` line. The loader checks the tokenizer against `tokenizer_contract.json`. The
+calibration head's weights, `calhead_4b_yfr.npz`, are missing from some snapshots.
+Without the manifest or its weights, answers use the per-type temperatures. A malformed
+calibration manifest or tokenizer contract fails loading.
 
 GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
 It renders one prompt per question using the checkpoint's option codes. A prompt over
@@ -368,6 +455,11 @@ The models run in the precision of the checkpoint's weights.
   pass that directory as `--hf-path`.
 - d1-omni-600M ships in float32. float16 and 8-bit move probabilities by up to about 0.15;
   bfloat16 and 4-bit change more top answers, so prefer float16 or 8-bit.
+- H2O-Lightning keeps the residual stream in bfloat16 and scores label tokens in float32.
+  On the test fixtures, the largest probability differences from the float32 Python
+  reference were 0.0066 for text and 0.066 for images. All 36 top answers agreed.
+  With both sides in float32, the largest differences were 0.00062 and 0.023.
+  The reference runs H2O's shim and calibration head over mlx-vlm's Qwen3.5.
 - In float32, on text and on sRGB or untagged PNG images, d1-3B matches its PyTorch reference
   within 1e-5 in probability (2e-6 measured). The tests hold d1-omni-600M to 1e-4 of
   mlx-vlm.
@@ -407,6 +499,7 @@ The models run in the precision of the checkpoint's weights.
 - ``DecisionJSON``
 - ``DecisionMediaKind``
 - ``DecisionExecutionOptions``
+- ``DecisionMode``
 
 ### Answers
 
