@@ -17,6 +17,20 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
         let name: String
         let parameters: [String: JSONValue]?
         let arguments: [String: JSONValue]?
+
+        var callArguments: [String: JSONValue]? { parameters ?? arguments }
+    }
+
+    /// The arguments of `function`. An object with neither key is plain data unless it names a
+    /// declared tool.
+    private func arguments(
+        of function: LlamaFunction, tools: [[String: any Sendable]]?
+    ) -> [String: JSONValue]? {
+        if let arguments = function.callArguments { return arguments }
+        let declared = tools?.contains {
+            (($0["function"] as? [String: any Sendable])?["name"] as? String) == function.name
+        }
+        return declared == true ? [:] : nil
     }
 
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
@@ -31,10 +45,9 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
 
         // Try JSON format first
         if let data = jsonStr.data(using: .utf8),
-            let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data)
+            let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data),
+            let args = arguments(of: llamaFunc, tools: tools)
         {
-            let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
-
             let function = ToolCall.Function(
                 name: llamaFunc.name,
                 arguments: args
@@ -62,20 +75,22 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
         }
 
         // Try JSON list format
-        if let list = try? JSONDecoder().decode([LlamaFunction].self, from: data) {
+        if let list = try? JSONDecoder().decode([LlamaFunction].self, from: data),
+            list.allSatisfy({ arguments(of: $0, tools: tools) != nil })
+        {
             return list.map { llamaFunc in
-                let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
                 let function = ToolCall.Function(
                     name: llamaFunc.name,
-                    arguments: args
+                    arguments: arguments(of: llamaFunc, tools: tools) ?? [:]
                 )
                 return ToolCall(function: function, id: llamaFunc.id)
             }
         }
 
         // Try single JSON format
-        if let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data) {
-            let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
+        if let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data),
+            let args = arguments(of: llamaFunc, tools: tools)
+        {
             let function = ToolCall.Function(
                 name: llamaFunc.name,
                 arguments: args
