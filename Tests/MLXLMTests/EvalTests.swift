@@ -267,6 +267,102 @@ public class EvalTests: XCTestCase {
         }
     }
 
+    /// Masks the first 50 tokens, either in place or into a new array.
+    private struct MaskLowTokens: LogitProcessor {
+        let inPlace: Bool
+
+        func prompt(_ prompt: MLXArray) {}
+        func didSample(token: MLXArray) {}
+        func process(logits: MLXArray) -> MLXArray {
+            guard inPlace else {
+                let ids = MLXArray(Int32(0) ..< Int32(logits.dim(-1)))
+                return which(ids .< 50, MLXArray(-Float.infinity), logits)
+            }
+            logits[0..., ..<50] = MLXArray(-Float.infinity)
+            return logits
+        }
+    }
+
+    func testModelLogProbabilitiesIgnoreAProcessorThatEditsItsInput() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = makeQualityGateLlamaModel()
+            let prompt = LMInput(tokens: MLXArray([1, 2, 3]))
+            let parameters = GenerateParameters(
+                maxTokens: 6, temperature: 0, logProbabilities: 5, logProbabilitySource: .model)
+
+            func run(
+                inPlace: Bool, speculative: Bool, prefillLogits: Bool = false
+            ) throws -> [GenerateTokenLogProbabilities] {
+                let components = GenerationComponents(logitProcessorFactory: {
+                    MaskLowTokens(inPlace: inPlace)
+                })
+                var iterator: any TokenIteratorProtocol =
+                    speculative
+                    ? try SpeculativeTokenIterator(
+                        input: prompt,
+                        mainModel: prefillLogits ? LogitsPrefillModel(model) : model,
+                        draftModel: model,
+                        parameters: parameters, numDraftTokens: 3, components: components)
+                    : try TokenIterator(
+                        input: prompt, model: model, parameters: parameters,
+                        components: components)
+                var values = [GenerateTokenLogProbabilities]()
+                while let token = iterator.next() {
+                    let reported = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+                    XCTAssertEqual(reported.chosen.token, token)
+                    XCTAssertGreaterThanOrEqual(token, 50)
+                    values.append(reported)
+                }
+                return values
+            }
+
+            for (speculative, prefillLogits) in [(false, false), (true, false), (true, true)] {
+                let expected = try run(
+                    inPlace: false, speculative: speculative, prefillLogits: prefillLogits)
+                let actual = try run(
+                    inPlace: true, speculative: speculative, prefillLogits: prefillLogits)
+                XCTAssertEqual(actual.count, expected.count)
+                for (a, e) in zip(actual, expected) {
+                    XCTAssertEqual(a.chosen.token, e.chosen.token)
+                    XCTAssertEqual(a.chosen.logProbability, e.chosen.logProbability, accuracy: 1e-5)
+                    XCTAssertEqual(
+                        a.topLogProbabilities.map(\.token), e.topLogProbabilities.map(\.token))
+                }
+                // The model's distribution keeps the masked tokens.
+                XCTAssertTrue(
+                    expected.contains { $0.topLogProbabilities.contains { $0.token < 50 } })
+            }
+        }
+    }
+
+    /// Prefills the whole prompt and returns its logits, as a vision model does, so the first
+    /// token comes from `prepare`.
+    private final class LogitsPrefillModel: Module, LanguageModel {
+        let base: any LanguageModel
+
+        init(_ base: any LanguageModel) {
+            self.base = base
+            super.init()
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+            prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            .logits(base(input.text[text: .newAxis], cache: cache, state: state))
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            base(input, cache: cache, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters)
+        }
+    }
+
     func testEntropyCoversTheWholeVocabularyAndSkipsMaskedTokens() throws {
         // Six candidates hold half the probability and 50 tokens share the rest. The other
         // 44 tokens are masked, as a grammar would mask them.
