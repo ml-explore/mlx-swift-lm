@@ -37,7 +37,8 @@ struct LFM2ParallelToolCallTests {
     func singleCallIsUnchanged() {
         let processor = ToolCallProcessor(format: .lfm2)
 
-        _ = processor.processChunk("<|tool_call_start|>[get_weather(location='Paris')]<|tool_call_end|>")
+        _ = processor.processChunk(
+            "<|tool_call_start|>[get_weather(location='Paris')]<|tool_call_end|>")
         processor.processEOS()
 
         #expect(processor.toolCalls.map(\.function.name) == ["get_weather"])
