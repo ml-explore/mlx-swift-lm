@@ -307,7 +307,8 @@ public class BertModel: Module, EmbeddingModel {
     ///   - config: The architecture settings (layers, heads, dimensions).
     ///   - lmHead: If `true`, includes the decoder head for token prediction.
     ///     If `false`, includes a pooler for sentence embeddings.
-    public init(_ config: BertConfiguration, lmHead: Bool = false) {
+    ///   - pooler: If `false`, leaves out the pooler, for checkpoints without one.
+    public init(_ config: BertConfiguration, lmHead: Bool = false, pooler: Bool = true) {
         precondition(config.vocabularySize > 0)
         vocabularySize = config.vocabularySize
         _maxPositionEmbeddings = config.maxPositionEmbeddings
@@ -319,7 +320,7 @@ public class BertModel: Module, EmbeddingModel {
             _pooler.wrappedValue = nil
         } else {
             // Pooler projects the [CLS] token to a hidden state of the same size
-            _pooler.wrappedValue = Linear(config.embedDim, config.embedDim)
+            _pooler.wrappedValue = pooler ? Linear(config.embedDim, config.embedDim) : nil
             _lmHead.wrappedValue = nil
         }
     }
@@ -350,7 +351,7 @@ public class BertModel: Module, EmbeddingModel {
             return EmbeddingModelOutput(hiddenStates: lmHead(outputs), pooledOutput: nil)
         } else {
             return EmbeddingModelOutput(
-                hiddenStates: outputs, pooledOutput: tanh(pooler!(outputs[0..., 0])))
+                hiddenStates: outputs, pooledOutput: pooler.map { tanh($0(outputs[0..., 0])) })
         }
     }
 
