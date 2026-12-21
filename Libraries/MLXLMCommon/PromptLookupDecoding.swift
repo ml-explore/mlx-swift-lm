@@ -8,7 +8,7 @@ import MLX
 /// The longest matching n-gram proposes its most frequent continuation when it meets both
 /// thresholds. Each proposed token extends the context for the next one, so a draft chains
 /// frequent continuations and need not appear verbatim in the history. The target model
-/// verifies every proposal. No auxiliary weights are loaded.
+/// verifies every draft before it can enter the output. No auxiliary weights are loaded.
 public struct PromptLookupConfiguration: Sendable, Equatable {
     /// Maximum proposed tokens per verification, excluding the carried target token.
     public var maxDraftTokens: Int
@@ -25,7 +25,12 @@ public struct PromptLookupConfiguration: Sendable, Equatable {
     public var minimumOccurrences: Int
     /// Minimum fraction of a context's occurrences followed by the proposed token.
     public var minimumConfidence: Float
-    /// Adjust the draft length and periodically skip lookups after repeated misses or rejections.
+    /// Verify only the drafts that measured round times and acceptance say pay, and decode
+    /// without drafts while none do.
+    ///
+    /// Each round verifies the prefix of the proposal expected to emit tokens fastest, priced by
+    /// recent round times, including the plain decoding step. The choice follows measured times,
+    /// so two runs can verify different rounds and, near tied logits, emit different tokens.
     public var adaptive: Bool
 
     public init(
@@ -96,6 +101,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private let configuration: PromptLookupConfiguration
     private let batchGreedy: Bool
     private var proposal: [Int] = []
+    /// The length of the context that proposed each token of ``proposal``.
+    private var proposalOrders: [Int] = []
     private var pending: [Int] = []
     private var pendingProbabilities: [DeferredTokenLogProbabilities?] = []
     private var pendingIndex = 0
@@ -103,10 +110,14 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var rewind = Rewind.trim
     private var speculativePending = false
     private var knownToken: Int?
-    private var draftLimit: Int
-    private var misses = 0
-    private var rejections = 0
-    private var cooldown = 0
+    /// Chooses the drafts each round verifies. `nil` unless adaptive.
+    private var sizer: SpeculativeBlockSizer?
+    var now: () -> ContinuousClock.Instant = { .now }
+    /// Accumulate only time inside the iterator, excluding pauses between calls to next().
+    private var lastRound: (orders: [Int], accepted: Int, duration: Duration, afterStep: Bool)?
+    /// A proposal the sizer left unverified, the context length of each draft, and how many
+    /// drafts the tokens emitted since matched.
+    private var unverified: (drafts: [Int], orders: [Int], matched: Int)?
     private var lastMemoryClear = 0
     private var finished = false
     private var telemetry = SpeculativeDecodingTelemetry()
@@ -123,7 +134,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     public private(set) var fallbackTokenCount = 0
     /// Lookups that produced no usable continuation.
     public private(set) var lookupMissCount = 0
-    /// Steps for which the adaptive policy skipped a lookup.
+    /// Proposals the adaptive policy left unverified, as a plain step was expected to be faster.
     public private(set) var suppressedLookupCount = 0
 
     var cacheStorage: KVCacheStorage { base.cacheStorage }
@@ -174,7 +185,6 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             throw PromptLookupError.invalidInput
         }
         self.configuration = configuration
-        self.draftLimit = configuration.maxDraftTokens
         let base = try TokenIterator(
             input: input, model: model, cacheStorage: cacheStorage, state: state,
             parameters: parameters, components: components, checkpointsAt: checkpointPositions,
@@ -189,7 +199,14 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             index.append(contentsOf: history ?? input.text.tokens.asArray(Int.self))
             return (index, $0)
         }
+        if configuration.adaptive, lookup != nil {
+            // Drafts from longer contexts are kept more often, so each length is a kind.
+            sizer = SpeculativeBlockSizer(
+                maximumBlockSize: configuration.maxDraftTokens + 1,
+                kinds: configuration.maxNGramLength + 1)
+        }
         proposal.reserveCapacity(configuration.maxDraftTokens + 1)
+        proposalOrders.reserveCapacity(configuration.maxDraftTokens + 1)
         pending.reserveCapacity(configuration.maxDraftTokens + 1)
         self.base.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
     }
@@ -221,46 +238,99 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     }
 
     private mutating func advance() {
+        let start = sizer == nil ? nil : now()
+        defer {
+            if let start {
+                let elapsed = start.duration(to: now())
+                lastRound?.duration += elapsed
+            }
+        }
         let indexedCurrent = knownToken != nil
         if let knownToken { lookup?.index.append(knownToken) }
+        guard let lookup, propose(indexedCurrent: indexedCurrent),
+            let pass = beginPass(lookup.verification)
+        else {
+            // A step from a verified token waits for nothing, so it joins the round that
+            // verified the token.
+            if !indexedCurrent { startRound() }
+            singleStep(indexedCurrent: indexedCurrent)
+            compareUnverified(with: pending)
+            if sizer != nil, unverified == nil, !proposal.isEmpty {
+                unverified = (proposal, Array(proposalOrders.prefix(proposal.count)), 0)
+            }
+            return
+        }
+        startRound()
+        let orders = Array(proposalOrders.prefix(proposal.count))
+        let accepted = verify(pass, indexedCurrent: indexedCurrent)
+        lastRound = (orders, accepted, .zero, !indexedCurrent)
+        compareUnverified(with: pending)
+    }
+
+    /// Compares the unverified proposal with the tokens that followed it, and gives the sizer
+    /// what they show once one differs or all matched. The sizer learns how often drafts would
+    /// be kept without paying for rounds that would not pay.
+    private mutating func compareUnverified(with tokens: [Int]) {
+        guard let (drafts, orders, matched) = unverified else { return }
+        var accepted = matched
+        for token in tokens {
+            guard token == drafts[accepted] else { break }
+            accepted += 1
+            guard accepted < drafts.count else { break }
+        }
+        if accepted < drafts.count, accepted - matched == tokens.count {
+            unverified?.matched = accepted
+        } else {
+            sizer?.observe(drafts: orders, accepted: accepted)
+            unverified = nil
+        }
+    }
+
+    /// Fills ``proposal`` with the drafts to verify, and returns whether there are any. A proposal
+    /// left unverified stays in ``proposal``.
+    private mutating func propose(indexedCurrent: Bool) -> Bool {
+        proposal.removeAll(keepingCapacity: true)
+        guard let lookup else { return false }
         let remaining = maxTokens.map { $0 - tokenCount } ?? (configuration.maxDraftTokens + 1)
-        let count = Swift.min(draftLimit, remaining - 1, positionsBeforeCompression - 1)
-        guard let lookup, count > 0 else {
-            singleStep(indexedCurrent: indexedCurrent)
-            return
-        }
-        if cooldown > 0 {
-            cooldown -= 1
-            suppressedLookupCount += 1
-            singleStep(indexedCurrent: indexedCurrent)
-            return
-        }
+        let count = Swift.min(
+            configuration.maxDraftTokens, remaining - 1, positionsBeforeCompression - 1)
+        guard count > 0 else { return false }
 
         lookup.index.draft(
             maximumTokens: count + (indexedCurrent ? 0 : 1),
             minimumOrder: configuration.minNGramLength,
             minimumOccurrences: configuration.minimumOccurrences,
-            minimumConfidence: configuration.minimumConfidence, into: &proposal)
+            minimumConfidence: configuration.minimumConfidence, into: &proposal,
+            orders: &proposalOrders)
         // The async pipeline's carried token is not yet on the CPU. Skip its guess and
         // verify the remaining guesses against the actual token, without stalling the GPU.
-        if !indexedCurrent && !proposal.isEmpty { proposal.removeFirst() }
+        if !indexedCurrent && !proposal.isEmpty {
+            proposal.removeFirst()
+            proposalOrders.removeFirst()
+        }
         guard !proposal.isEmpty else {
             lookupMissCount += 1
-            misses += 1
-            if configuration.adaptive && misses >= 8 {
-                cooldown = 8
-                misses = 0
+            return false
+        }
+        if let sizer {
+            let drafts = sizer.blockSize(drafting: proposalOrders) - 1
+            guard drafts > 0 else {
+                suppressedLookupCount += 1
+                return false
             }
-            singleStep(indexedCurrent: indexedCurrent)
-            return
+            proposal.removeLast(proposal.count - drafts)
+            proposalOrders.removeLast(proposalOrders.count - drafts)
         }
-        misses = 0
+        return true
+    }
 
-        guard let pass = beginPass(lookup.verification) else {
-            singleStep(indexedCurrent: indexedCurrent)
-            return
+    private mutating func startRound() {
+        if let lastRound {
+            sizer?.record(
+                drafts: lastRound.orders, accepted: lastRound.accepted,
+                duration: lastRound.duration, afterStep: lastRound.afterStep)
         }
-        verify(pass, indexedCurrent: indexedCurrent)
+        lastRound = ([], 0, .zero, false)
     }
 
     /// Opens a pass for the proposal, shortening it until a staged round fits.
@@ -294,7 +364,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         return offsets.min().map { start + 1 - $0 } ?? .max
     }
 
-    private mutating func verify(_ pass: Pass, indexedCurrent: Bool) {
+    /// Verifies the proposal and returns the number of drafts the target kept.
+    private mutating func verify(_ pass: Pass, indexedCurrent: Bool) -> Int {
         let current = base.y.tokens
         let input = LMInput.Text(tokens: concatenated([current, MLXArray(proposal)]))
         let result: LMOutput
@@ -372,22 +443,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             MLX.Memory.clearCache()
             lastMemoryClear = tokenCount
         }
-
-        if configuration.adaptive {
-            if accepted == 0 {
-                draftLimit = Swift.max(1, draftLimit / 2)
-                rejections += 1
-                if rejections >= 3 {
-                    cooldown = 16
-                    rejections = 0
-                }
-            } else {
-                rejections = 0
-                if accepted == proposal.count {
-                    draftLimit = Swift.min(configuration.maxDraftTokens, draftLimit + 2)
-                }
-            }
-        }
+        return accepted
     }
 
     private mutating func singleStep(indexedCurrent: Bool) {

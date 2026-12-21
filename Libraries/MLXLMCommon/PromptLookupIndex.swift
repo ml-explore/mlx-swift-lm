@@ -162,18 +162,23 @@ final class PromptLookupIndex {
     }
 
     /// Uses the longest qualifying context, then backs off. Frequency ties choose the lower ID.
-    /// Thresholds apply to every order; `result` retains its allocation between rounds.
+    /// Thresholds apply to every order; `result` and `orders` retain their allocations between
+    /// rounds.
+    ///
+    /// - Parameter orders: receives the length of the context that proposed each token.
     func draft(
         maximumTokens: Int,
         minimumOrder: Int = 1,
         minimumOccurrences: Int,
         minimumConfidence: Float,
-        into result: inout [Int]
+        into result: inout [Int],
+        orders: inout [Int]
     ) {
         precondition((1 ... maximumOrder).contains(minimumOrder))
         precondition(minimumOccurrences >= 1)
         precondition(minimumConfidence.isFinite && (0 ... 1).contains(minimumConfidence))
         result.removeAll(keepingCapacity: true)
+        orders.removeAll(keepingCapacity: true)
         guard maximumTokens > 0, count >= minimumOrder else { return }
         result.reserveCapacity(maximumTokens)
         var suffix = Key()
@@ -181,7 +186,7 @@ final class PromptLookupIndex {
             suffix.extend(token(at: count - offset))
         }
         for _ in 0 ..< maximumTokens {
-            var candidate: Int?
+            var candidate: (token: Int, order: Int)?
             for order in stride(
                 from: min(suffix.length, maximumOrder), through: minimumOrder, by: -1)
             {
@@ -199,12 +204,13 @@ final class PromptLookupIndex {
                 guard Int(continuation.count) >= minimumOccurrences,
                     Float(continuation.count) >= minimumConfidence * Float(context.total)
                 else { continue }
-                candidate = continuation.token
+                candidate = (continuation.token, order)
                 break
             }
             guard let candidate else { break }
-            result.append(candidate)
-            suffix.append(candidate)
+            result.append(candidate.token)
+            orders.append(candidate.order)
+            suffix.append(candidate.token)
         }
     }
 

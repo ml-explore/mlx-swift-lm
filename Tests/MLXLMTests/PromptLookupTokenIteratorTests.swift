@@ -24,6 +24,9 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
     let additionalSlidingWindow: Int?
     let recurrent: Bool
     let softLogits: Bool
+    private(set) var now = ContinuousClock.now
+    /// The first position the bias no longer shifts.
+    let biasEnd: Int
     var kvHeads: [Int] { [1] }
     private(set) var forwardWidths = [Int]()
     /// Start position, width, and whether the first cache was compressed, for each forward.
@@ -32,7 +35,7 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
     init(
         prefillStyle: PrefillStyle = .tokens, contextSensitive: Bool = true,
         slidingWindow: Int? = nil, additionalSlidingWindow: Int? = nil,
-        recurrent: Bool = false, softLogits: Bool = false
+        recurrent: Bool = false, softLogits: Bool = false, biasEnd: Int = .max
     ) {
         self.prefillStyle = prefillStyle
         self.contextSensitive = contextSensitive
@@ -40,6 +43,7 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
         self.additionalSlidingWindow = additionalSlidingWindow
         self.recurrent = recurrent
         self.softLogits = softLogits
+        self.biasEnd = biasEnd
         super.init()
     }
 
@@ -79,6 +83,7 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
         let base = cache?.first?.offset ?? 0
         forwardWidths.append(tokens.count)
         forwards.append((base, tokens.count, cache?.first is QuantizedKVCache))
+        now = now.advanced(by: .milliseconds(tokens.count > 1 ? 3 : 1))
         let positions = Array(base ..< base + tokens.count)
         let keys = MLXArray(
             positions.flatMap { Array(repeating: Float($0), count: 32) },
@@ -127,7 +132,8 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
             let prediction =
                 contextSensitive && position % 9 >= 6
                 ? (context + 1) % 8 : (token + 1) % 8
-            let biased = (prediction + (state?[lookupTestBias] ?? 0)) % 8
+            let bias = position < biasEnd ? state?[lookupTestBias] ?? 0 : 0
+            let biased = (prediction + bias) % 8
             logits[index * 8 + biased] = softLogits ? 1 : 100
         }
         return LMOutput(logits: MLXArray(logits, [1, tokens.count, 8]), state: state)
@@ -284,30 +290,83 @@ struct PromptLookupTokenIteratorTests {
         #expect(telemetry.targetModelCallCount == telemetry.roundCount)
     }
 
-    @Test func adaptiveLookupRecoversAfterRejectionCooldown() throws {
-        let prompt = Array(repeating: Array(0 ..< 8), count: 4).flatMap { $0 }
-        let parameters = GenerateParameters(maxTokens: 96, temperature: 0)
+    @Test func adaptiveLookupDecodesPlainlyWhileVerificationDoesNotPay() throws {
+        // The prompt outweighs the reply, so the lookup keeps proposing what the model rejects.
+        let prompt = Array(repeating: Array(0 ..< 8), count: 16).flatMap { $0 }
+        let parameters = GenerateParameters(maxTokens: 48, temperature: 0)
         var state = LMOutput.State()
         state[lookupTestBias] = 1
-        var configuration = lookupConfiguration()
-        configuration.adaptive = true
+        let configuration = PromptLookupConfiguration(
+            maxNGramLength: 1, minimumConfidence: 0, adaptive: true)
         var plain = try TokenIterator(
             input: LMInput(tokens: MLXArray(prompt)),
             model: LookupHistoryModel(contextSensitive: false), state: state,
             parameters: parameters)
+        let model = LookupHistoryModel(contextSensitive: false)
         var lookup = try PromptLookupTokenIterator(
-            input: LMInput(tokens: MLXArray(prompt)),
-            model: LookupHistoryModel(contextSensitive: false), state: state,
-            parameters: parameters, configuration: configuration)
+            input: LMInput(tokens: MLXArray(prompt)), model: model,
+            state: state, parameters: parameters, configuration: configuration)
+        lookup.now = { model.now }
 
         #expect(lookupDrain(&lookup) == lookupDrain(&plain))
         let telemetry = try #require(lookup.speculativeDecodingTelemetry)
-        #expect(telemetry.rejectedDraftTokenCount > 0)
-        #expect(telemetry.acceptedDraftTokenCount > 0)
-        #expect(lookup.suppressedLookupCount >= 16)
+        #expect(telemetry.acceptedDraftTokenCount == 0)
+        #expect((1 ... 3).contains(telemetry.roundCount))
+        #expect(lookup.suppressedLookupCount >= 32)
     }
 
-    @Test func adaptiveLookupSkipsRepeatedMissesWithoutChangingOutput() throws {
+    @Test func adaptiveLookupLearnsFromProposalsItDoesNotVerify() throws {
+        // Plain steps keep showing that proposals would be rejected, so evidence against
+        // drafting does not fade into new probing rounds. The prompt outweighs the whole reply,
+        // and a round costs little enough that fading evidence alone would probe again.
+        let prompt = Array(repeating: Array(0 ..< 8), count: 128).flatMap { $0 }
+        let parameters = GenerateParameters(maxTokens: 400, temperature: 0)
+        var state = LMOutput.State()
+        state[lookupTestBias] = 1
+        let configuration = PromptLookupConfiguration(
+            maxNGramLength: 1, minimumConfidence: 0, adaptive: true)
+        var plain = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)),
+            model: LookupHistoryModel(contextSensitive: false), state: state,
+            parameters: parameters)
+        let model = LookupHistoryModel(contextSensitive: false)
+        var lookup = try PromptLookupTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)), model: model,
+            state: state, parameters: parameters, configuration: configuration)
+        lookup.now = { model.now }
+
+        #expect(lookupDrain(&lookup) == lookupDrain(&plain))
+        let telemetry = try #require(lookup.speculativeDecodingTelemetry)
+        #expect((1 ... 4).contains(telemetry.roundCount))
+        #expect(telemetry.acceptedDraftTokenCount == 0)
+    }
+
+    @Test func adaptiveLookupResumesWhenTheReplyStartsCopying() throws {
+        // The reply copies the prompt only after 200 tokens. Proposals left unverified must be
+        // compared with the tokens that follow them, or they never show that drafting pays.
+        let prompt = Array(repeating: Array(0 ..< 8), count: 128).flatMap { $0 }
+        let parameters = GenerateParameters(maxTokens: 600, temperature: 0)
+        var state = LMOutput.State()
+        state[lookupTestBias] = 1
+        let configuration = PromptLookupConfiguration(
+            maxNGramLength: 1, minimumConfidence: 0, adaptive: true)
+        let biasEnd = prompt.count + 200
+        var plain = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)),
+            model: LookupHistoryModel(contextSensitive: false, biasEnd: biasEnd), state: state,
+            parameters: parameters)
+        let model = LookupHistoryModel(contextSensitive: false, biasEnd: biasEnd)
+        var lookup = try PromptLookupTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt)), model: model,
+            state: state, parameters: parameters, configuration: configuration)
+        lookup.now = { model.now }
+
+        #expect(lookupDrain(&lookup) == lookupDrain(&plain))
+        let telemetry = try #require(lookup.speculativeDecodingTelemetry)
+        #expect(telemetry.acceptedDraftTokenCount >= 150)
+    }
+
+    @Test func adaptiveLookupDecodesMissesPlainly() throws {
         let prompt = Array(repeating: Array(0 ..< 8), count: 4).flatMap { $0 }
         let parameters = GenerateParameters(maxTokens: 64, temperature: 0)
         var configuration = lookupConfiguration()
@@ -322,12 +381,17 @@ struct PromptLookupTokenIteratorTests {
 
         #expect(lookupDrain(&lookup) == lookupDrain(&plain))
         #expect(lookup.lookupMissCount > 0)
-        #expect(lookup.suppressedLookupCount > 0)
+        #expect(lookup.suppressedLookupCount == 0)
         #expect(lookup.fallbackTokenCount == 64)
         #expect(lookup.speculativeDecodingTelemetry?.roundCount == 0)
     }
 
-    @Test func repeatedTextUsesFewerTargetForwards() throws {
+    @Test(arguments: [
+        lookupConfiguration(),
+        PromptLookupConfiguration(),
+        PromptLookupConfiguration(maxDraftTokens: 12, minNGramLength: 4),
+    ])
+    func repeatedTextUsesFewerTargetForwards(configuration: PromptLookupConfiguration) throws {
         let prompt = Array(repeating: Array(0 ..< 8), count: 4).flatMap { $0 }
         let parameters = GenerateParameters(maxTokens: 80, temperature: 0)
         let plainModel = LookupHistoryModel(contextSensitive: false)
@@ -336,7 +400,7 @@ struct PromptLookupTokenIteratorTests {
             input: LMInput(tokens: MLXArray(prompt)), model: plainModel, parameters: parameters)
         var lookup = try PromptLookupTokenIterator(
             input: LMInput(tokens: MLXArray(prompt)), model: lookupModel, parameters: parameters,
-            configuration: lookupConfiguration())
+            configuration: configuration)
 
         #expect(lookupDrain(&lookup) == lookupDrain(&plain))
         #expect(lookupModel.forwardWidths.count < plainModel.forwardWidths.count)
