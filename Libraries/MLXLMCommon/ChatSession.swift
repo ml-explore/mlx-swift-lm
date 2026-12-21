@@ -2087,21 +2087,28 @@ public final class ChatSession {
                                 prefixing: currentConversation.cachedTokens)
                             conversation = currentConversation
 
+                            let supportsCheckpoint: Bool
                             let needsCheckpoint: Bool
                             if let pipelineStage, pipelineStage.size > 1 {
                                 let flags = pipelineStage.allMin([
                                     kvCache.supportsCheckpoint ? 1 : 0,
                                     kvCache.needsCheckpoint ? 0 : 1,
                                 ])
-                                needsCheckpoint = flags[0] == 1 && flags[1] == 0
+                                supportsCheckpoint = flags[0] == 1
+                                needsCheckpoint = supportsCheckpoint && flags[1] == 0
                             } else {
+                                supportsCheckpoint = kvCache.supportsCheckpoint
                                 needsCheckpoint = kvCache.needsCheckpoint
                             }
-                            let canCheckpoint =
+                            // A cache that trims back to any prefix needs no checkpoint to
+                            // rewrite a turn. It still records the preamble, for
+                            // `preambleCache()`: its checkpoint holds only where to trim.
+                            let canCheckpointPreamble =
                                 generateParameters.prefill.chunking == .balanced
                                 && !containsNewMedia && !carriesPreparedMedia
                                 && draftKVCache == nil && input.text.mask == nil
-                                && needsCheckpoint
+                                && supportsCheckpoint
+                            let canCheckpoint = canCheckpointPreamble && needsCheckpoint
 
                             // A fork past a long append, or one that sends it again, resumes
                             // before its last token. The prefill already stops there.
@@ -2133,7 +2140,8 @@ public final class ChatSession {
                             // from the instructions followed by an empty user message. Every
                             // conversation with these instructions and tools starts there, so a fork
                             // that starts another conversation resumes after it.
-                            if currentConversation.checkpoints.preamble == nil, canCheckpoint,
+                            if currentConversation.checkpoints.preamble == nil,
+                                canCheckpointPreamble,
                                 templateMessages.last?.role == .user, let instructions,
                                 let system = try? tokenizer.applyChatTemplate(
                                     messages: [
