@@ -59,10 +59,10 @@ class NomicEmbedding: Module {
             )
         }
 
-        // Conditionally initialize position embeddings (no RoPE or fractional RoPE)
-        // Models like nomic-embed-text-v1.5 rely entirely on
-        // rotary positional embeddings and ship no `position_embeddings.weight` tensor.
-        if config.maxPositionEmbeddings > 0 && config.rotaryEmbFraction < 1.0 {
+        // Only models without rotary embeddings have a learned position table, as in the
+        // reference NomicBertEmbeddings; nomic-embed-text-v1.5 ships no
+        // `position_embeddings.weight` tensor.
+        if config.hasLearnedPositions {
             _positionEmbeddings.wrappedValue = Embedding(
                 embeddingCount: config.maxPositionEmbeddings,
                 dimensions: config.embedDim
@@ -225,13 +225,13 @@ func computeBaseFrequency(
 
 /// A Rotary Positional Embedding (RoPE) layer that implements Dynamic NTK Scaling.
 ///
-/// This module applies rotational embeddings to the input tensor. Crucially, it dynamically
-/// adjusts the `base` frequency when the sequence length exceeds `maxPositionEmbeddings`.
-/// This scaling allows the model to extrapolate to longer context windows effectively by
-/// interpolating the position indices.
+/// This module applies rotational embeddings to the input tensor. When the sequence length
+/// exceeds `maxPositionEmbeddings`, the trained length, it raises the `base` frequency, as
+/// the reference NomicBertDynamicNTKRotaryEmbedding does:
 ///
-/// - Note: The scaling logic follows the formula:
-///   $$ \text{base}' = \text{base} \cdot \left(\frac{L_{seq}}{L_{max}}\right)^{\frac{d}{d-2}} $$
+/// $$ \text{base}' = \text{base} \cdot \left(\frac{s \cdot L_{seq}}{L_{max}} - (s - 1)\right)^{\frac{d}{d-2}} $$
+///
+/// where `s` is `scale`. Shorter sequences use the unscaled rotation.
 private class DynamicNTKScalingRoPE: Module {
 
     /// The dimension of the embedding vector to rotate (usually `head_dim`).
@@ -247,7 +247,7 @@ private class DynamicNTKScalingRoPE: Module {
     /// The base frequency (theta), typically 10000.0 or 1000000.0.
     let base: Float
 
-    /// The linear scaling factor applied to the frequency.
+    /// The rotary scaling factor of the dynamic NTK base adjustment.
     var scale: Float
 
     /// The type of RoPE scaling configuration (e.g., "dynamic", "linear").
@@ -289,42 +289,23 @@ private class DynamicNTKScalingRoPE: Module {
 
     /// Applies the Rotary Positional Embeddings to the input tensor.
     ///
-    /// If the current sequence length (`x.dim(1) + offset`) exceeds `maxPositionEmbeddings`,
+    /// If the current sequence length (`x.dim(-2) + offset`) exceeds `maxPositionEmbeddings`,
     /// the function dynamically scales the `base` frequency to compress the relative positions
     /// back into the trained distribution range.
     ///
     /// - Parameters:
-    ///   - x: Input tensor of shape `[batch, sequence_length, heads, head_dim]`.
+    ///   - x: Input tensor of shape `[batch, heads, sequence_length, head_dim]`.
     ///   - offset: The starting position index (useful for KV-caching during generation).
     /// - Returns: The input tensor with rotary embeddings applied.
     func callAsFunction(_ x: MLXArray, offset: Int = 0) -> MLXArray {
-        let seqLen = x.dim(1) + offset
+        let seqLen = x.dim(-2) + offset
         var base = self.base
-
-        // Dynamic NTK Scaling Logic
         if let maxPositionEmbeddings, seqLen > maxPositionEmbeddings {
-            // Calculate the ratio of current length to max trained length
-            let factorAdjustment = Float(seqLen) / Float(maxPositionEmbeddings) - 1
-
-            // Calculate the exponent for NTK scaling: d / (d - 2)
-            let dimensionRatio = Float(dims) / Float(Float(dims) - 2)
-
-            // Calculate the new scaling factor
-            let adjustedScale = scale * pow(1 + factorAdjustment, dimensionRatio)
-
-            // Apply scaling to the base frequency
-            base *= adjustedScale
+            let ratio = scale * Float(seqLen) / Float(maxPositionEmbeddings) - (scale - 1)
+            base *= pow(ratio, Float(dims) / Float(dims - 2))
         }
-
-        // Apply the rotation using the (potentially adjusted) base.
         return MLXFast.RoPE(
-            x,
-            dimensions: dims,
-            traditional: traditional,
-            base: base,
-            scale: scale,
-            offset: offset
-        )
+            x, dimensions: dims, traditional: traditional, base: base, scale: 1, offset: offset)
     }
 }
 
@@ -408,7 +389,7 @@ private class Attention: Module {
             rope = .dynamicNTKScalingRoPE(
                 DynamicNTKScalingRoPE(
                     dims: rotaryEmbDim,
-                    maxPositionEmbeddings: config.maxPositionEmbeddings,
+                    maxPositionEmbeddings: config.maxTrainedPositions,
                     traditional: config.rotaryEmbInterleaved,
                     base: config.rotaryEmbBase,
                     scale: config.rotaryScalingFactor!))
@@ -698,7 +679,8 @@ public class NomicBertModel: Module, EmbeddingModel {
     ) {
         precondition(config.vocabularySize > 0)
         vocabularySize = config.vocabularySize
-        _maxPositionEmbeddings = config.maxPositionEmbeddings
+        // Rotary positions have no table to run past, so only learned positions limit the input.
+        _maxPositionEmbeddings = config.hasLearnedPositions ? config.maxPositionEmbeddings : 0
         encoder = Encoder(config)
         _embedder.wrappedValue = NomicEmbedding(config)
 
@@ -839,6 +821,11 @@ public struct NomicBertConfiguration: Decodable, Sendable {
     /// The maximum sequence length the model was explicitly trained on.
     /// This is used as the reference length ($L_{train}$) for Dynamic NTK scaling calculations.
     var maxTrainedPositions: Int = 2048
+
+    /// Whether positions come from a learned table rather than rotary embeddings.
+    var hasLearnedPositions: Bool {
+        maxPositionEmbeddings > 0 && rotaryEmbFraction <= 0
+    }
 
     // MARK: - Bias Flags
 
