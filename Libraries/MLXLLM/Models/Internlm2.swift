@@ -9,48 +9,6 @@ import MLXNN
 
 // Port of https://github.com/maiqingqiang/mlx-examples/blob/main/llms/mlx_lm/models/internlm2.py
 
-class Internlm2DynamicNTKScalingRoPE: Module, OffsetLayer, ArrayOffsetLayer {
-    let dims: Int
-    let maxPositionEmbeddings: Int
-    let traditional: Bool
-    let originalBase: Float
-    var scale: Float
-
-    init(
-        dims: Int, maxPositionEmbeddings: Int = 2048, traditional: Bool = false,
-        base: Float = 10000, scale: Float = 1.0
-    ) {
-        self.dims = dims
-        self.maxPositionEmbeddings = maxPositionEmbeddings
-        self.traditional = traditional
-        self.originalBase = base
-        self.scale = scale
-    }
-
-    private func computeBase(seqLen: Int) -> Float {
-        var base = originalBase
-        if seqLen > maxPositionEmbeddings {
-            base *= pow(
-                (scale * Float(seqLen) / Float(maxPositionEmbeddings)) - (scale - 1),
-                Float(dims) / Float(dims - 2))
-        }
-        return base
-    }
-
-    public func callAsFunction(_ x: MLXArray, offset: Int = 0) -> MLXArray {
-        let base = computeBase(seqLen: x.dim(1) + offset)
-        return MLXFast.RoPE(
-            x, dimensions: dims, traditional: traditional, base: base, scale: scale, offset: offset)
-    }
-
-    public func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
-        let maxOffset = offset.max().item(Int.self)
-        let base = computeBase(seqLen: x.dim(1) + maxOffset)
-        return MLXFast.RoPE(
-            x, dimensions: dims, traditional: traditional, base: base, scale: scale, offset: offset)
-    }
-}
-
 class Internlm2Attention: Module {
     let args: InternLM2Configuration
     let scale: Float
@@ -63,7 +21,7 @@ class Internlm2Attention: Module {
     @ModuleInfo(key: "wqkv") var wqkv: Linear
     @ModuleInfo(key: "wo") var wo: Linear
 
-    let rope: Internlm2DynamicNTKScalingRoPE
+    let rope: RoPELayer
 
     init(_ args: InternLM2Configuration) {
         self.args = args
@@ -80,26 +38,9 @@ class Internlm2Attention: Module {
             dim, (self.heads + 2 * self.kvHeads) * self.headDim, bias: args.bias)
         self._wo.wrappedValue = Linear(self.heads * self.headDim, dim, bias: args.bias)
 
-        let ropeScale: Float
-        if let ropeScaling = args.ropeScaling, ropeScaling["type"] == .string("linear"),
-            let factor = ropeScaling["factor"]
-        {
-            if let v = factor.asFloat() {
-                ropeScale = 1 / v
-            } else {
-                fatalError("ropeScaling.factor must be a float")
-            }
-        } else {
-            ropeScale = 1
-        }
-
-        self.rope = Internlm2DynamicNTKScalingRoPE(
-            dims: self.headDim,
-            maxPositionEmbeddings: args.maxPositionEmbeddings,
-            traditional: args.ropeTraditional,
-            base: args.ropeTheta,
-            scale: ropeScale
-        )
+        self.rope = initializeRope(
+            dims: self.headDim, base: args.ropeTheta, traditional: args.ropeTraditional,
+            scalingConfig: args.ropeScaling, maxPositionEmbeddings: args.maxPositionEmbeddings)
     }
 
     func callAsFunction(
@@ -322,12 +263,9 @@ public struct InternLM2Configuration: Codable, Sendable {
                 throw ModelFactoryError.invalidConfiguration(
                     "rope_scaling must contain keys \(requiredKeys)")
             }
-            if let type = ropeScaling["type"],
-                type != .string("linear") && type != .string("dynamic")
-            {
-                throw ModelFactoryError.invalidConfiguration(
-                    "rope_scaling 'type' currently only supports 'linear' or 'dynamic'")
-            }
+            try validateRoPEConfiguration(
+                ropeScaling, context: "InternLM2Configuration.rope_scaling",
+                supportedTypes: ["linear", "dynamic"])
         }
     }
 }
