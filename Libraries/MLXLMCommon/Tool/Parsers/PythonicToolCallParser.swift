@@ -22,6 +22,10 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
         parseMultiple(content: content, tools: tools).first
     }
 
+    public func parseCalls(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        parseMultiple(content: content, tools: tools)
+    }
+
     public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         if let startTag {
             return
