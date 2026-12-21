@@ -29,7 +29,9 @@ struct Mistral3TextCheckpointTests {
         for (name, value) in model.parameters().flattened() {
             weights["language_model." + name] = value
         }
-        weights["vision_tower.transformer.layers.0.attention.q_proj.weight"] = MLXArray.zeros([2, 2])
+        weights["vision_tower.transformer.layers.0.attention.q_proj.weight"] = MLXArray.zeros([
+            2, 2,
+        ])
         weights["multi_modal_projector.linear_1.weight"] = MLXArray.zeros([2, 2])
         let url = directory.appendingPathComponent("model.safetensors")
         try save(arrays: weights, url: url)
@@ -48,7 +50,8 @@ struct Mistral3TextCheckpointTests {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = Mistral3TextModel(
-            try JSONDecoder().decode(Mistral3TextConfiguration.self, from: Data(configuration.utf8)))
+            try JSONDecoder().decode(Mistral3TextConfiguration.self, from: Data(configuration.utf8))
+        )
         let url = try writeCheckpoint(for: model, in: directory)
 
         let read = try loadModelCheckpoint(
@@ -64,7 +67,8 @@ struct Mistral3TextCheckpointTests {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = Mistral3TextModel(
-            try JSONDecoder().decode(Mistral3TextConfiguration.self, from: Data(configuration.utf8)))
+            try JSONDecoder().decode(Mistral3TextConfiguration.self, from: Data(configuration.utf8))
+        )
         _ = try writeCheckpoint(for: model, in: directory)
 
         try loadWeights(modelDirectory: directory, model: model)
