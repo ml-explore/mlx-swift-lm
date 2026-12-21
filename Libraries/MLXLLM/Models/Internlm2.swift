@@ -257,11 +257,10 @@ public struct InternLM2Configuration: Codable, Sendable {
         }
 
         if let ropeScaling {
-            let requiredKeys: Set<String> = ["factor", "type"]
-            let keys = Set(ropeScaling.keys)
-            if !requiredKeys.isSubset(of: keys) {
+            let hasType = ropeScaling["type"] != nil || ropeScaling["rope_type"] != nil
+            if ropeScaling["factor"] == nil || !hasType {
                 throw ModelFactoryError.invalidConfiguration(
-                    "rope_scaling must contain keys \(requiredKeys)")
+                    "rope_scaling must contain 'factor' and either 'type' or 'rope_type'")
             }
             try validateRoPEConfiguration(
                 ropeScaling, context: "InternLM2Configuration.rope_scaling",

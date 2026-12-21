@@ -96,6 +96,22 @@ struct Internlm2RoPETests {
         #expect(maxDifference(rotate(attention, x, offset: 100), expected) < 1e-5)
     }
 
+    @Test func ropeTypeIsReadLikeType() throws {
+        let x = MLXRandom.normal([1, 4, 128, dims])
+
+        let withType = rotate(try attention(scaling: dynamic(2)), x, offset: 0)
+        let withRopeType = rotate(
+            try attention(scaling: ["rope_type": "dynamic", "factor": 2.0]), x, offset: 0)
+
+        #expect(maxDifference(withType, withRopeType) < 1e-6)
+    }
+
+    @Test func scalingWithoutATypeIsAnInvalidConfiguration() {
+        #expect(throws: ModelFactoryError.self) {
+            try configuration(scaling: ["factor": 2.0])
+        }
+    }
+
     @Test func nonNumericFactorIsAnInvalidConfiguration() {
         #expect(throws: ModelFactoryError.self) {
             try configuration(scaling: ["type": "dynamic", "factor": "2"])
