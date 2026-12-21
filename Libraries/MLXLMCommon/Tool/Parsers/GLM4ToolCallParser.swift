@@ -22,6 +22,7 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         // Strip wrapper tags only at the boundaries so literal tag strings in
         // JSON arguments remain unchanged.
         var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isFramed = startTag.map { text.hasPrefix($0) } ?? false
         if let start = startTag, text.hasPrefix(start) {
             text = String(text.dropFirst(start.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,6 +35,7 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         // Extract function name (everything before first <arg_key>)
         guard let argKeyStart = text.range(of: "<arg_key>") else {
             return parseNamedJSON(text, tools: tools)
+                ?? (isFramed ? parseBareName(text, tools: tools) : nil)
         }
         let funcName = String(text[..<argKeyStart.lowerBound]).trimmingCharacters(
             in: .whitespacesAndNewlines)
@@ -83,6 +85,17 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         }
 
         return ToolCall(function: .init(name: funcName, arguments: arguments))
+    }
+
+    /// Parses a call without arguments: the chat template writes just the name
+    /// between the tags. A bare name outside the tags stays text. The text must be one
+    /// word naming a declared tool.
+    private func parseBareName(_ text: String, tools: [[String: any Sendable]]?) -> ToolCall? {
+        guard !text.isEmpty,
+            !text.contains(where: { $0.isWhitespace || $0 == "<" || $0 == ">" }),
+            isDeclaredTool(text, tools: tools)
+        else { return nil }
+        return ToolCall(function: .init(name: text, arguments: [:]))
     }
 
     /// Parses `name\n{json}`. The payload must be exactly one call and, when a
