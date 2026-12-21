@@ -92,7 +92,8 @@ Each question has a name, unique within the request. There are three kinds of qu
 
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
-- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, or up to 256 on OneJev,
+- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, up to 256 for OneJev,
+  or at least 2 for GLiNER,
   lowest first. The model reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
@@ -101,6 +102,21 @@ d1-3B reads each option's description, or the label with `_` read as a space whe
 no description. d1-omni reads `label: description`, or the label alone. After audio, as in
 its training, d1-omni numbers the options and reads each description, or the label when
 there is none. It also ignores `whenTrue` and `whenFalse` after audio.
+
+GLiNER2.5 uses each question name as a classification task. It appends the instructions
+and any label descriptions to the task name. Use an empty instruction for a bare task.
+
+```swift
+let result = try await decider.predict(
+    state: "Mi piace molto!",
+    questions: ["sentiment": .choice("", options: ["positive", "negative"])])
+```
+
+It reads all questions together, so adding a question can change another answer.
+Each question has its own distribution over its labels. Bool uses `false` and `true`,
+and score uses the level descriptions in order. Only classification weights and the
+encoder are loaded. The tokenizer must support the checkpoint's Unigram vocabulary
+and added tokens.
 
 To build questions at run time, create a ``DecisionRequest`` from an array of named questions:
 
@@ -222,7 +238,12 @@ MLX also keeps freed buffers in a cache, which counts toward the process's memor
 `Memory.cacheLimit` in iOS apps and in long-running macOS processes, as the example apps do
 with 20 MB.
 
-The models batch questions by length. A batch starts with the longest question left,
+GLiNER2.5 treats the entire request as one sequence, even when it exceeds the batch
+budget. It splits the state into words and punctuation, lowercases them and keeps the
+first 4,096 pieces before subword encoding. The schema comes first and counts once
+toward `inputTokens`.
+
+The d1 models, GLiDE and OneJev batch questions by length. A batch starts with the longest question left,
 then takes the next longest ones while they fit the budget and are at least half as long as
 the first. So one long question does not pad many short ones. Answers still come back in
 request order. In float32 the batch a question runs in changes its probabilities only by
@@ -307,8 +328,9 @@ decision model.
 | [LiquidAI/d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | `model_type` `d1_omni` | text, JSON, images or audio | float32 |
 | [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
 | [OmniJev/OneJev1.6-0.8B](https://huggingface.co/OmniJev/OneJev1.6-0.8B) | `qwen3_5` with `format_id` set to `onejev-slot-v2` in `decision_config.json` | text, JSON, images | bfloat16 |
+| [fastino/GLiNER2.5-multi-Decide](https://huggingface.co/fastino/GLiNER2.5-multi-Decide) | `gliner2` boundary classifier with mDeBERTa-v3-base | text, JSON | float32 |
 
-All four models answer choice, score, and bool questions.
+All five models answer choice, score, and bool questions.
 
 GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
 It renders one prompt per question using the checkpoint's option codes. A prompt over
