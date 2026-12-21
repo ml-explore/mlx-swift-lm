@@ -28,3 +28,27 @@ public protocol PreparedInputSplitting {
     ///   `nil` if no such input can be produced.
     func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput?
 }
+
+extension LMInput {
+    package var carriesMedia: Bool { image != nil || video != nil || audio != nil }
+
+    /// The first `count` tokens with all the media, for a caller that knows the media lie there.
+    package func prefix(_ count: Int) -> LMInput {
+        LMInput(
+            text: text[.ellipsis, ..<count], image: image, video: video, audio: audio,
+            multimodalTokenTypes: multimodalTokenTypes?[.ellipsis, ..<count])
+    }
+}
+
+extension LanguageModel {
+    /// Whether all the media in `input` lie before `position`. Only the model's own split can
+    /// tell, so a model that cannot split answers `false` for any input that carries media.
+    package func allMedia(of input: LMInput, precede position: Int) -> Bool {
+        guard input.carriesMedia else { return true }
+        guard position > 0,
+            let suffix = (self as? PreparedInputSplitting)?.splitPreparedInput(
+                input, droppingFirst: position)
+        else { return false }
+        return !suffix.carriesMedia
+    }
+}

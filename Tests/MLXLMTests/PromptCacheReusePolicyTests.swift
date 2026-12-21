@@ -356,6 +356,17 @@ struct PromptCacheReusePolicyTests {
         #expect(decision == .rebuild)
     }
 
+    @Test(arguments: [false, true])
+    func `a checkpoint is restored under media the model can split`(newMedia: Bool) {
+        #expect(
+            PromptCacheReusePolicy().decide(
+                turn: turn(
+                    prompt: [1, 2, 3, 9, 4], newMedia: newMedia, preparedMedia: true,
+                    canSplitMedia: true),
+                cache: checkpointedCache())
+                == .restoreCheckpoint(prefixLength: 2))
+    }
+
     @Test(arguments: [SpeculativeCacheReuseCapability.appendOnly, .mainOnlyFallback])
     func `a checkpoint is not restored under speculative state it cannot carry`(
         capability: SpeculativeCacheReuseCapability

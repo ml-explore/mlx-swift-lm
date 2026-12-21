@@ -297,6 +297,40 @@ final class Qwen35ContinuationTests: XCTestCase {
         try continuation.assertImageMidContinuationResumeState(try makeTinyModel())
     }
 
+    /// A prefill stops for a checkpoint only after the image, which rides in its first piece.
+    /// A text turn resumed from that checkpoint lands where one cold prefill does.
+    func testCheckpointAfterAnImageResumesLikeAColdPrefill() throws {
+        let model = try makeTinyModel()
+        try withRandomState(MLXRandom.RandomState(seed: 5)) {
+            let image = continuation.image()
+            let prompt = concatenated(
+                [textTokens(10), continuation.imageRun(), textTokens(8, seed: 5)], axis: 1)
+            let suffix = textTokens(8, seed: 9)
+            let position = prompt.dim(1) - 1
+
+            let live = KVCacheStorage(try model.newCache(parameters: nil), plan: .disabled)
+            let iterator = try TokenIterator(
+                input: LMInput(text: .init(tokens: prompt), image: image), model: model,
+                cacheStorage: live, parameters: GenerateParameters(temperature: 0),
+                checkpointsAt: [4, position])
+            XCTAssertEqual(
+                iterator.prefillCheckpoints.map(\.cache.processedTokenCount), [position])
+            let checkpoint = try XCTUnwrap(iterator.prefillCheckpoints.first)
+            XCTAssertTrue(live.restore(checkpoint.cache))
+            let (resumed, _) = try lastLogits(
+                model.prepare(
+                    LMInput(tokens: concatenated([prompt[0..., position...], suffix], axis: 1)),
+                    cache: live.cache, state: checkpoint.state, prefill: .init()))
+
+            let (cold, _) = try lastLogits(
+                model.prepare(
+                    LMInput(
+                        text: .init(tokens: concatenated([prompt, suffix], axis: 1)), image: image),
+                    cache: try model.newCache(parameters: nil), state: nil, prefill: .init()))
+            XCTAssertLessThanOrEqual(maxAbsDiff(resumed, cold), MatmulPrecision.splitTolerance)
+        }
+    }
+
     /// Windowed (chunked) prefill must produce the same first-token logits as
     /// the single-shot forward — on plain text and on an image-bearing prompt
     /// whose image straddles a window boundary.
