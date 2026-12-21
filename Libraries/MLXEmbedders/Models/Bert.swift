@@ -1,6 +1,7 @@
 // Copyright © 2024 Apple Inc.
 
 import MLX
+import MLXLMCommon
 import MLXNN
 
 // MARK: - Bert Embedding
@@ -311,7 +312,7 @@ public class BertModel: Module, EmbeddingModel {
     public init(_ config: BertConfiguration, lmHead: Bool = false, pooler: Bool = true) {
         precondition(config.vocabularySize > 0)
         vocabularySize = config.vocabularySize
-        _maxPositionEmbeddings = config.maxPositionEmbeddings
+        _maxPositionEmbeddings = config.maximumInputTokens ?? 0
         encoder = Encoder(config)
         _embedder.wrappedValue = BertEmbedding(config)
 
@@ -348,10 +349,14 @@ public class BertModel: Module, EmbeddingModel {
             tokenTypeIds: tokenTypeIds,
             attentionMask: attentionMask)
         if let lmHead {
-            return EmbeddingModelOutput(hiddenStates: lmHead(outputs), pooledOutput: nil)
+            return EmbeddingModelOutput(
+                hiddenStates: lmHead(outputs.hiddenStates), pooledOutput: nil,
+                readTokens: outputs.readTokens)
         } else {
             return EmbeddingModelOutput(
-                hiddenStates: outputs, pooledOutput: pooler.map { tanh($0(outputs[0..., 0])) })
+                hiddenStates: outputs.hiddenStates,
+                pooledOutput: pooler.map { tanh($0(outputs.hiddenStates[0..., 0])) },
+                readTokens: outputs.readTokens)
         }
     }
 
@@ -386,7 +391,7 @@ public class BertRerankerModel: Module, RerankerModel {
         precondition(config.vocabularySize > 0)
         vocabularySize = config.vocabularySize
         rerankerConfiguration = config.encoderRerankerConfiguration
-        _maxPositionEmbeddings = config.maxPositionEmbeddings
+        _maxPositionEmbeddings = config.maximumInputTokens ?? 0
         _embedder.wrappedValue = BertEmbedding(config)
         encoder = Encoder(config)
         _classifier.wrappedValue = SequenceClassificationHead(config)
@@ -406,7 +411,8 @@ public class BertRerankerModel: Module, RerankerModel {
             positionIds: positionIds,
             tokenTypeIds: tokenTypeIds,
             attentionMask: attentionMask)
-        return EmbeddingModelOutput(hiddenStates: outputs, pooledOutput: nil)
+        return EmbeddingModelOutput(
+            hiddenStates: outputs.hiddenStates, pooledOutput: nil, readTokens: outputs.readTokens)
     }
 
     public func score(
@@ -423,7 +429,7 @@ public class BertRerankerModel: Module, RerankerModel {
             positionIds: positionIds,
             tokenTypeIds: tokenTypeIds,
             attentionMask: attentionMask)
-        return classifier(outputs)
+        return classifier(outputs.hiddenStates)
     }
 
     /// Maps external weight names (e.g., from Hugging Face) to this class's internal structure.
@@ -460,7 +466,7 @@ public class BertSequenceClassificationRerankerModel: Module, RerankerModel {
         precondition(config.vocabularySize > 0)
         vocabularySize = config.vocabularySize
         rerankerConfiguration = config.encoderRerankerConfiguration
-        _maxPositionEmbeddings = config.maxPositionEmbeddings
+        _maxPositionEmbeddings = config.maximumInputTokens ?? 0
         _embedder.wrappedValue = BertEmbedding(config)
         encoder = Encoder(config)
         _pooler.wrappedValue = Linear(config.embedDim, config.embedDim)
@@ -481,7 +487,9 @@ public class BertSequenceClassificationRerankerModel: Module, RerankerModel {
             positionIds: positionIds,
             tokenTypeIds: tokenTypeIds,
             attentionMask: attentionMask)
-        return EmbeddingModelOutput(hiddenStates: outputs, pooledOutput: pooledOutput(outputs))
+        return EmbeddingModelOutput(
+            hiddenStates: outputs.hiddenStates, pooledOutput: pooledOutput(outputs.hiddenStates),
+            readTokens: outputs.readTokens)
     }
 
     public func score(
@@ -498,7 +506,7 @@ public class BertSequenceClassificationRerankerModel: Module, RerankerModel {
             positionIds: positionIds,
             tokenTypeIds: tokenTypeIds,
             attentionMask: attentionMask)
-        return classifier(pooledOutput(outputs))
+        return classifier(pooledOutput(outputs.hiddenStates))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -510,6 +518,49 @@ public class BertSequenceClassificationRerankerModel: Module, RerankerModel {
     }
 }
 
+/// Fits a padding-aware input to the position table.
+///
+/// Padding takes no position, so each row keeps its first `limit` tokens wherever its padding
+/// is, and a row's dropped tokens become padding. Columns are cut from the end only, never below
+/// `limit`, so an input that a model without padding-aware positions would cut to `limit`
+/// columns costs no more here.
+private func fittedPaddingAwareInputs(
+    _ inputs: MLXArray,
+    attentionMask: MLXArray?,
+    tokenTypeIds: MLXArray?,
+    limit: Int,
+    padTokenID: Int
+) -> (
+    inputs: MLXArray, attentionMask: MLXArray?, tokenTypeIds: MLXArray?, readTokens: MLXArray?
+) {
+    let isToken = inputs .!= padTokenID
+    let kept = isToken .&& (MLX.cumsum(isToken.asType(.int32), axis: 1) .<= limit)
+    let columns = MLXArray(Int32(1) ... Int32(inputs.dim(1)))
+    // A batch without rows has no maximum to take.
+    let usedWidth =
+        inputs.dim(0) > 0 ? (kept.asType(.int32) * columns).max().item(Int.self) : 0
+    var inputs = inputs
+    var attentionMask = attentionMask
+    var readTokens: MLXArray?
+    let width = max(limit, usedWidth)
+    let dropped = isToken .&& .!kept
+    if dropped.any().item(Bool.self) {
+        print("Warning: Input exceeds maxPositionEmbeddings (\(limit)) tokens, truncating.")
+        inputs = which(kept, inputs, MLXArray(padTokenID).asType(inputs.dtype))
+        // The dropped tokens are padding now, so attention and pooling must skip them. Without
+        // a mask the other positions, padding included, are read as before.
+        let read = .!dropped
+        attentionMask =
+            attentionMask.map { which(read, $0, MLXArray.zeros(like: $0)) }
+            ?? read.asType(.int32)
+        readTokens = read[0..., ..<width]
+    }
+    return (
+        inputs[0..., ..<width], attentionMask?[0..., ..<width], tokenTypeIds?[0..., ..<width],
+        readTokens
+    )
+}
+
 private func encodedBertHiddenStates(
     _ inputs: MLXArray,
     maxPositionEmbeddings: Int,
@@ -518,7 +569,7 @@ private func encodedBertHiddenStates(
     positionIds: MLXArray? = nil,
     tokenTypeIds: MLXArray? = nil,
     attentionMask: MLXArray? = nil
-) -> MLXArray {
+) -> (hiddenStates: MLXArray, readTokens: MLXArray?) {
     var inp = inputs
     if inp.ndim == 1 {
         inp = inp.reshaped(1, -1)
@@ -526,7 +577,14 @@ private func encodedBertHiddenStates(
     var mask = attentionMask
     var typeIds = tokenTypeIds
     var posIds = positionIds
-    if maxPositionEmbeddings > 0, inp.dim(1) > maxPositionEmbeddings {
+    var readTokens: MLXArray?
+    if maxPositionEmbeddings > 0, inp.dim(1) > maxPositionEmbeddings, positionIds == nil,
+        embedder.usesPaddingAwarePositionIDs
+    {
+        (inp, mask, typeIds, readTokens) = fittedPaddingAwareInputs(
+            inp, attentionMask: mask, tokenTypeIds: typeIds, limit: maxPositionEmbeddings,
+            padTokenID: embedder.padTokenID)
+    } else if maxPositionEmbeddings > 0, inp.dim(1) > maxPositionEmbeddings {
         print(
             "Warning: Input length \(inp.dim(1)) exceeds maxPositionEmbeddings"
                 + " (\(maxPositionEmbeddings)), truncating."
@@ -547,7 +605,7 @@ private func encodedBertHiddenStates(
             1, 2,
         ]).log()
     }
-    return encoder(embeddings, attentionMask: mask)
+    return (encoder(embeddings, attentionMask: mask), readTokens)
 }
 
 private func sanitizeBertWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -688,17 +746,19 @@ public struct BertConfiguration: Decodable, Sendable {
         modelType == "roberta" || modelType == "xlm-roberta"
     }
 
+    /// The longest input the position table covers, or `nil` without a table size.
+    ///
+    /// Padding-aware position IDs start after `padTokenID`, so RoBERTa-style models
+    /// use `padTokenID + 1` fewer positions than the table holds.
+    var maximumInputTokens: Int? {
+        guard maxPositionEmbeddings > 0 else { return nil }
+        return usesPaddingAwarePositionIDs
+            ? maxPositionEmbeddings - padTokenID - 1 : maxPositionEmbeddings
+    }
+
     var encoderRerankerConfiguration: EncoderRerankerModelConfiguration {
         let inputKind: EncoderRerankerModelConfiguration.InputKind =
             usesPaddingAwarePositionIDs ? .xlmRoberta : .bert
-        let maximumInputTokens: Int? =
-            if maxPositionEmbeddings > 0 {
-                usesPaddingAwarePositionIDs
-                    ? maxPositionEmbeddings - padTokenID - 1
-                    : maxPositionEmbeddings
-            } else {
-                nil
-            }
         if numLabels == 1 {
             return .init(
                 inputKind: inputKind,
@@ -804,6 +864,14 @@ public struct BertConfiguration: Decodable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .numLabels)
             ?? max((idToLabel.keys.max() ?? -1) + 1, 1)
         padTokenID = try container.decodeIfPresent(Int.self, forKey: .padTokenID) ?? 0
+        // Padding-aware positions start after the padding token's, so a table that ends there
+        // has no position left for a token.
+        let paddingAware = modelType == "roberta" || modelType == "xlm-roberta"
+        if paddingAware, maxPositionEmbeddings > 0, maxPositionEmbeddings - padTokenID - 1 <= 0 {
+            throw ModelFactoryError.invalidConfiguration(
+                "max_position_embeddings \(maxPositionEmbeddings) leaves no position after "
+                    + "pad_token_id \(padTokenID)")
+        }
 
         // Switch decoding logic based on model type
         if modelType == "distilbert" {

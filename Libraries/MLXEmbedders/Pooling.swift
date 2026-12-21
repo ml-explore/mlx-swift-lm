@@ -162,6 +162,10 @@ open class Pooling: Module {
         if let length = inputs.hiddenStates?.dim(1), _mask.dim(-1) > length {
             _mask = _mask[.ellipsis, ..<length]
         }
+        // A row cut to the position table keeps its first tokens; the rest are padding now.
+        if let readTokens = inputs.readTokens, readTokens.shape == _mask.shape {
+            _mask = which(readTokens, _mask, MLXArray.zeros(like: _mask))
+        }
 
         var pooled =
             strategies.count == 1
