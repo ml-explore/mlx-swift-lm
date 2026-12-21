@@ -480,6 +480,57 @@ public class EvalTests: XCTestCase {
         }
     }
 
+    /// Adds the same value to every logit, which leaves the distribution unchanged.
+    private struct Shift: LogitProcessor {
+        let value: Float
+
+        func prompt(_ prompt: MLXArray) {}
+        func didSample(token: MLXArray) {}
+        func process(logits: MLXArray) -> MLXArray { logits + value }
+    }
+
+    /// float16 logits are normalized in float32: a uniform distribution over a large vocabulary
+    /// reports the largest possible entropy, whatever the common logit value.
+    func testFloat16LogProbabilitiesAreNormalizedInFloat32() throws {
+        let vocabulary = 151_936
+        let model = LlamaModel(
+            LlamaConfiguration(
+                hiddenSize: 16, hiddenLayers: 1, intermediateSize: 32, attentionHeads: 2,
+                rmsNormEps: 1e-5, vocabularySize: vocabulary, kvHeads: 1))
+        model.update(
+            parameters: model.parameters().mapValues { MLXArray.zeros($0.shape, dtype: .float16) })
+        eval(model)
+
+        for shift in [Float(0), 16, 128] {
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), model: model,
+                parameters: .init(maxTokens: 1, temperature: 0, logProbabilities: 1),
+                components: .init(logitProcessorFactory: { Shift(value: shift) }))
+            XCTAssertNotNil(iterator.next())
+            let values = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+            let uniform = -log(Double(vocabulary))
+            XCTAssertEqual(Double(values.chosen.logProbability), uniform, accuracy: 1e-4)
+            XCTAssertEqual(
+                Double(try XCTUnwrap(values.entropy)), -uniform, accuracy: 1e-3,
+                "shift \(shift)")
+        }
+
+        // Filtered sampling reads the same normalized values, so a seeded float16 run samples
+        // the same tokens with and without reported log probabilities.
+        let sampling = makeQualityGateLlamaModel()
+        sampling.update(parameters: sampling.parameters().mapValues { $0.asType(.float16) })
+        eval(sampling)
+        func tokens(logProbabilities: Int?) throws -> [Int] {
+            let iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray([1, 2, 3])), model: sampling,
+                parameters: .init(
+                    maxTokens: 16, temperature: 0.8, topP: 0.9,
+                    logProbabilities: logProbabilities, seed: 7))
+            return Array(iterator)
+        }
+        XCTAssertEqual(try tokens(logProbabilities: 5), try tokens(logProbabilities: nil))
+    }
+
     func testLlamaVarianceNormalizedKVCacheGenerationPath() throws {
         let config = LlamaConfiguration(
             hiddenSize: 64, hiddenLayers: 2, intermediateSize: 128, attentionHeads: 2,
