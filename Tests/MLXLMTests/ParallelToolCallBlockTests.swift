@@ -79,4 +79,35 @@ struct ParallelToolCallBlockTests {
         #expect(calls.map(\.function.name) == ["lookup"])
         #expect(calls.first?.function.arguments["q"] == .string("a"))
     }
+
+    @Test("a MiniMax block cut off before its closing tag keeps every invoke")
+    func miniMaxBlockWithoutClosingTag() {
+        let text = String(miniMaxTwoCalls.dropLast("</minimax:tool_call>".count))
+        let calls = feed(text, format: .minimaxM2, pieceSize: 10_000)
+
+        #expect(calls.map(\.function.name) == ["get_weather", "get_time"])
+    }
+
+    @Test("a Kimi section cut off before its closing tag keeps every call")
+    func kimiSectionWithoutClosingTag() {
+        let text = String(kimiTwoCalls.dropLast("<|tool_calls_section_end|>".count))
+        let calls = feed(text, format: .kimiK2, pieceSize: 10_000)
+
+        #expect(calls.map { $0.function.arguments["q"] } == [.string("a"), .string("b")])
+    }
+
+    @Test("a Kimi section with an unreadable call is rejected as a whole")
+    func kimiSectionWithUnreadableCall() {
+        let text =
+            "<|tool_calls_section_begin|>"
+            + "<|tool_call_begin|>functions.lookup:0<|tool_call_argument_begin|>{\"q\":<|tool_call_end|>"
+            + "<|tool_call_begin|>functions.lookup:1<|tool_call_argument_begin|>{\"q\":\"b\"}<|tool_call_end|>"
+            + "<|tool_calls_section_end|>"
+        let processor = ToolCallProcessor(format: .kimiK2)
+        _ = processor.processChunk(text)
+        processor.processEOS()
+
+        #expect(processor.toolCalls.isEmpty)
+        #expect(processor.rejectedToolCalls.count == 1)
+    }
 }

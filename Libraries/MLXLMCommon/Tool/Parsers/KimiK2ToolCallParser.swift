@@ -35,9 +35,12 @@ public struct KimiK2ToolCallParser: ToolCallParser, Sendable {
             let end = text.range(of: Self.callEnd, range: begin.upperBound ..< text.endIndex)
         {
             foundCall = true
-            if let call = parseSingle(String(text[begin.upperBound ..< end.lowerBound])) {
-                calls.append(call)
+            // One call that cannot be read rejects the section, as in the reference,
+            // instead of running the others without it.
+            guard let call = parseSingle(String(text[begin.upperBound ..< end.lowerBound])) else {
+                return []
             }
+            calls.append(call)
             searchRange = end.upperBound ..< text.endIndex
         }
         if foundCall { return calls }
