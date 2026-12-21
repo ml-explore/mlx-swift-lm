@@ -11,6 +11,10 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
     public init() {}
 
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
+        parseCalls(content: content, tools: tools).first
+    }
+
+    public func parseCalls(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         // Strip outer tags if present
         var text = content
         if let start = startTag {
@@ -21,12 +25,35 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Find <invoke name=...>...</invoke>
-        guard let invokeStart = text.range(of: "<invoke name=") else { return nil }
-        guard let invokeEnd = text.range(of: "</invoke>") else { return nil }
+        // One block lists every call as <invoke name=...>...</invoke>
+        var calls: [ToolCall] = []
+        var searchRange = text.startIndex ..< text.endIndex
+        while let invokeStart = text.range(of: "<invoke name=", range: searchRange),
+            let invokeEnd = text.range(
+                of: "</invoke>", range: invokeStart.upperBound ..< text.endIndex)
+        {
+            let invokeContent = String(text[invokeStart.upperBound ..< invokeEnd.lowerBound])
+            if let call = parseInvoke(invokeContent, tools: tools) {
+                calls.append(call)
+            }
+            searchRange = invokeEnd.upperBound ..< text.endIndex
+        }
+        return calls
+    }
 
-        let invokeContent = String(text[invokeStart.upperBound ..< invokeEnd.lowerBound])
+    public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        guard let startTag else { return parseCalls(content: toolCallBuffer, tools: tools) }
+        return
+            toolCallBuffer
+            .components(separatedBy: startTag)
+            .filter { !$0.isEmpty }
+            .flatMap { parseCalls(content: $0, tools: tools) }
+    }
 
+    /// Parses the text between `<invoke name=` and `</invoke>`.
+    private func parseInvoke(_ invokeContent: String, tools: [[String: any Sendable]]?)
+        -> ToolCall?
+    {
         // Extract function name (between name= and first >)
         guard let nameEnd = invokeContent.firstIndex(of: ">") else { return nil }
         let funcName = extractName(String(invokeContent[..<nameEnd]))
