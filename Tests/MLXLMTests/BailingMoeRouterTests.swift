@@ -89,7 +89,9 @@ struct BailingMoeRouterTests {
         #expect(Set(chosen) == [0, 1])
         let scores = chosen.map { Self.sigmoid(logits[$0]) }
         let total = scores.reduce(0, +)
-        for (got, want) in zip(weights.reshaped(-1).asArray(Float.self), scores.map { $0 / total * 2.5 }) {
+        for (got, want) in zip(
+            weights.reshaped(-1).asArray(Float.self), scores.map { $0 / total * 2.5 })
+        {
             #expect(abs(got - want) < 1e-5)
         }
     }
