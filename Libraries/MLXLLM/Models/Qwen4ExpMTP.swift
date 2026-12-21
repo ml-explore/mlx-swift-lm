@@ -9,7 +9,7 @@ import MLXNN
 ///
 /// The head reads the target's hyper-connection streams. The target rewinds a rejected draft
 /// with the recurrent checkpoint it keeps in the verify step.
-public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
+public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel {
     let configuration: Qwen4ExpTextConfiguration
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
@@ -83,6 +83,31 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
             target: target as! any Qwen4ExpMTPTarget, targetStreams: targetHidden,
             draftTokens: draftTokens, acceptedCount: acceptedCount, finalToken: finalToken,
             state: &state, sampler: sampler)
+    }
+
+    public func finalizeDrafterState(
+        target _: any LanguageModel, targetBoundaryHidden _: MLXArray,
+        targetProcessedTokenCount: Int, discardedTargetTokens: Int, positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool {
+        finalizeShiftedMTPDrafterState(
+            targetProcessedTokenCount: targetProcessedTokenCount,
+            discardedTargetTokens: discardedTargetTokens, state: &state)
+    }
+
+    public func rewindDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
+        rewindShiftedMTPDrafterState(by: count, state: &state)
+    }
+
+    public func resumeDrafterState(
+        target: any LanguageModel, suffixTokens: MLXArray, suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray, firstBonus: MLXArray, positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState, sampler: any LogitSampler
+    ) -> Bool {
+        mtp.resume(
+            target: target as! any Qwen4ExpMTPTarget, suffixTokens: suffixTokens,
+            suffixStreams: suffixTargetHidden, boundaryStreams: targetBoundaryHidden,
+            firstBonus: firstBonus, state: &state, sampler: sampler)
     }
 
     public var excludedCheckpointNamespaces: [String] { qwen4ExpMTPExcludedNamespaces }

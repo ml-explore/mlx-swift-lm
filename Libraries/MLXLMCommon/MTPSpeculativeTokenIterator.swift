@@ -391,8 +391,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     ///
     /// - Parameter checkpointPositions: ascending positions in `input` where prefill stops to
     ///   record ``prefillCheckpoints``. The input must then be text only. They are recorded only
-    ///   when the drafter needs every prompt hidden state and the prefill is not chunked: the
-    ///   prefill then already evaluates each piece in one forward.
+    ///   when the drafter needs every prompt hidden state, which `init` makes the prefill emit.
     mutating func prepare(
         input: LMInput, prefill: PrefillParameters = .init(),
         checkpointsAt checkpointPositions: [Int] = []
@@ -406,9 +405,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // Hidden states of the prompt tokens prefilled before the remainder.
         var prefilledHidden: [MLXArray] = []
         var remainder = input
-        if !checkpointPositions.isEmpty, needsFullPromptHidden, prefill.chunking == .unchunked {
+        var remainderPrefill = prefill
+        if !checkpointPositions.isEmpty, needsFullPromptHidden {
             (remainder, persistentState, prefilledHidden) = try prefillToCheckpoints(
                 input, at: checkpointPositions, state: persistentState, prefill: prefill)
+            let total = input.text.cacheSequenceLength
+            remainderPrefill = prefill.pass(
+                after: total - remainder.text.cacheSequenceLength, of: total)
         }
         let inputLength = remainder.text.cacheSequenceLength
 
@@ -422,7 +425,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let incomingPrefillState: LMOutput.State? =
             needsFullPromptHidden ? prefillState : persistentState
         switch try mainModel.prepare(
-            remainder, cache: mainCache, state: incomingPrefillState, prefill: prefill)
+            remainder, cache: mainCache, state: incomingPrefillState, prefill: remainderPrefill)
         {
         case .tokens(let tokens):
             let remainingLength = tokens.cacheSequenceLength
@@ -613,8 +616,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// returns the rest of the input with the state to prefill it with and the hidden states of
     /// the tokens prefilled.
     ///
-    /// Each piece is one forward, as the whole prompt would be, so the drafter still receives a
-    /// hidden state for every prompt token.
+    /// Each piece emits a hidden state for each of its tokens, as the whole prompt would, so the
+    /// drafter still receives one for every prompt token.
     private mutating func prefillToCheckpoints(
         _ input: LMInput, at positions: [Int], state: LMOutput.State?,
         prefill: PrefillParameters
@@ -642,7 +645,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 var pieceState = state ?? LMOutput.State()
                 pieceState[mtpEmitFlagKey] = true
                 pieceState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
-                let output = try evaluate(piece, state: pieceState, prefill: prefill)
+                let output = try evaluate(
+                    piece, state: pieceState, prefill: prefill.pass(after: start, of: total))
                 state = persistentTargetState(from: output)
                 // A prepare that evaluates part of the piece itself leaves rows out, and the
                 // drafter cannot follow the target without them.

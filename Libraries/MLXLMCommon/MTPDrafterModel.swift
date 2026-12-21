@@ -334,6 +334,14 @@ extension ResumableMTPDrafterModel {
     public func rewindDrafterState(by _: Int, state _: inout MTPDrafterState) -> Bool { false }
 }
 
+/// Whether every cache of a drafter holds `position` entries. A `CacheList` keeps them in its
+/// children.
+package func mtpDrafterCache(_ cache: [KVCache], endsAt position: Int) -> Bool {
+    KVCacheTree.leaves(in: cache, includingAuxiliary: true).allSatisfy {
+        $0.cache.offset == position
+    }
+}
+
 /// Return a canonical shifted drafter cache `count` target tokens earlier.
 ///
 /// A canonical shifted cache ends one position before the target, so it trims the same number
@@ -341,12 +349,12 @@ extension ResumableMTPDrafterModel {
 package func rewindShiftedMTPDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
     guard count > 0, state.proposalAppended == 0, state.seedToken == nil,
         state.nextPosition >= count,
-        state.cache.allSatisfy({ $0.offset == state.nextPosition }),
+        mtpDrafterCache(state.cache, endsAt: state.nextPosition),
         trimPromptCache(state.cache, numTokens: count) == count
     else { return false }
 
     state.nextPosition -= count
-    return state.cache.allSatisfy { $0.offset == state.nextPosition }
+    return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
 }
 
 /// Normalize a shifted drafter cache at a resumable target boundary.
@@ -372,7 +380,7 @@ package func finalizeShiftedMTPDrafterState(
     state.seedToken = nil
     state.seedHidden = nil
     return state.nextPosition == targetProcessedTokenCount - 1
-        && state.cache.allSatisfy { $0.offset == state.nextPosition }
+        && mtpDrafterCache(state.cache, endsAt: state.nextPosition)
 }
 
 /// Iterator-owned MTP continuation carried atomically with a ChatSession's

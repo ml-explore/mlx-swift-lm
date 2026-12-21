@@ -892,7 +892,7 @@ struct Qwen35MTPMetalTests {
     }
 }
 
-private struct ReversibleQwenMTPTokenizer: Tokenizer {
+struct ReversibleQwenMTPTokenizer: Tokenizer {
     private let scalarBase = 0xE000
     /// Renders past replies empty, as a Qwen template drops their reasoning.
     var dropsReplies = false
@@ -934,7 +934,7 @@ private struct ReversibleQwenMTPTokenizer: Tokenizer {
     }
 }
 
-private struct ReversibleQwenMTPInputProcessor: UserInputProcessor {
+struct ReversibleQwenMTPInputProcessor: UserInputProcessor {
     let tokenizer: ReversibleQwenMTPTokenizer
     let configuration = ModelConfiguration(id: "tiny-qwen-mtp-chat-session")
 
