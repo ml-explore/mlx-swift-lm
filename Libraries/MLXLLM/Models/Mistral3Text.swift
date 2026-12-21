@@ -312,6 +312,12 @@ public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    /// A converted vision checkpoint also holds a vision tower and a projector, which this
+    /// text model never reads.
+    public var excludedCheckpointNamespaces: [String] {
+        ["vision_tower", "multi_modal_projector"]
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var processedWeights = weights
 
