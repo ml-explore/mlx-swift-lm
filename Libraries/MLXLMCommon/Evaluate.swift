@@ -103,6 +103,15 @@ extension LogitProcessor {
     }
 }
 
+extension LogitProcessor {
+    /// Applies ``process(logits:)``. With `keepingInput`, the processor gets its own handle to
+    /// `logits`, so a processor that writes into its input leaves `logits` as the model returned
+    /// them. `stopGradient` adds a graph node that shares the buffer and copies nothing.
+    func process(logits: MLXArray, keepingInput: Bool) -> MLXArray {
+        process(logits: keepingInput ? stopGradient(logits) : logits)
+    }
+}
+
 /// A ``LogitProcessor`` that steers generation one token at a time.
 ///
 /// Block-diffusion generation samples all the positions of a canvas together, so it
@@ -590,7 +599,7 @@ public struct TopPSampler: LogitDistributionSampler {
 
     public func sample(logits: MLXArray) -> MLXArray {
         var logits = logits
-        if logits.dtype == .bfloat16 {
+        if logits.dtype == .bfloat16 || logits.dtype == .float16 {
             logits = logits.asType(.float32)
         }
 
@@ -985,7 +994,7 @@ private struct LogProbabilityDistribution {
 
     init(logits: MLXArray) {
         var logits = logits
-        if logits.dtype == .bfloat16 {
+        if logits.dtype == .bfloat16 || logits.dtype == .float16 {
             logits = logits.asType(.float32)
         }
         self.values = logSoftmax(logits)
@@ -1214,6 +1223,12 @@ public struct TokenIterator: TokenIteratorProtocol {
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
     let logProbabilitySource: LogProbabilitySource
+
+    /// Whether reported log probabilities read the logits before the processor.
+    private var reportsModelLogits: Bool {
+        logProbabilityTopK != nil && logProbabilitySource == .model
+    }
+
     var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
@@ -1484,7 +1499,9 @@ public struct TokenIterator: TokenIteratorProtocol {
     mutating func convertToToken(logits: MLXArray) -> MLXArray {
         // process the logits (one hot array of possible tokens)
         let modelLogits = logits[0..., -1, 0...]
-        let logits = processor?.process(logits: modelLogits) ?? modelLogits
+        let logits =
+            processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+            ?? modelLogits
 
         // Filtered sampling already normalizes logits, so reuse that distribution.
         let y: MLXArray
@@ -1644,6 +1661,11 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
     let logProbabilitySource: LogProbabilitySource
+
+    /// Whether reported log probabilities read the logits before the processor.
+    private var reportsModelLogits: Bool {
+        logProbabilityTopK != nil && logProbabilitySource == .model
+    }
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
@@ -1829,7 +1851,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         case .logits(let result):
             mainCacheStorage.commitProcessedTokens(inputLength)
             let modelLogits = result.logits[0..., -1, 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let logits =
+                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -2037,7 +2061,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         state = result.state
         telemetry.recordPlainStep()
         let modelLogits = result.logits[0..., -1, 0...]
-        let logits = processor?.process(logits: modelLogits) ?? modelLogits
+        let logits =
+            processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+            ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)

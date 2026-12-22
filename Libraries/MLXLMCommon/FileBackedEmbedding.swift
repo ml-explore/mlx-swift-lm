@@ -60,7 +60,10 @@ package func prepareEmbeddingStorage(
 func fileBackedEmbeddingArrays(in module: Module) -> [MLXArray] {
     #if canImport(Darwin)
     return module.namedModules().flatMap { _, module -> [MLXArray] in
-        guard module is FileBackedEmbedding || module is FileBackedQuantizedEmbedding else {
+        guard
+            module is FileBackedEmbedding || module is FileBackedQuantizedEmbedding
+                || module is FileBackedEmbeddingShard
+        else {
             return []
         }
         return module.parameters().flattened().map(\.1)
@@ -253,6 +256,87 @@ package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
             biases: biases.map { $0.take(indices, axis: 0, stream: .stream(stream)) },
             groupSize: groupSize, bits: bits, mode: mode
         ).reshaped(x.shape + [-1])
+    }
+}
+
+/// An affine table stored as equal row shards. Its three parameters are byte views of the
+/// checkpoint, including when a tensor starts between two aligned elements.
+final class FileBackedEmbeddingShard: Module {
+    let weight: MLXArray
+    let scales: MLXArray
+    let biases: MLXArray
+    let dtype: DType
+    let quantization: BaseConfiguration.Quantization
+
+    init?(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, dimensions: Int,
+        quantization: BaseConfiguration.Quantization, storage: CheckpointTensorStorage
+    ) {
+        guard quantization.mode == .affine, quantization.groupSize > 0,
+            dimensions.isMultiple(of: quantization.groupSize),
+            [2, 3, 4, 5, 6, 8].contains(quantization.bits),
+            weight.ndim == 2, weight.dim(0) > 0, weight.dtype == .uint32,
+            weight.dim(1) * 32 == dimensions * quantization.bits,
+            scales.shape == [weight.dim(0), dimensions / quantization.groupSize],
+            scales.dtype.isFloatingPoint, biases.dtype == scales.dtype,
+            biases.shape == scales.shape,
+            let w = storage.mappedBytes(for: weight),
+            let s = storage.mappedBytes(for: scales),
+            let b = storage.mappedBytes(for: biases)
+        else { return nil }
+        self.weight = w
+        self.scales = s
+        self.biases = b
+        self.dtype = scales.dtype
+        self.quantization = quantization
+        super.init()
+        freeze()
+    }
+
+    /// Copy the requested rows in order. Only the result needs typed alignment.
+    static func lookup(
+        _ indices: MLXArray, in shards: [FileBackedEmbeddingShard], scale: MLXArray?
+    ) -> MLXArray {
+        let first = shards[0]
+        let rows = first.weight.dim(0)
+        let last = rows * shards.count - 1
+        let ids = indices.asArray(Int64.self).map { min(max(Int($0), 0), last) }
+        let groups = Dictionary(grouping: ids.indices) { ids[$0] / rows }
+
+        func gather(_ key: KeyPath<FileBackedEmbeddingShard, MLXArray>, as dtype: DType) -> MLXArray
+        {
+            let width = first[keyPath: key].dim(1)
+            let sources = groups.map { shard, positions in
+                (shards[shard][keyPath: key].asData(access: .noCopy).data, positions)
+            }
+            var data = Data(count: ids.count * width)
+            data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                // Workers write disjoint rows and finish before the buffer is released.
+                nonisolated(unsafe) let destination = buffer
+                DispatchQueue.concurrentPerform(iterations: sources.count) { i in
+                    let (source, positions) = sources[i]
+                    for position in positions {
+                        let offset = ids[position] % rows * width
+                        let start = position * width
+                        let row = UnsafeMutableRawBufferPointer(
+                            rebasing: destination[start ..< start + width])
+                        source.copyBytes(to: row, from: offset ..< offset + width)
+                    }
+                }
+            }
+            return MLXArray(data, [ids.count, width / dtype.size], dtype: dtype)
+        }
+
+        return withExtendedLifetime(shards) {
+            let weight = gather(\.weight, as: .uint32)
+            let scales = gather(\.scales, as: first.dtype)
+            let biases = gather(\.biases, as: first.dtype)
+            return dequantized(
+                weight, scales: scale.map { scales * $0 } ?? scales,
+                biases: scale.map { biases * $0 } ?? biases,
+                groupSize: first.quantization.groupSize, bits: first.quantization.bits
+            ).reshaped(Array(indices.shape.dropLast()) + [-1])
+        }
     }
 }
 

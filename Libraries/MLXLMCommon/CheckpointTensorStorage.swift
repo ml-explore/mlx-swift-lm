@@ -8,6 +8,11 @@ import MLXNN
 import Darwin
 #endif
 
+/// A table whose checkpoint shards may have different row counts from its model parameters.
+protocol ShardedEmbeddingCheckpoint: SendableMetatype {
+    static func isEmbeddingShard(_ name: String) -> Bool
+}
+
 /// File-back the eligible tables of a checkpoint while it loads, so they are never read into
 /// memory.
 ///
@@ -93,8 +98,8 @@ package final class CheckpointTensorStorage {
     private var backed: [UInt: MLXArray] = [:]
     #endif
 
-    /// Whether the loader leaves a tensor unread: a matrix with as many rows as an eligible table.
-    let isCandidate: @Sendable (MLXArray) -> Bool
+    /// The loader leaves whole tables and their checkpoint shards unread.
+    let isCandidate: @Sendable (String, MLXArray) -> Bool
 
     /// Tensors that cannot map in place are copied into unlinked files in `directory`.
     init?(
@@ -119,7 +124,13 @@ package final class CheckpointTensorStorage {
         } catch { return nil }
         self.locations = locations
         let rows = Set(provider.inputOnlyEmbeddings.map { $0.weight.dim(0) })
-        self.isCandidate = { $0.ndim == 2 && rows.contains($0.dim(0)) }
+        let sharded = model.modules().compactMap {
+            type(of: $0) as? any ShardedEmbeddingCheckpoint.Type
+        }
+        self.isCandidate = { name, array in
+            array.ndim == 2
+                && (rows.contains(array.dim(0)) || sharded.contains { $0.isEmbeddingShard(name) })
+        }
         #else
         return nil
         #endif
@@ -128,7 +139,7 @@ package final class CheckpointTensorStorage {
     /// Remember the unread candidates among the loaded `weights`.
     func record(_ weights: [String: MLXArray]) {
         #if canImport(Darwin)
-        for (name, value) in weights where isCandidate(value) {
+        for (name, value) in weights where isCandidate(name, value) {
             guard let location = locations[name] else { continue }
             sources[ObjectIdentifier(value)] = Source(
                 array: value, location: location, updateCount: value.updateCount)
@@ -173,6 +184,15 @@ package final class CheckpointTensorStorage {
     }
 
     #if canImport(Darwin)
+    /// Map an unchanged shard as bytes. Only the gathered rows need typed alignment.
+    func mappedBytes(for value: MLXArray) -> MLXArray? {
+        guard let source = sources[ObjectIdentifier(value)],
+            source.array.updateCount == source.updateCount
+        else { return nil }
+        return try? source.location.file.array(
+            for: value.view(dtype: .uint8, stream: .cpu), span: source.location.span)
+    }
+
     /// The file-backed array that `array` refers to, if ``backTables(in:of:)`` made it.
     func array(matching array: MLXArray) -> MLXArray? {
         let data = array.asData(access: .noCopy)

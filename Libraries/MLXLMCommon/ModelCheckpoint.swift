@@ -12,6 +12,9 @@ public struct ModelCheckpoint {
     public var weights: [String: MLXArray]
     public var perLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
+    /// Available during preparation when the loader can map input embeddings in place.
+    var tensorStorage: CheckpointTensorStorage?
+
     /// The first nonempty file metadata, for compatibility with existing sanitizers.
     public let metadata: [String: String]
     private var weightMetadata: [String: [String: String]]

@@ -171,7 +171,7 @@ func loadWeightArrays(urls: [URL]) throws -> (
 /// still supplies its metadata.
 func loadModelCheckpoint(
     urls: [URL], excludedNamespaces: [String] = [],
-    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false }
+    leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false }
 ) throws
     -> ModelCheckpoint
 {
@@ -184,7 +184,7 @@ func loadModelCheckpoint(
 /// Only tensors whose names pass `isRead` are read. Tensors that pass `leavesUnread` are
 /// returned unevaluated, so they are read only if they are used.
 func loadModelCheckpoint(
-    urls: [URL], leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false },
+    urls: [URL], leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false },
     isRead: @escaping @Sendable (String) -> Bool
 ) throws
     -> ModelCheckpoint
@@ -260,7 +260,7 @@ func loadModelCheckpoint(
                 }
 
                 // force this range's I/O here, on this stream, in file-offset order
-                let read = selected.values.filter { !leavesUnread($0) }
+                let read = selected.compactMap { leavesUnread($0.key, $0.value) ? nil : $0.value }
                 if !read.isEmpty { eval(read) }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
             }
@@ -472,8 +472,9 @@ public func loadWeights(
     do {
         var checkpoint = try loadModelCheckpoint(
             urls: weightURLs, excludedNamespaces: excludedNamespaces,
-            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
+            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _, _ in false })
         checkpointStorage?.record(checkpoint.weights)
+        checkpoint.tensorStorage = checkpointStorage
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
         try ModelLoadCancellation.current?.check()

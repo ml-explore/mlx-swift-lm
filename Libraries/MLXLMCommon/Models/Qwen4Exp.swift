@@ -1678,7 +1678,11 @@ private enum Qwen4ExpNGramHash {
 }
 
 /// N-gram hash tables, one per head.
-private final class Qwen4ExpNGramEmbedding: Module {
+private final class Qwen4ExpNGramEmbedding: Module, ShardedEmbeddingCheckpoint {
+    static func isEmbeddingShard(_ name: String) -> Bool {
+        name.contains(".ngram_embedding.shards.") || name.contains(".ngram_embedding.shard_")
+    }
+
     let ngramSize: Int
     let headsPerNgram: Int
     let ngramHeads: Int
@@ -1686,13 +1690,17 @@ private final class Qwen4ExpNGramEmbedding: Module {
     let headVocabSizes: [Int]
     let multipliers: [Int64]
 
-    // One table per head keeps each checkpoint file small (~6 GB in bf16).
-    @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
+    // Resident checkpoints use one embedding per head. Backed checkpoints can keep row shards.
+    @ModuleInfo(key: "ngram_embedding") var tables: [Module]
+    var ngramEmbedding: [Embedding] { tables as? [Embedding] ?? [] }
 
     // Not parameters: rebuilt from the config, checked in `prepareCheckpoint`.
     let _mults: MLXArray
     let _sizes: MLXArray
     let _offsets: MLXArray
+
+    // Apply the shared scale to the selected rows before dequantization.
+    private var _shardScale: MLXArray?
 
     init(_ args: Qwen4ExpTextConfiguration, pleLayerIndex: Int) {
         ngramSize = args.ngramSize
@@ -1706,7 +1714,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
             from: args.ngramVocabSizeBase, skipping: pleLayerIndex * ngramHeads,
             count: ngramHeads)
         headVocabSizes = sizes
-        _ngramEmbedding.wrappedValue = sizes.map {
+        _tables.wrappedValue = sizes.map {
             Embedding(embeddingCount: $0, dimensions: headDim)
         }
 
@@ -1774,11 +1782,62 @@ private final class Qwen4ExpNGramEmbedding: Module {
             rows.append(mixed[.ellipsis, .newAxis] % _sizes[lo ..< (lo + headsPerNgram)])
         }
         let hashed = concatenated(rows, axis: -1)
+        #if canImport(Darwin)
+        if let shards = tables as? [FileBackedEmbeddingShard] {
+            return FileBackedEmbeddingShard.lookup(
+                hashed + _offsets, in: shards, scale: _shardScale)
+        }
+        #endif
 
         return concatenated(
             ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
             axis: -1)
     }
+
+    #if canImport(Darwin)
+    /// Keep a complete, unchanged affine table in checkpoint order. If any mapping fails,
+    /// leave the weights untouched for the ordinary per-head path.
+    func useShards(
+        in weights: inout [String: MLXArray], prefix: String, sources: [String],
+        quantization: BaseConfiguration.Quantization, storage: CheckpointTensorStorage
+    ) throws -> Bool {
+        let scale = weights[prefix + "weight_scale"]
+        if let scale, scale.size != 1 || scale.ndim > 2 { return false }
+        guard let dimensions = ngramEmbedding.first?.shape.1 else { return false }
+        var shards = [FileBackedEmbeddingShard]()
+        for path in sources {
+            guard let weight = weights[path + ".weight"], let scales = weights[path + ".scales"],
+                let biases = weights[path + ".biases"], weights[path + ".weight_scale_inv"] == nil,
+                let shard = FileBackedEmbeddingShard(
+                    weight: weight, scales: scales, biases: biases, dimensions: dimensions,
+                    quantization: quantization, storage: storage)
+            else { return false }
+            if let first = shards.first,
+                shard.weight.shape != first.weight.shape || shard.dtype != first.dtype
+            {
+                return false
+            }
+            shards.append(shard)
+        }
+        guard let first = shards.first,
+            first.weight.dim(0) * shards.count >= headVocabSizes.reduce(0, +)
+        else { return false }
+        try update(
+            modules: ModuleChildren(values: ["ngram_embedding": .array(shards.map { .value($0) })]),
+            verify: [])
+        weights[prefix + "weight_scale"] = nil
+        _shardScale = scale.flatMap {
+            $0.dtype == first.dtype && $0.item(Float.self) == 1 ? nil : $0
+        }
+        for (i, shard) in shards.enumerated() {
+            for (name, value) in shard.parameters().flattened() {
+                weights["\(sources[i]).\(name)"] = nil
+                weights["\(prefix)\(i).\(name)"] = value
+            }
+        }
+        return true
+    }
+    #endif
 
     /// The constant a checkpoint stores under `name`, rebuilt from the config.
     func rebuiltConstant(_ name: String) -> MLXArray? {
@@ -2263,6 +2322,23 @@ extension Qwen4ExpModelInner {
         }
 
         var checkpoint = try checkpoint.mapNames { Self.checkpointName($0, vision: vision) }
+        let shardGroups = Self.ngramShards(in: checkpoint.weights)
+        #if canImport(Darwin)
+        // Map affine shards before the shared scale transforms their parameters.
+        if let storage = checkpoint.tensorStorage, let settings = checkpoint.perLayerQuantization {
+            for (prefix, sources) in shardGroups {
+                guard let quantization = settings.quantization(layer: sources[0]) else { continue }
+                let embedding = try ngramEmbedding(forKey: prefix)
+                if try embedding.useShards(
+                    in: &checkpoint.weights, prefix: prefix, sources: sources,
+                    quantization: quantization, storage: storage)
+                {
+                    try Self.moveQuantization(
+                        &checkpoint, from: sources, to: sources.indices.map { "\(prefix)\($0)" })
+                }
+            }
+        }
+        #endif
         var weights = try qwen4ExpSwitchExperts(
             qwen4ExpDecodingFP8(
                 filterLMHeadWeights(
@@ -2303,24 +2379,18 @@ extension Qwen4ExpModelInner {
             }
         }
 
-        // The checkpoint has equal row shards; the model keeps one table per head.
-        for key in weights.keys.sorted() where key.hasSuffix("ngram_embedding.shards.0.weight") {
-            let prefix = String(key.dropLast("shards.0.weight".count))
-            let count = weights.keys.count {
-                $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
-            }
-            let sizes = try ngramEmbedding(forKey: key).headVocabSizes
+        // Split any remaining row shards into one table per head.
+        for (prefix, sources) in shardGroups where weights[sources[0] + ".weight"] != nil {
+            let sizes = try ngramEmbedding(forKey: prefix).headVocabSizes
             try Self.moveQuantization(
-                &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
-                to: sizes.indices.map { "\(prefix)\($0)" })
+                &checkpoint, from: sources, to: sizes.indices.map { "\(prefix)\($0)" })
             // A quantized table splits its scales and biases by the same rows.
             for name in ["weight", "scales", "biases"]
-            where weights["\(prefix)shards.0.\(name)"] != nil {
-                let shards = try (0 ..< count).map { i in
-                    guard let shard = weights.removeValue(forKey: "\(prefix)shards.\(i).\(name)")
-                    else {
+            where weights["\(sources[0]).\(name)"] != nil {
+                let shards = try sources.map { path in
+                    guard let shard = weights.removeValue(forKey: "\(path).\(name)") else {
                         throw ModelFactoryError.invalidConfiguration(
-                            "qwen4_exp: missing \(prefix)shards.\(i).\(name)")
+                            "qwen4_exp: missing \(path).\(name)")
                     }
                     return shard
                 }
@@ -2332,6 +2402,17 @@ extension Qwen4ExpModelInner {
 
         checkpoint.weights = weights
         return checkpoint
+    }
+
+    private static func ngramShards(in weights: [String: MLXArray]) -> [(String, [String])] {
+        weights.keys.filter { $0.hasSuffix("ngram_embedding.shards.0.weight") }.sorted().map {
+            key in
+            let prefix = String(key.dropLast("shards.0.weight".count))
+            let count = weights.keys.count {
+                $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
+            }
+            return (prefix, (0 ..< count).map { "\(prefix)shards.\($0)" })
+        }
     }
 
     // Norms stored as `w` for a `1 + w` scale; `linear_attn.norm` is not one.
@@ -2361,10 +2442,9 @@ extension Qwen4ExpModelInner {
         } else if name.hasPrefix("language_model.") {
             name.removeFirst("language_model.".count)
         }
-        // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
-        return name.replacing(/\.ngram_embedding\.shard_(\d+)\./) {
-            ".ngram_embedding.shards.\($0.1)."
-        }
+        // Tensor names and per-layer quantization keys share the same shard prefix.
+        return name.replacingOccurrences(
+            of: ".ngram_embedding.shard_", with: ".ngram_embedding.shards.")
     }
 
     private func ngramEmbedding(forKey key: String) throws -> Qwen4ExpNGramEmbedding {
@@ -2499,13 +2579,16 @@ private func qwen4ExpDecodingFP8(_ weights: [String: MLXArray]) -> [String: MLXA
     for key in weights.keys.sorted() where key.hasSuffix("ngram_embedding.weight_scale") {
         let prefix = key.dropLast("weight_scale".count)
         let scale = weights.removeValue(forKey: key)!
+        let identity = scale.size == 1 && scale.item(Float.self) == 1
         for name in weights.keys where name.hasPrefix(prefix) {
             var value = weights[name]!
             if value.dtype == .uint8, name.hasSuffix(".weight") {
                 value = fromFP8(value, dtype: scale.dtype)
             }
             if value.dtype.isFloatingPoint {
-                weights[name] = value * scale
+                // Even a unit scale can promote the parameters to a wider type.
+                let unchanged = identity && scale.dtype == value.dtype && scale.ndim <= value.ndim
+                weights[name] = unchanged ? value : value * scale
             }
         }
     }
