@@ -139,9 +139,17 @@ public struct GenerateTokenLogProbability: Sendable, Equatable {
     /// logits that ``GenerateParameters/logProbabilitySource`` selects.
     public let logProbability: Float
 
-    public init(token: Int, logProbability: Float) {
+    /// The token's logit after each layer, first to last, or `nil` when
+    /// ``GenerateParameters/logProbabilityLayers`` is off or the iterator or model does not
+    /// support it.
+    ///
+    /// Compare tokens at the same layer. The values are not normalized over the vocabulary.
+    public let layerLogits: [Float]?
+
+    public init(token: Int, logProbability: Float, layerLogits: [Float]? = nil) {
         self.token = token
         self.logProbability = logProbability
+        self.layerLogits = layerLogits
     }
 }
 
@@ -294,6 +302,10 @@ public struct GenerateParameters: Sendable {
     /// The logits that ``logProbabilities`` reports. See ``LogProbabilitySource``.
     public var logProbabilitySource: LogProbabilitySource = .processed
 
+    /// Whether ``logProbabilities`` also reports the logit of each reported token after every
+    /// layer. See ``GenerateTokenLogProbability/layerLogits``.
+    public var logProbabilityLayers: Bool = false
+
     /// Optional seed for reproducible sampling. When set, the sampler's RNG
     /// (`TopPSampler` / `CategoricalSampler`) is seeded deterministically, so
     /// the same `(seed, prompt, parameters)` produces the same sampled
@@ -344,6 +356,7 @@ public struct GenerateParameters: Sendable {
         minP: Float = 0.0,
         logProbabilities: Int? = nil,
         logProbabilitySource: LogProbabilitySource = .processed,
+        logProbabilityLayers: Bool = false,
         repetitionPenalty: Float? = nil,
         repetitionContextSize: Int = 20,
         presencePenalty: Float? = nil,
@@ -368,6 +381,7 @@ public struct GenerateParameters: Sendable {
         self.minP = minP
         self.logProbabilities = logProbabilities
         self.logProbabilitySource = logProbabilitySource
+        self.logProbabilityLayers = logProbabilityLayers
         self.repetitionPenalty = repetitionPenalty
         self.repetitionContextSize = repetitionContextSize
         self.presencePenalty = presencePenalty
@@ -1016,6 +1030,8 @@ public struct DeferredTokenLogProbabilities {
     let topTokenIDs: MLXArray?
     let topLogProbabilities: MLXArray?
     let entropy: MLXArray
+    /// `[layers, tokens]`, the chosen token first, then the top tokens.
+    private var layerLogits: MLXArray?
 
     init(logProbabilities: MLXArray, token: MLXArray, topK: Int) {
         self.token = token
@@ -1103,19 +1119,39 @@ public struct DeferredTokenLogProbabilities {
     }
 
     var arrays: [MLXArray] {
-        [chosenLogProbability, topTokenIDs, topLogProbabilities, entropy].compactMap { $0 }
+        [chosenLogProbability, topTokenIDs, topLogProbabilities, entropy, layerLogits]
+            .compactMap { $0 }
+    }
+
+    /// Adds the logits of the reported tokens for one hidden state `[1, hidden]` per layer.
+    mutating func recordLayers(
+        _ hiddenStates: [MLXArray], of model: any LayerObservableLanguageModel
+    ) {
+        let tokens = concatenated(
+            [token.asType(.int32), topTokenIDs?.flattened()].compactMap { $0 })
+        layerLogits = model.logits(of: tokens, from: concatenated(hiddenStates))
+            .asType(.float32)
     }
 
     /// Copies the values from the GPU into a `Sendable` value.
     public func materialize() -> GenerateTokenLogProbabilities {
+        let layerLogits = self.layerLogits.map { logits in
+            let values = logits.asArray(Float.self)
+            let count = logits.dim(-1)
+            return (0 ..< count).map { column in
+                stride(from: column, to: values.count, by: count).map { values[$0] }
+            }
+        }
         let materializedTopLogProbabilities: [GenerateTokenLogProbability]
         if let topTokenIDs, let topLogProbabilityValues = topLogProbabilities {
             materializedTopLogProbabilities = zip(
                 topTokenIDs.asArray(Int32.self),
                 topLogProbabilityValues.asArray(Float.self)
             )
-            .map { token, logProbability in
-                GenerateTokenLogProbability(token: Int(token), logProbability: logProbability)
+            .enumerated().map { index, value in
+                GenerateTokenLogProbability(
+                    token: Int(value.0), logProbability: value.1,
+                    layerLogits: layerLogits?[index + 1])
             }
         } else {
             materializedTopLogProbabilities = []
@@ -1124,7 +1160,8 @@ public struct DeferredTokenLogProbabilities {
         return GenerateTokenLogProbabilities(
             chosen: .init(
                 token: token.item(Int.self),
-                logProbability: chosenLogProbability.item(Float.self)),
+                logProbability: chosenLogProbability.item(Float.self),
+                layerLogits: layerLogits?[0]),
             topLogProbabilities: materializedTopLogProbabilities,
             entropy: entropy.item(Float.self))
     }
@@ -1225,6 +1262,9 @@ public struct TokenIterator: TokenIteratorProtocol {
     private var reportsModelLogits: Bool {
         logProbabilityTopK != nil && logProbabilitySource == .model
     }
+
+    /// The model, when log probabilities also report its layers.
+    private let layerModel: (any LayerObservableLanguageModel)?
 
     var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
@@ -1330,6 +1370,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.sampler = samplingParameters.sampler()
         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
         self.logProbabilitySource = parameters.logProbabilitySource
+        // A pipeline stage runs only some of the layers.
+        self.layerModel =
+            parameters.logProbabilities != nil && parameters.logProbabilityLayers
+                && (model as? any PipelineParallelModel)?.pipelineStage == nil
+            ? model as? any LayerObservableLanguageModel : nil
         self.maxTokens = parameters.maxTokens
 
         self.promptPrefillTime = try measure {
@@ -1368,6 +1413,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.sampler = sampler
         self.logProbabilityTopK = nil
         self.logProbabilitySource = .processed
+        self.layerModel = nil
         self.maxTokens = maxTokens
 
         self.promptPrefillTime = try measure {
@@ -1533,9 +1579,13 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Evaluate the next token and return the new token (y), updating cache state
     mutating func step(previous: LMInput.Text) -> MLXArray {
+        let input = previous[text: .newAxis]
+        let stepCache = cache.isEmpty ? nil : cache
+        var hiddenStates: [MLXArray] = []
         let result = withPreparedCache(cache, lengths: previous.sequenceLengths) {
-            model.nextTokenLogits(
-                previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
+            layerModel?.nextTokenLogits(input, cache: stepCache, state: state) {
+                hiddenStates.append($0[0..., -1, 0...])
+            } ?? model.nextTokenLogits(input, cache: stepCache, state: state)
         }
         cacheStorage.commitProcessedTokens(previous.cacheSequenceLength)
         self.state = result.state
@@ -1543,7 +1593,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         // Apply dynamic cache quantization after each step
         kvCachePlan.apply(to: cacheStorage)
 
-        return convertToToken(logits: result.logits)
+        let token = convertToToken(logits: result.logits)
+        if let layerModel {
+            deferredLogProbabilities?.recordLayers(hiddenStates, of: layerModel)
+        }
+        return token
     }
 
     mutating public func next() -> Int? {

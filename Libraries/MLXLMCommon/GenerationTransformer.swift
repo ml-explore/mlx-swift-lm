@@ -70,14 +70,22 @@ public struct LogProbabilityGenerationTransformer: GenerationTransformer {
     /// The logits the values describe. See ``LogProbabilitySource``.
     public var source: LogProbabilitySource
 
-    public init(topCount: Int = 0, source: LogProbabilitySource = .processed) {
+    /// Whether to report each token's logit after every layer.
+    /// See ``GenerateTokenLogProbability/layerLogits``.
+    public var layers: Bool
+
+    public init(
+        topCount: Int = 0, source: LogProbabilitySource = .processed, layers: Bool = false
+    ) {
         self.topCount = topCount
         self.source = source
+        self.layers = layers
     }
 
     public func configure(_ parameters: inout GenerateParameters) {
         parameters.logProbabilities = topCount
         parameters.logProbabilitySource = source
+        parameters.logProbabilityLayers = layers
     }
 
     public func makeHandler(wrapping base: TextToolTokenLoopHandler)
@@ -90,9 +98,9 @@ public struct LogProbabilityGenerationTransformer: GenerationTransformer {
 extension GenerationTransformer where Self == LogProbabilityGenerationTransformer {
     /// Observe chosen-token log probabilities and, optionally, the top candidates.
     public static func logProbabilities(
-        topCount: Int = 0, source: LogProbabilitySource = .processed
+        topCount: Int = 0, source: LogProbabilitySource = .processed, layers: Bool = false
     ) -> Self {
-        .init(topCount: topCount, source: source)
+        .init(topCount: topCount, source: source, layers: layers)
     }
 }
 

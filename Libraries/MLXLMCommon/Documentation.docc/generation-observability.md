@@ -44,6 +44,31 @@ the model's confidence, and ``LogProbabilitySource/processed`` to see the
 distribution the sampler draws from before temperature. Without a processor the
 two are identical.
 
+## Layer logits
+
+Set `layers` to see how the prediction forms through the network:
+
+```swift
+let stream = session.observe(
+    to: "When was the Eiffel Tower built?",
+    using: .logProbabilities(topCount: 5, source: .model, layers: true))
+```
+
+The chosen token and each top candidate then carry
+``GenerateTokenLogProbability/layerLogits``: the logit the token gets when the
+final norm and the vocabulary projection read the hidden state after each layer
+(the "logit lens"). The last value is the model's logit for the token, before any
+processor. The hidden states come from the decode step itself, so there is no second
+forward pass, and the sampled tokens stay the same.
+
+Compare candidates at the same layer. The values are not normalized over the
+vocabulary, so a candidate that leads the others is not always the token the layer
+ranks first. Early layers do not write in the space the final norm expects, and their
+values are often noise.
+
+``TokenIterator`` reports the layers of Llama and Qwen3 models. For other models,
+pipeline stages and speculative iterators, `layerLogits` is `nil`.
+
 ## Custom transformers
 
 A transformer's ``GenerationTransformer/configure(_:)`` enables the computation
@@ -145,5 +170,4 @@ acceptance, and skip rejected proposals.
 ``GenerateCompletionInfo`` also reports ``GenerateCompletionInfo/evictedTokenCount``.
 Its ``GenerateCompletionInfo/reasoningTokenCount`` and
 ``GenerateCompletionInfo/answerTokenCount`` are available when a thinking budget
-was configured. These counts and token probabilities do not expose internal
-layer activations.
+was configured. These counts do not expose internal layer activations.

@@ -685,3 +685,18 @@ package protocol HiddenStateLanguageModel: LanguageModel {
     /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
     func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
 }
+
+/// Optional capability for language models that can show the hidden state after each layer.
+package protocol LayerObservableLanguageModel: LanguageModel {
+    /// ``LanguageModel/nextTokenLogits(_:cache:state:)`` that also passes `onLayer` the hidden
+    /// state `[batch, sequence, hidden]` after each layer, in order.
+    func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)?
+    ) -> LMOutput
+
+    /// The logits `[..., tokens]` of `tokens` for hidden states `[..., hidden]` from any layer.
+    ///
+    /// Applies the final norm. The last layer's states give the model's own logits.
+    func logits(of tokens: MLXArray, from hiddenStates: MLXArray) -> MLXArray
+}
