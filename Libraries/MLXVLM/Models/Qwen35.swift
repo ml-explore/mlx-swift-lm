@@ -1224,9 +1224,11 @@ public enum Qwen35Language {
             positionIds: MLXArray? = nil,
             applyFinalNorm: Bool = true,
             checkpointAfter: Int? = nil,
-            useCompiledDecode: Bool = true
+            useCompiledDecode: Bool = true,
+            onLayer: ((MLXArray) -> Void)? = nil
         ) -> MLXArray {
-            if useCompiledDecode, type(of: self) == Model.self, !training,
+            // The segments span several layers, so observing takes the per-layer path below.
+            if onLayer == nil, useCompiledDecode, type(of: self) == Model.self, !training,
                 inputsEmbeds == nil, applyFinalNorm, checkpointAfter == nil,
                 inputs.dim(0) == 1, inputs.dim(1) == 1, let cache,
                 let step = decodeStep(inputs, cache, positionIds: positionIds)
@@ -1301,6 +1303,7 @@ public enum Qwen35Language {
                         positionIds: positionIds,
                         checkpointAfter: checkpointAfter)
                 }
+                onLayer?(hiddenStates)
             }
 
             return applyFinalNorm ? norm(hiddenStates) : hiddenStates
@@ -1465,7 +1468,8 @@ public enum Qwen35Language {
             pixelValues: MLXArray? = nil,
             imageGridTHW: [THW]? = nil,
             videoGridTHW: [THW]? = nil,
-            lastTokenOnly: Bool = false
+            lastTokenOnly: Bool = false,
+            onLayer: ((MLXArray) -> Void)? = nil
         ) -> LMOutput {
             var state = state ?? .init()
 
@@ -1530,14 +1534,25 @@ public enum Qwen35Language {
             }
 
             let emitDrafterState = state[mtpEmitFlagKey] ?? false
-            let preNormHidden = model(
-                inputs,
-                inputsEmbeds: inputsEmbeds,
-                cache: cache,
-                positionIds: positionIds,
-                applyFinalNorm: !emitDrafterState,
-                checkpointAfter: state[mtpCacheCheckpointIndexKey]
-            )
+            let preNormHidden =
+                if let onLayer {
+                    model.forward(
+                        inputs,
+                        inputsEmbeds: inputsEmbeds,
+                        cache: cache,
+                        positionIds: positionIds,
+                        applyFinalNorm: !emitDrafterState,
+                        checkpointAfter: state[mtpCacheCheckpointIndexKey],
+                        onLayer: onLayer)
+                } else {
+                    model(
+                        inputs,
+                        inputsEmbeds: inputsEmbeds,
+                        cache: cache,
+                        positionIds: positionIds,
+                        applyFinalNorm: !emitDrafterState,
+                        checkpointAfter: state[mtpCacheCheckpointIndexKey])
+                }
             let hiddenStates = emitDrafterState ? model.norm(preNormHidden) : preNormHidden
 
             let projection: Module = lmHead ?? model.embedTokens
@@ -1628,7 +1643,7 @@ private final class Qwen35Vision: Module {
     }
 }
 
-public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding, LayerObservableLanguageModel {
     private var lookupOnly = false
 
     public var inputOnlyEmbeddings: [Embedding] {
@@ -1940,6 +1955,13 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
     public func callAsFunction(
         _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        forward(input, cache: cache, state: state)
+    }
+
+    private func forward(
+        _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)? = nil
+    ) -> LMOutput {
         precondition(
             anchorCacheOffset(cache ?? []) == 0 || state?[ropeDeltasKey] != nil,
             "Qwen35 cannot continue a warm prompt cache without \(ropeDeltasKey.id)")
@@ -1953,9 +1975,23 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
             positionIds: nil,
             pixelValues: nil,
             imageGridTHW: nil,
-            videoGridTHW: nil
+            videoGridTHW: nil,
+            onLayer: onLayer
         )
         return result
+    }
+
+    package func nextTokenLogits(
+        _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)?
+    ) -> LMOutput {
+        forward(input, cache: cache, state: state, onLayer: onLayer)
+    }
+
+    package func logits(of tokens: MLXArray, from hiddenStates: MLXArray) -> MLXArray {
+        vocabularyProjection(
+            languageModel.model.norm(hiddenStates), of: tokens, head: languageModel.lmHead,
+            embedding: languageModel.model.embedTokens)
     }
 
     public var excludedCheckpointNamespaces: [String] {

@@ -66,8 +66,11 @@ vocabulary, so a candidate that leads the others is not always the token the lay
 ranks first. Early layers do not write in the space the final norm expects, and their
 values are often noise.
 
-``TokenIterator`` reports the layers of Llama and Qwen3 models. For other models,
-pipeline stages and speculative iterators, `layerLogits` is `nil`.
+``TokenIterator`` reports the layers of Llama, Qwen3 and Qwen3.5 models. For other
+models, pipeline stages and speculative iterators, `layerLogits` is `nil`. It is also
+`nil` for the first token of a model that scores it in its own prefill, as the vision
+Qwen3.5 does. Qwen3.5 normally compiles several layers together. It decodes layer by
+layer while they are observed, so the flag costs more there.
 
 ## Custom transformers
 

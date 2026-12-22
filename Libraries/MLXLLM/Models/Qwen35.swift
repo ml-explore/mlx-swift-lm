@@ -984,14 +984,16 @@ public class Qwen35TextModelInner: Module {
         _ inputs: MLXArray,
         cache: [KVCache?]? = nil,
         applyFinalNorm: Bool,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        onLayer: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
-        if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+        // The segments span several layers, so observing takes the per-layer path below.
+        if onLayer == nil, applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
             let step = decodeStep(inputs, caches)
         {
             return step
         }
-        if applyFinalNorm, let caches = cache,
+        if onLayer == nil, applyFinalNorm, let caches = cache,
             let step = verifyStep(inputs, caches, checkpointAfter: checkpointAfter)
         {
             return step
@@ -1020,6 +1022,7 @@ public class Qwen35TextModelInner: Module {
             hiddenStates = layer(
                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
                 checkpointAfter: checkpointAfter)
+            onLayer?(hiddenStates)
         }
 
         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
@@ -1331,11 +1334,19 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        forward(input, cache: cache, state: state, lastTokenOnly: true)
+        nextTokenLogits(input, cache: cache, state: state, onLayer: nil)
+    }
+
+    package func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)?
+    ) -> LMOutput {
+        forward(input, cache: cache, state: state, lastTokenOnly: true, onLayer: onLayer)
     }
 
     private func forward(
-        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool,
+        onLayer: ((MLXArray) -> Void)? = nil
     ) -> LMOutput {
         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
         let hiddenStates: MLXArray
@@ -1345,9 +1356,10 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
             // verification step run through the compiled segments.
             hiddenStates = model.forward(
                 input.tokens, cache: cache, applyFinalNorm: true,
-                checkpointAfter: state?[mtpCacheCheckpointIndexKey])
+                checkpointAfter: state?[mtpCacheCheckpointIndexKey], onLayer: onLayer)
         } else {
-            hiddenStates = model(input.tokens, cache: cache)
+            hiddenStates = model.forward(
+                input.tokens, cache: cache, applyFinalNorm: true, onLayer: onLayer)
         }
 
         let projection: Module = lmHead ?? model.embedTokens
@@ -1487,6 +1499,13 @@ extension Qwen35TextModel: ModelComponentsProviding {
     }
 }
 
+extension Qwen35TextModel: LayerObservableLanguageModel {
+    package func logits(of tokens: MLXArray, from hiddenStates: MLXArray) -> MLXArray {
+        vocabularyProjection(
+            model.norm(hiddenStates), of: tokens, head: lmHead, embedding: model.embedTokens)
+    }
+}
+
 extension Qwen35TextModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
@@ -1566,6 +1585,19 @@ extension Qwen35Model: LoRAModel {
 extension Qwen35Model: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         Qwen35CheckpointPolicy.components
+    }
+}
+
+extension Qwen35Model: LayerObservableLanguageModel {
+    package func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)?
+    ) -> LMOutput {
+        languageModel.nextTokenLogits(input, cache: cache, state: state, onLayer: onLayer)
+    }
+
+    package func logits(of tokens: MLXArray, from hiddenStates: MLXArray) -> MLXArray {
+        languageModel.logits(of: tokens, from: hiddenStates)
     }
 }
 

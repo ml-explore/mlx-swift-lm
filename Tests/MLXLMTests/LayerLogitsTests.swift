@@ -5,13 +5,17 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXVLM
 import Testing
 
 @Suite(.serialized)
 struct LayerLogitsTests {
 
     enum Architecture: CaseIterable {
-        case llama, qwen3
+        case llama, qwen3, qwen35, qwen35MoE, qwen35Vision
+
+        /// The vision model scores the first token in its own prefill.
+        var unobservedTokens: Int { self == .qwen35Vision ? 1 : 0 }
     }
 
     private static let layerCount = 3
@@ -20,22 +24,55 @@ struct LayerLogitsTests {
     private func makeModel(
         _ architecture: Architecture, layers: Int = layerCount, tied: Bool, bits: Int?
     ) throws -> any LanguageModel {
-        let configuration = Data(
+        // Qwen3.5 alternates linear and full attention, and compiles across layers.
+        let hybrid = """
+            "full_attention_interval": 2, "linear_num_value_heads": 2,
+            "linear_num_key_heads": 1, "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+            """
+        let experts = """
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            """
+        func text(_ type: String, _ extra: String = "") -> String {
             """
             {
+                "model_type": "\(type)", \(extra)
                 "hidden_size": 64, "num_hidden_layers": \(layers), "intermediate_size": 128,
                 "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
                 "rms_norm_eps": 0.00001, "vocab_size": 100, "tie_word_embeddings": \(tied)
             }
-            """.utf8)
-        let decoder = JSONDecoder()
+            """
+        }
+        func decode<T: Decodable>(_ json: String) throws -> T {
+            try JSONDecoder().decode(T.self, from: Data(json.utf8))
+        }
         let model: any LanguageModel =
             switch architecture {
-            case .llama:
-                LlamaModel(try decoder.decode(LlamaConfiguration.self, from: configuration))
-            case .qwen3:
-                Qwen3Model(try decoder.decode(Qwen3Configuration.self, from: configuration))
+            case .llama: LlamaModel(try decode(text("llama")))
+            case .qwen3: Qwen3Model(try decode(text("qwen3")))
+            case .qwen35: Qwen35TextModel(try decode(text("qwen3_5_text", hybrid)))
+            case .qwen35MoE: Qwen35MoEModel(try decode(text("qwen3_5_moe", hybrid + experts)))
+            case .qwen35Vision:
+                Qwen35(
+                    try decode(
+                        """
+                        {
+                            "model_type": "qwen3_5", "vocab_size": 100,
+                            "image_token_id": 90, "video_token_id": 91,
+                            "vision_start_token_id": 92, "vision_end_token_id": 93,
+                            "text_config": \(text("qwen3_5_text", hybrid)),
+                            "vision_config": {
+                                "model_type": "qwen3_5", "depth": 1, "hidden_size": 32,
+                                "intermediate_size": 64, "out_hidden_size": 64, "num_heads": 2,
+                                "patch_size": 16, "spatial_merge_size": 2,
+                                "temporal_patch_size": 2, "num_position_embeddings": 16
+                            }
+                        }
+                        """))
             }
+        // Training turns compiled decoding off.
+        model.train(false)
         if let bits { quantize(model: model, groupSize: 32, bits: bits) }
         return model
     }
@@ -47,7 +84,7 @@ struct LayerLogitsTests {
     ) throws -> any LanguageModel {
         let short = try makeModel(architecture, layers: layers, tied: tied, bits: bits)
         let weights = model.parameters().flattened().filter { key, _ in
-            !(layers ..< Self.layerCount).contains { key.hasPrefix("model.layers.\($0).") }
+            !(layers ..< Self.layerCount).contains { key.contains("model.layers.\($0).") }
         }
         try short.update(parameters: .unflattened(weights), verify: .all)
         return short
@@ -69,54 +106,60 @@ struct LayerLogitsTests {
     func everyLayerMatchesTheModelCutAfterIt(
         _ architecture: Architecture, _ head: (tied: Bool, bits: Int?)
     ) throws {
-        // CPU pins IEEE FP32; see MatmulPrecision.
-        try Device.withDefaultDevice(.cpu) {
-            try withRandomState(MLXRandom.RandomState(seed: 11)) {
-                let model = try makeModel(architecture, tied: head.tied, bits: head.bits)
-                // The penalty changes what is sampled, not the layers.
-                let values = try reported(
-                    model,
-                    .init(
-                        maxTokens: 4, temperature: 0, logProbabilities: 3,
-                        logProbabilityLayers: true, repetitionPenalty: 1.3))
-                #expect(values.count == 4)
+        try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            let model = try makeModel(architecture, tied: head.tied, bits: head.bits)
+            // The penalty changes what is sampled, not the layers.
+            let values = try reported(
+                model,
+                .init(
+                    maxTokens: 4, temperature: 0, logProbabilities: 3,
+                    logProbabilityLayers: true, repetitionPenalty: 1.3))
+            #expect(values.count == 4)
 
-                for layers in 1 ... Self.layerCount {
-                    let short = try truncated(
-                        model, architecture, layers: layers, tied: head.tied, bits: head.bits)
-                    var tokens = Self.prompt
-                    for value in values {
-                        let expected = short(MLXArray(tokens)[.newAxis], cache: nil)[0, -1]
-                            .asArray(Float.self)
-                        for token in [value.chosen] + value.topLogProbabilities {
-                            let logits = try #require(token.layerLogits)
-                            #expect(logits.count == Self.layerCount)
-                            #expect(abs(logits[layers - 1] - expected[token.token]) < 1e-4)
-                        }
-                        tokens.append(value.chosen.token)
+            for layers in 1 ... Self.layerCount {
+                let short = try truncated(
+                    model, architecture, layers: layers, tied: head.tied, bits: head.bits)
+                var tokens = Self.prompt
+                for (index, value) in values.enumerated() {
+                    defer { tokens.append(value.chosen.token) }
+                    guard index >= architecture.unobservedTokens else {
+                        #expect(value.chosen.layerLogits == nil)
+                        continue
+                    }
+                    let input = LMInput.Text(tokens: MLXArray(tokens)[.newAxis])
+                    let expected = short(input, cache: nil, state: nil).logits[0, -1]
+                        .asArray(Float.self)
+                    for token in [value.chosen] + value.topLogProbabilities {
+                        let logits = try #require(token.layerLogits)
+                        #expect(logits.count == Self.layerCount)
+                        #expect(
+                            abs(logits[layers - 1] - expected[token.token])
+                                < MatmulPrecision.splitTolerance)
                     }
                 }
             }
         }
     }
 
-    @Test func layersLeaveTheOtherValuesUnchanged() throws {
-        try Device.withDefaultDevice(.cpu) {
-            try withRandomState(MLXRandom.RandomState(seed: 11)) {
-                let model = try makeModel(.llama, tied: true, bits: 4)
-                var parameters = GenerateParameters(
-                    maxTokens: 8, temperature: 0.8, logProbabilities: 3, seed: 7)
-                let plain = try reported(model, parameters)
-                parameters.logProbabilityLayers = true
-                let layered = try reported(model, parameters)
+    /// Runs in `bfloat16`, where every architecture decodes compiled.
+    @Test(arguments: Architecture.allCases)
+    func layersLeaveTheOtherValuesUnchanged(_ architecture: Architecture) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 11)) {
+            let model = try makeModel(architecture, tied: true, bits: nil)
+            model.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
+            var parameters = GenerateParameters(
+                maxTokens: 8, temperature: 0.8, logProbabilities: 3, seed: 7)
+            let plain = try reported(model, parameters)
+            parameters.logProbabilityLayers = true
+            let layered = try reported(model, parameters)
 
-                #expect(plain.allSatisfy { $0.chosen.layerLogits == nil })
-                #expect(layered.allSatisfy { $0.chosen.layerLogits != nil })
-                #expect(layered.map(\.chosen.token) == plain.map(\.chosen.token))
-                #expect(
-                    layered.map(\.chosen.logProbability) == plain.map(\.chosen.logProbability))
-                #expect(layered.map(\.entropy) == plain.map(\.entropy))
-            }
+            #expect(plain.allSatisfy { $0.chosen.layerLogits == nil })
+            #expect(
+                layered.dropFirst(architecture.unobservedTokens)
+                    .allSatisfy { $0.chosen.layerLogits?.count == Self.layerCount })
+            #expect(layered.map(\.chosen.token) == plain.map(\.chosen.token))
+            #expect(layered.map(\.chosen.logProbability) == plain.map(\.chosen.logProbability))
+            #expect(layered.map(\.entropy) == plain.map(\.entropy))
         }
     }
 
