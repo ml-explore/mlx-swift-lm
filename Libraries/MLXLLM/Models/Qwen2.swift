@@ -21,7 +21,7 @@ class Qwen2Attention: Module {
     @ModuleInfo(key: "v_proj") var wv: Linear
     @ModuleInfo(key: "o_proj") var wo: Linear
 
-    let rope: RoPE
+    let rope: RoPELayer
 
     public init(_ args: Qwen2Configuration) {
         self.args = args
@@ -38,22 +38,9 @@ class Qwen2Attention: Module {
         _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
         _wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
 
-        let ropeScale: Float
-        if let ropeScaling = args.ropeScaling, ropeScaling["type"] == .string("linear"),
-            let factor = ropeScaling["factor"]
-        {
-            if let v = factor.asFloat() {
-                ropeScale = 1 / v
-            } else {
-                fatalError("ropeScaling.factor must be a float")
-            }
-        } else {
-            ropeScale = 1
-        }
-
-        self.rope = RoPE(
-            dimensions: headDim, traditional: args.ropeTraditional, base: args.ropeTheta,
-            scale: ropeScale)
+        self.rope = initializeRope(
+            dims: headDim, base: args.ropeTheta, traditional: args.ropeTraditional,
+            scalingConfig: args.ropeScaling, maxPositionEmbeddings: args.maxPositionEmbeddings)
     }
 
     public func callAsFunction(
@@ -137,30 +124,49 @@ public class Qwen2ModelInner: Module {
 
     fileprivate let layers: [Qwen2TransformerBlock]
     let norm: RMSNorm
+    let pipeline: PipelineStage?
 
-    public init(_ args: Qwen2Configuration) {
+    public init(_ args: Qwen2Configuration, pipeline: PipelineStage? = nil) {
         precondition(args.vocabularySize > 0)
+        if let pipeline {
+            precondition(
+                pipeline.layerCount == args.hiddenLayers,
+                "The stage splits \(pipeline.layerCount) layers; the model has \(args.hiddenLayers)."
+            )
+        }
 
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< args.hiddenLayers)
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
+        self.layers = (0 ..< layerCount)
             .map { _ in
                 Qwen2TransformerBlock(args)
             }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.pipeline = pipeline
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, gather: true)
+    }
+
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
+    ) -> MLXArray {
         var h = embedTokens(inputs)
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
+
+        if communicate, let pipeline { h = pipeline.receive(like: h) }
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
 
-        return norm(h)
+        if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+
+        return gather ? norm(h) : h
     }
 }
 
@@ -178,11 +184,16 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ args: Qwen2Configuration) {
+    public convenience init(_ args: Qwen2Configuration) {
+        self.init(args, pipeline: nil)
+    }
+
+    public init(_ args: Qwen2Configuration, pipeline: PipelineStage?) {
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
         self.configuration = args
         self.vocabularySize = args.vocabularySize
-        self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.model = Qwen2ModelInner(args)
+        self.kvHeads = (0 ..< layerCount).map { _ in args.kvHeads }
+        self.model = Qwen2ModelInner(args, pipeline: pipeline)
 
         if !args.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
@@ -202,7 +213,14 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        .init(
+        if let pipeline = model.pipeline {
+            let hidden = model.forward(input.tokens, cache: cache, gather: false)
+            return .init(
+                logits: pipelineNextTokenLogits(
+                    hidden, pipeline: pipeline, norm: model.norm, head: lmHead,
+                    embedding: model.embedTokens))
+        }
+        return .init(
             logits: nextTokenVocabularyProjection(
                 model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
@@ -231,6 +249,7 @@ public struct Qwen2Configuration: Codable, Sendable {
     var ropeTheta: Float = 1_000_000
     var ropeTraditional: Bool = false
     var ropeScaling: [String: StringOrNumber]? = nil
+    var maxPositionEmbeddings: Int = 32768
     var tieWordEmbeddings = false
 
     enum CodingKeys: String, CodingKey {
@@ -244,6 +263,7 @@ public struct Qwen2Configuration: Codable, Sendable {
         case ropeTheta = "rope_theta"
         case ropeTraditional = "rope_traditional"
         case ropeScaling = "rope_scaling"
+        case maxPositionEmbeddings = "max_position_embeddings"
         case tieWordEmbeddings = "tie_word_embeddings"
     }
 
@@ -275,8 +295,45 @@ public struct Qwen2Configuration: Codable, Sendable {
                 Bool.self, forKey: Qwen2Configuration.CodingKeys.ropeTraditional) ?? false
         self.ropeScaling = try container.decodeIfPresent(
             [String: StringOrNumber].self, forKey: Qwen2Configuration.CodingKeys.ropeScaling)
+        self.maxPositionEmbeddings =
+            try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 32768
         self.tieWordEmbeddings =
             try container.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
+    }
+}
+
+extension Qwen2Configuration: ModelConfigurationValidating {
+    public func validateModelConfiguration() throws {
+        try validateRoPEConfiguration(ropeScaling, context: "Qwen2Configuration.rope_scaling")
+    }
+}
+
+// MARK: - Pipeline
+
+extension Qwen2Model: PipelineParallelModel {
+    public var pipelineStage: PipelineStage? { model.pipeline }
+
+    public func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State? {
+        _ = model.forward(input.tokens, cache: cache, gather: false)
+        return nil
+    }
+
+    public func probeCache(_ input: LMInput.Text, cache: [KVCache]?) {
+        _ = model.forward(input.tokens, cache: cache, gather: false, communicate: false)
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        model.pipeline?.excludedNamespaces(layerNamespace: "model.layers") ?? []
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try model.pipeline?.localLayers(checkpoint, layerNamespace: "model.layers")
+            ?? checkpoint
     }
 }
 

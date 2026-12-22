@@ -6,7 +6,7 @@ import MLXVLM
 
 /// Loads supported decision checkpoints behind one architecture-neutral container.
 ///
-/// The factory reads the checkpoint's `config.json` and picks the matching
+/// The factory reads the checkpoint's configuration and picks the matching
 /// implementation. Callers do not provide prompts, answer tokens, or other model details.
 public final class DecisionModelFactory: Sendable {
     /// Shared factory with the standard MLX model registries.
@@ -81,6 +81,19 @@ public final class DecisionModelFactory: Sendable {
             resolved: resolved, modelID: resolved.name, using: tokenizerLoader)
     }
 
+    /// Whether `directory` holds a decision checkpoint this factory loads.
+    ///
+    /// Reads `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json` to
+    /// select a model. Loading also requires compatible weights and a tokenizer.
+    ///
+    /// - Parameter directory: Directory containing the model configuration.
+    /// - Returns: `false` when the configuration names no supported decision model.
+    /// - Throws: `ModelFactoryError` when `config.json` is missing or malformed, or when a
+    ///   ModernBERT `decision_config.json` is present but malformed.
+    public func supports(_ directory: URL) throws -> Bool {
+        try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
+    }
+
     private func loadContainer(
         resolved: ResolvedModelConfiguration,
         modelID: String,
@@ -88,11 +101,53 @@ public final class DecisionModelFactory: Sendable {
     ) async throws -> DecisionContainer {
         let descriptor = try loadDescriptor(resolved)
         switch descriptor.architecture {
+        case .glide:
+            guard let config = descriptor.glide else {
+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+            }
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try GLiDE(configurationData: $0, config: config) }
         case .d1:
             let (model, tokenizer) = try await loadD1(
                 resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
             return DecisionModelContainer(model: model, tokenizer: tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .oneJev:
+            var resolved = resolved
+            resolved.messageGenerator = nil
+            let factory = VLMModelFactory(
+                typeRegistry: .init(creators: [
+                    "qwen3_5": { data in
+                        let config = try JSONDecoder.json5().decode(
+                            Qwen35Configuration.self, from: data)
+                        return Qwen35(forDecisions: config)
+                    }
+                ]),
+                processorRegistry: VLMProcessorTypeRegistry.shared,
+                modelRegistry: VLMRegistry.shared)
+            // The slot readout only touches a few rows of the 509 MB token table.
+            if resolved.embeddingStorage == .automatic { resolved.embeddingStorage = .backed }
+            let context = try await factory._load(
+                configuration: resolved, tokenizerLoader: tokenizerLoader)
+            guard let base = context.model as? Qwen35,
+                let processor = context.processor as? Qwen3VLProcessor,
+                base.config.textConfiguration.tieWordEmbeddings
+            else {
+                throw DecisionError.unsupportedModel(
+                    "OneJev requires Qwen3.5 with tied embeddings.")
+            }
+            let model = try OneJev(base, processor: processor, tokenizer: context.tokenizer)
+            return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
+                .decisionContainer(modelID: modelID)
+        case .gliner:
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try GLiNER(configurationData: $0) }
+        case .d1Omni:
+            return try await loadDecisionModel(
+                resolved: resolved, modelID: modelID, using: tokenizerLoader
+            ) { try D1Omni(configurationData: $0) }
         case nil:
             throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
         }
@@ -115,12 +170,54 @@ public final class DecisionModelFactory: Sendable {
         return (D1(base, imageSettings: processor.imageSettings), context.tokenizer)
     }
 
+    /// Load a decision model that has no generative counterpart: build it from `config.json`
+    /// with `create`, load its weights and tokenizer, and wrap it.
+    func loadDecisionModel(
+        resolved: ResolvedModelConfiguration,
+        modelID: String,
+        using tokenizerLoader: any TokenizerLoader,
+        create: (Data) throws -> any DecisionModel
+    ) async throws -> DecisionContainer {
+        let modelDirectory = resolved.modelDirectory
+        let configurationURL = modelDirectory.appending(component: "config.json")
+        let configData: Data
+        do {
+            configData = try Data(contentsOf: configurationURL)
+        } catch {
+            throw ModelFactoryError.configurationFileError(
+                configurationURL.lastPathComponent, resolved.name, error)
+        }
+
+        let baseConfig: BaseConfiguration
+        let model: any DecisionModel
+        do {
+            baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
+            model = try create(configData)
+        } catch let error as DecodingError {
+            throw ModelFactoryError.configurationDecodingError(
+                configurationURL.lastPathComponent, resolved.name, error)
+        }
+
+        async let tokenizerTask = tokenizerLoader.load(from: resolved.tokenizerDirectory)
+        try await loadWeights(
+            modelDirectory: modelDirectory, model: model,
+            perLayerQuantization: baseConfig.perLayerQuantization,
+            weightFileSelection: resolved.weightFileSelection,
+            excludedComponents: resolved.excludedComponents,
+            embeddingStorage: resolved.embeddingStorage)
+        let tokenizer = try await tokenizerTask
+        try model.validate(tokenizer: tokenizer)
+        return DecisionModelContainer(model: model, tokenizer: tokenizer)
+            .decisionContainer(modelID: modelID)
+    }
+
     private func loadDescriptor(_ resolved: ResolvedModelConfiguration) throws
         -> DecisionDescriptor
     {
         let url = resolved.modelDirectory.appending(component: "config.json")
+        var descriptor: DecisionDescriptor
         do {
-            return try JSONDecoder.json5().decode(
+            descriptor = try JSONDecoder.json5().decode(
                 DecisionDescriptor.self, from: Data(contentsOf: url))
         } catch let error as DecodingError {
             throw ModelFactoryError.configurationDecodingError(
@@ -129,24 +226,64 @@ public final class DecisionModelFactory: Sendable {
             throw ModelFactoryError.configurationFileError(
                 url.lastPathComponent, resolved.name, error)
         }
+        if descriptor.modelType == "qwen3_5" {
+            struct DecisionConfig: Decodable {
+                let format_id: String
+            }
+            let marker = resolved.modelDirectory.appending(component: "decision_config.json")
+            descriptor.formatID = try? JSONDecoder().decode(
+                DecisionConfig.self, from: Data(contentsOf: marker)
+            ).format_id
+        }
+        if descriptor.modelType == "modernbert" {
+            let sidecar = resolved.modelDirectory.appending(component: "decision_config.json")
+            // Optional: a ModernBERT checkpoint without it is not a GLiDE decision model.
+            if let data = try? Data(contentsOf: sidecar) {
+                do {
+                    descriptor.glide = try JSONDecoder().decode(
+                        GLiDEConfiguration.self, from: data)
+                } catch let error as DecodingError {
+                    throw ModelFactoryError.configurationDecodingError(
+                        sidecar.lastPathComponent, resolved.name, error)
+                }
+            }
+        }
+        return descriptor
     }
 }
 
 enum DecisionArchitecture: Sendable, Equatable {
     /// LiquidAI d1: LFM2-VL weights with an answer-slot readout.
     case d1
+    /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
+    case d1Omni
+    case glide
+    /// OneJev reads answer labels from the tied Qwen3.5 embedding table.
+    case oneJev
+    case gliner
 }
 
-/// The `config.json` fields that select a decision architecture.
+/// The configuration fields that select a decision architecture.
 struct DecisionDescriptor: Decodable, Sendable {
     var modelType: String
     var autoModel: String?
+    var glide: GLiDEConfiguration?
+    var formatID: String?
+    private var supportsGLiNER = false
 
-    /// The architecture to load, as mlx-vlm's `get_model_and_args` routes it.
+    /// The decision architecture to load.
     var architecture: DecisionArchitecture? {
         switch modelType {
         case "lfm2_vl", "lfm2-vl":
             autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
+        case "modernbert":
+            glide?.supported == true ? .glide : nil
+        case "qwen3_5" where formatID == "onejev-slot-v2":
+            .oneJev
+        case "gliner2":
+            supportsGLiNER ? .gliner : nil
+        case "d1_omni":
+            .d1Omni
         default:
             nil
         }
@@ -169,6 +306,9 @@ struct DecisionDescriptor: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decode(String.self, forKey: .modelType)
+        if modelType == "gliner2" {
+            supportsGLiNER = (try? GLiNERConfiguration(from: decoder))?.supported == true
+        }
         // auto_map entries can be lists; only a string AutoModel names a class.
         let autoMap = try? container.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
         autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)

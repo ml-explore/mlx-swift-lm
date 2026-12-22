@@ -137,6 +137,17 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ContextType
 
+    /// Load `configuration` with optional pipeline parallelism.
+    ///
+    /// Factories that support pipeline parallelism override this method. The default
+    /// delegates to ``_load(configuration:tokenizerLoader:)`` when `pipeline` is `nil`
+    /// and throws ``PipelineError/unsupportedModel(_:)`` otherwise.
+    func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader,
+        pipeline: PipelineConfiguration?
+    ) async throws -> ContextType
+
     /// Wrap a ``ContextType`` in a ``ContainerType``.
     ///
     /// The `ContainerType` is a `Sendable` container for managing the model contained
@@ -145,6 +156,18 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
 }
 
 extension GenericModelFactory {
+
+    /// Default fallback for factories that do not implement pipeline parallelism.
+    public func _load(
+        configuration: ResolvedModelConfiguration,
+        tokenizerLoader: any TokenizerLoader,
+        pipeline: PipelineConfiguration?
+    ) async throws -> ContextType {
+        if pipeline != nil {
+            throw PipelineError.unsupportedModel(configuration.name)
+        }
+        return try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+    }
 
     /// Resolve a model identifier, e.g. "mlx-community/Llama-3.2-3B-Instruct-4bit", into
     /// a ``ModelConfiguration``.
@@ -298,11 +321,24 @@ public func resolve(
     useLatest: Bool,
     progressHandler: @Sendable @escaping (Progress) -> Void
 ) async throws -> ResolvedModelConfiguration {
+    try await resolve(
+        configuration: configuration, from: downloader, matching: modelDownloadPatterns,
+        useLatest: useLatest, progressHandler: progressHandler)
+}
+
+/// Resolves `configuration`, downloading only the model files that match `modelPatterns`.
+package func resolve(
+    configuration: ModelConfiguration,
+    from downloader: any Downloader,
+    matching modelPatterns: [String],
+    useLatest: Bool,
+    progressHandler: @Sendable @escaping (Progress) -> Void
+) async throws -> ResolvedModelConfiguration {
     let modelDirectory: URL
     switch configuration.id {
     case .id(let id, let revision):
         let subdirectory = try configuration.normalizedModelSubdirectory
-        let patterns = modelDownloadPatterns.map { pattern in
+        let patterns = modelPatterns.map { pattern in
             subdirectory.map { "\($0)/\(pattern)" } ?? pattern
         }
         let repositoryDirectory = try await downloader.download(

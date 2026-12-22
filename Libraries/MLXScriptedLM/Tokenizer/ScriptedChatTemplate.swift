@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMCommon
 
 /// A chat template for scripted tests.
 ///
@@ -26,6 +27,11 @@ public protocol ScriptedChatTemplate: Sendable {
     /// ``specialTokens``.
     var endOfTurnToken: String? { get }
 
+    /// The format the template renders `tool_calls` in, or `nil` if it has no tool call
+    /// format. A scenario sets the model configuration's `toolCallFormat` from it, so the
+    /// library parses what the template renders.
+    var toolCallFormat: ToolCallFormat? { get }
+
     func render(
         messages: [[String: any Sendable]],
         tools: [[String: any Sendable]]?,
@@ -37,6 +43,7 @@ extension ScriptedChatTemplate {
     public var textMarkers: [String] { [] }
     public var corpus: [String] { [] }
     public var endOfTurnToken: String? { nil }
+    public var toolCallFormat: ToolCallFormat? { nil }
 }
 
 public enum ScriptedTemplateError: Error, Equatable {

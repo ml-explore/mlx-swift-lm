@@ -124,27 +124,48 @@ public class LlamaModelInner: Module {
 
     let layers: [LlamaTransformerBlock]
     let norm: RMSNorm
+    let pipeline: PipelineStage?
 
-    init(_ args: LlamaConfiguration) {
+    init(_ args: LlamaConfiguration, pipeline: PipelineStage? = nil) {
         precondition(args.vocabularySize > 0)
+        if let pipeline {
+            precondition(
+                pipeline.layerCount == args.hiddenLayers,
+                "The stage splits \(pipeline.layerCount) layers; the model has \(args.hiddenLayers)."
+            )
+        }
 
         self._embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
-        self.layers = (0 ..< args.hiddenLayers).map { _ in LlamaTransformerBlock(args) }
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
+        self.layers = (0 ..< layerCount).map { _ in
+            LlamaTransformerBlock(args)
+        }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.pipeline = pipeline
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, gather: true)
+    }
+
+    func forward(
+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
+    ) -> MLXArray {
         var h = embedTokens(inputs)
 
         let mask = createAttentionMask(h: h, cache: cache?.first)
+
+        if communicate, let pipeline { h = pipeline.receive(like: h) }
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
 
-        return norm(h)
+        if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+
+        return gather ? norm(h) : h
     }
 }
 
@@ -164,10 +185,15 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ args: LlamaConfiguration) {
+    public convenience init(_ args: LlamaConfiguration) {
+        self.init(args, pipeline: nil)
+    }
+
+    public init(_ args: LlamaConfiguration, pipeline: PipelineStage?) {
+        let layerCount = pipeline?.layers.count ?? args.hiddenLayers
         self.vocabularySize = args.vocabularySize
-        self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.model = LlamaModelInner(args)
+        self.kvHeads = (0 ..< layerCount).map { _ in args.kvHeads }
+        self.model = LlamaModelInner(args, pipeline: pipeline)
         self.configuration = args
         if !args.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
@@ -186,7 +212,14 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        .init(
+        if let pipeline = model.pipeline {
+            let hidden = model.forward(input.tokens, cache: cache, gather: false)
+            return .init(
+                logits: pipelineNextTokenLogits(
+                    hidden, pipeline: pipeline, norm: model.norm, head: lmHead,
+                    embedding: model.embedTokens))
+        }
+        return .init(
             logits: nextTokenVocabularyProjection(
                 model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
@@ -327,9 +360,7 @@ public struct LlamaConfiguration: Codable, Sendable {
 
         if let ropeScaling {
             if ropeScaling["factor"] == nil {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription: "rope_scaling must contain 'factor'")
+                throw ModelFactoryError.invalidConfiguration("rope_scaling must contain 'factor'")
             }
             if let ropeType = ropeScaling["type"] ?? ropeScaling["rope_type"] {
                 if case .string = ropeType {
@@ -338,19 +369,45 @@ public struct LlamaConfiguration: Codable, Sendable {
                         StringOrNumber.string("llama3"),
                     ]
                     if !options.contains(ropeType) {
-                        throw DecodingError.dataCorruptedError(
-                            forKey: .ropeScaling, in: container,
-                            debugDescription:
-                                "rope_scaling 'type' currently only supports 'linear', 'dynamic', or 'llama3'"
+                        throw ModelFactoryError.invalidConfiguration(
+                            "rope_scaling 'type' currently only supports 'linear', 'dynamic', or 'llama3'"
                         )
                     }
                 }
             } else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .ropeScaling, in: container,
-                    debugDescription: "rope_scaling must contain either 'type' or 'rope_type'")
+                throw ModelFactoryError.invalidConfiguration(
+                    "rope_scaling must contain either 'type' or 'rope_type'")
             }
         }
+    }
+}
+
+// MARK: - Pipeline
+
+extension LlamaModel: PipelineParallelModel {
+    public var pipelineStage: PipelineStage? { model.pipeline }
+
+    public func prefillStep(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput.State? {
+        _ = model.forward(input.tokens, cache: cache, gather: false)
+        return nil
+    }
+
+    public func probeCache(_ input: LMInput.Text, cache: [KVCache]?) {
+        _ = model.forward(input.tokens, cache: cache, gather: false, communicate: false)
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        model.pipeline?.excludedNamespaces(layerNamespace: "model.layers") ?? []
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return try model.pipeline?.localLayers(checkpoint, layerNamespace: "model.layers")
+            ?? checkpoint
     }
 }
 

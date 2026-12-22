@@ -39,6 +39,31 @@ extension ModelLoadingSuite.ToolCallIntegrationTests {
         try await ToolCallTests.glm4EndToEndGeneration(container: container)
     }
 
+    // MARK: - LFM3
+
+    // LFM3 writes the same XML calls as Nemotron, so it reuses those checks.
+    @Test func lfm3FormatAutoDetection() async throws {
+        let container = try await models.llmContainer(for: .init(id: IntegrationTestModelIDs.lfm3))
+        try await ToolCallTests.nemotronFormatAutoDetection(container: container)
+    }
+
+    @Test func lfm3EndToEnd() async throws {
+        let container = try await models.llmContainer(for: .init(id: IntegrationTestModelIDs.lfm3))
+        try await ToolCallTests.nemotronEndToEndGeneration(container: container)
+    }
+
+    // Thinking is on by default, and a tool call can end the thought.
+    @Test func lfm3EndToEndWithThinking() async throws {
+        let container = try await models.llmContainer(for: .init(id: IntegrationTestModelIDs.lfm3))
+        try await ToolCallTests.nemotronEndToEndGeneration(
+            container: container, enableThinking: true)
+    }
+
+    @Test func lfm3MultiTool() async throws {
+        let container = try await models.llmContainer(for: .init(id: IntegrationTestModelIDs.lfm3))
+        try await ToolCallTests.nemotronMultiToolGeneration(container: container)
+    }
+
     // MARK: - Mistral3
 
     @Test func mistral3FormatAutoDetection() async throws {
