@@ -274,16 +274,35 @@ final class Qwen4ExpTests: XCTestCase {
 
     // MARK: - Checkpoint layouts
 
+    private func quantizedReferenceModel(bits: Int = 4) throws -> Qwen4ExpModel {
+        let model = try referenceModel()
+        quantize(model: model) { path, module in
+            guard module is Quantizable,
+                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" }),
+                weight.1.dim(-1) % 32 == 0
+            else { return nil }
+            return (32, path.contains(".ngram_embedding.") ? 4 : bits, .affine)
+        }
+        return model
+    }
+
+    /// The n-gram shards use four bits even in an eight-bit checkpoint.
+    private func mixedPrecisionSettings(_ checkpoint: [String: MLXArray])
+        -> BaseConfiguration.PerLayerQuantization
+    {
+        var overrides = [String: BaseConfiguration.QuantizationOption]()
+        for key in checkpoint.keys
+        where key.contains(".ngram_embedding.") && key.hasSuffix(".scales") {
+            overrides[String(key.dropLast(".scales".count))] = .quantize(
+                .init(groupSize: 32, bits: 4))
+        }
+        return .init(quantization: .init(groupSize: 32, bits: 8), perLayerQuantization: overrides)
+    }
+
     /// The layouts of mlx-lm's test: a split block inject, n-gram row shards, and norms
     /// as `w` for HF and mlx-vlm.
     func testSanitizeLoadsEveryQuantizedCheckpointLayout() throws {
-        let model = try referenceModel()
-        quantize(model: model, groupSize: 32, bits: 4) { _, module in
-            guard module is Quantizable,
-                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
-            else { return false }
-            return weight.1.dim(-1) % 32 == 0
-        }
+        let model = try quantizedReferenceModel()
         let weights = flattened(model)
         XCTAssertNotNil(weights["model.layers.0.ple.ple_embedding.ngram_embedding.0.scales"])
         assertSame(try model.sanitize(weights: weights), weights, "already sanitized")
@@ -308,7 +327,8 @@ final class Qwen4ExpTests: XCTestCase {
     /// `weights` of a quantized model as a checkpoint stores them: under `prefix`, with
     /// unfolded norms when `raw`, the block inject split out, and n-gram row shards.
     private func checkpointLayout(
-        _ weights: [String: MLXArray], lowrank: Int, prefix: String, raw: Bool, shard: String
+        _ weights: [String: MLXArray], lowrank: Int, prefix: String, raw: Bool, shard: String,
+        shardCount: Int = 4
     ) throws -> [String: MLXArray] {
         var checkpoint = [String: MLXArray]()
         for (key, value) in weights {
@@ -343,7 +363,7 @@ final class Qwen4ExpTests: XCTestCase {
                     table,
                     MLXArray.zeros([rows - table.dim(0), table.dim(1)], dtype: table.dtype),
                 ])
-                for (i, part) in padded.split(parts: 4).enumerated() {
+                for (i, part) in padded.split(parts: shardCount).enumerated() {
                     checkpoint["\(tables)\(shard)\(i).\(name)"] = part
                 }
             }
@@ -351,30 +371,98 @@ final class Qwen4ExpTests: XCTestCase {
         return checkpoint
     }
 
+    #if canImport(Darwin)
+    func testBackedNGramShardsMapUnalignedParametersAndMatchResident() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let model = try quantizedReferenceModel(bits: 8)
+        let prefix = "model.language_model."
+        var checkpoint = try checkpointLayout(
+            flattened(model), lowrank: model.configuration.hcLowrank, prefix: prefix, raw: true,
+            shard: "shard_", shardCount: 8)
+        for layer in [0, 1] {
+            let path = "\(prefix)layers.\(layer).ple.ple_embedding.ngram_embedding."
+            checkpoint[path + "weight_scale"] = MLXArray([Float(layer == 0 ? 1 : 0.75)])
+        }
+
+        // A float32 unit scale still promotes the first layer's bfloat16 parameters.
+        for key in checkpoint.keys
+        where key.contains(".layers.0.") && key.contains(".shard_")
+            && (key.hasSuffix(".scales") || key.hasSuffix(".biases"))
+        {
+            checkpoint[key] = checkpoint[key]?.asType(.bfloat16)
+        }
+
+        // Put all the shard tensors at odd byte offsets, in a separate file.
+        let shards = checkpoint.filter { $0.key.contains(".shard_") }
+        let url = directory.appendingPathComponent("model-1.safetensors")
+        try save(arrays: shards, url: url)
+        try alignCheckpoint(url, offset: 1)
+        try save(
+            arrays: checkpoint.filter { shards[$0.key] == nil },
+            url: directory.appendingPathComponent("model-2.safetensors"))
+
+        let resident = Qwen4ExpModel(try configuration())
+        let backed = Qwen4ExpModel(try configuration())
+        let storage = try XCTUnwrap(
+            CheckpointTensorStorage(model: backed, policy: .backed, urls: [url]))
+        let unread = try loadModelCheckpoint(urls: [url], leavesUnread: storage.isCandidate)
+        for value in unread.weights.values {
+            XCTAssertThrowsError(try withError { Memory.bufferSize([value]) })
+        }
+
+        let settings = mixedPrecisionSettings(checkpoint)
+        try loadWeights(
+            modelDirectory: directory, model: resident, perLayerQuantization: settings,
+            embeddingStorage: .resident)
+        try loadWeights(
+            modelDirectory: directory, model: backed, perLayerQuantization: settings,
+            embeddingStorage: .backed)
+        let mapped = backed.modules().compactMap { $0 as? FileBackedEmbeddingShard }
+        XCTAssertEqual(mapped.count, 16)
+        XCTAssertTrue(resident.modules().allSatisfy { !($0 is FileBackedEmbeddingShard) })
+        let arrays = mapped.flatMap { [$0.weight, $0.scales, $0.biases] }
+        for array in arrays {
+            let offset = array.asData(access: .noCopy).data.withUnsafeBytes {
+                Int(bitPattern: $0.baseAddress) % 2
+            }
+            XCTAssertEqual(offset, 1)
+        }
+        XCTAssertGreaterThanOrEqual(try backed.memory().backed, Memory.bufferSize(arrays))
+        try FileManager.default.removeItem(at: url)
+
+        // The CPU copy clamps out-of-range rows before indexing a mapping.
+        let shard = try XCTUnwrap(mapped.first)
+        let lastRow = Int64(shard.weight.dim(0) - 1)
+        let clamped = FileBackedEmbeddingShard.lookup(
+            MLXArray([Int64.min, Int64.max]), in: [shard], scale: nil)
+        let edges = FileBackedEmbeddingShard.lookup(
+            MLXArray([0, lastRow]), in: [shard], scale: nil)
+        XCTAssertTrue(arrayEqual(clamped, edges).item(Bool.self))
+
+        let residentCache = try resident.newCache(parameters: nil)
+        let backedCache = try backed.newCache(parameters: nil)
+        let last = referenceTokens.dim(1) - 1
+        for input in [referenceTokens[0..., ..<last], referenceTokens[0..., last...]] {
+            let expected = resident(input, cache: residentCache)
+            let actual = backed(input, cache: backedCache)
+            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+    #endif
+
     /// The loader picks each layer's precision by its model path, so the per-layer
     /// settings must follow the merged block inject and the split n-gram shards.
     func testPerLayerQuantizationFollowsMergedAndSplitLayers() throws {
-        let model = try referenceModel()
-        let tables = BaseConfiguration.Quantization(groupSize: 32, bits: 4)
-        let rest = BaseConfiguration.Quantization(groupSize: 32, bits: 8)
-        quantize(model: model) { path, module in
-            guard module is Quantizable,
-                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" }),
-                weight.1.dim(-1) % 32 == 0
-            else { return nil }
-            return (path.contains(".ngram_embedding.") ? tables : rest).asTuple
-        }
+        let model = try quantizedReferenceModel(bits: 8)
         let weights = flattened(model)
         let checkpoint = try checkpointLayout(
             weights, lowrank: model.configuration.hcLowrank, prefix: "language_model.model.",
             raw: true, shard: "shards.")
-        var overrides = [String: BaseConfiguration.QuantizationOption]()
-        for key in checkpoint.keys
-        where key.contains(".ngram_embedding.shards.") && key.hasSuffix(".scales") {
-            overrides[String(key.dropLast(".scales".count))] = .quantize(tables)
-        }
-        let settings = BaseConfiguration.PerLayerQuantization(
-            quantization: rest, perLayerQuantization: overrides)
+        let settings = mixedPrecisionSettings(checkpoint)
 
         let loaded = Qwen4ExpModel(try configuration())
         try applyCheckpoint(
@@ -433,9 +521,9 @@ final class Qwen4ExpTests: XCTestCase {
             }
             expected[name] = stacked(experts)
         }
-        let scale = MLXArray([Float(0.5)])
         for (name, value) in expected
         where name.contains(".ngram_embedding.") && name.hasSuffix(".weight") {
+            let scale = MLXArray([Float(name.contains(".layers.0.") ? 1 : 0.5)])
             let stored = toFP8(value / scale)
             checkpoint[name] = stored
             expected[name] = fromFP8(stored, dtype: .float32) * scale
@@ -492,16 +580,21 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertNoThrow(try configuration { $0["num_experts_per_tok"] = $0["num_experts"] })
     }
 
+    func testUnitNGramScalePreservesTypePromotion() throws {
+        let model = try referenceModel()
+        let prefix = "model.layers.0.ple.ple_embedding.ngram_embedding."
+        let key = prefix + "0.scales"
+        let scales = MLXArray.ones([2, 1], dtype: .bfloat16)
+        let weights = try model.sanitize(weights: [
+            key: scales, prefix + "weight_scale": MLXArray([Float(1)]),
+        ])
+        XCTAssertEqual(weights[key]?.dtype, .float32)
+    }
+
     /// The shared n-gram scale of an oQ checkpoint scales the quantized tables' scales and
     /// biases.
     func testSharedNGramScaleScalesQuantizedTables() throws {
-        let model = try referenceModel()
-        quantize(model: model, groupSize: 32, bits: 4) { _, module in
-            guard module is Quantizable,
-                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
-            else { return false }
-            return weight.1.dim(-1) % 32 == 0
-        }
+        let model = try quantizedReferenceModel()
         let weights = flattened(model)
         var checkpoint = try checkpointLayout(
             weights, lowrank: model.configuration.hcLowrank, prefix: "language_model.model.",
