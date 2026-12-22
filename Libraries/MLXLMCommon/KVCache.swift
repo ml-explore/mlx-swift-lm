@@ -2663,7 +2663,7 @@ struct KVCacheError: Error, LocalizedError {
 /// Qwen2.5-VL, Qwen3-VL, and GLM-OCR isolate each image and are unaffected.
 ///
 /// A snapshot can also carry the tokens its cache represents. Attached with
-/// ``ChatSession/attachCache(_:)`` to a session that holds the transcript, they let the
+/// ``ChatSession/PromptCache/attach(_:)`` to a session that holds the transcript, they let the
 /// session re-render the conversation and reuse the cache up to the first token that differs.
 ///
 /// The cache instances are mutable reference types. Transfer a snapshot to one session or copy the

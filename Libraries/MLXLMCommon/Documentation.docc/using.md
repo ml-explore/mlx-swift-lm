@@ -287,24 +287,38 @@ the conversation resumes. Between the two, the cache can live on disk, even acro
 launches:
 
 ```swift
-if let promptCache = await session.detachCache() {
+if let promptCache = await session.cache.detach() {
     try savePromptCache(url: fileURL, snapshot: promptCache)
 }
 
-try await session.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+try await session.cache.attach(try loadPromptCacheSnapshot(url: fileURL))
 ```
 
 A new conversation shares only the instructions and the tools with the others.
-``ChatSession/preambleCache()`` copies the cache as it stood after them, so a new
+``ChatSession/PromptCache/preamble()`` copies the cache as it stood after them, so a new
 session, also in a later launch, prefills only its messages:
 
 ```swift
-if let preamble = await session.preambleCache() {
+if let preamble = await session.cache.preamble() {
     try savePromptCache(url: preambleURL, snapshot: preamble)
 }
 
 let next = ChatSession(model, instructions: instructions, tools: tools)
-try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+try await next.cache.attach(try loadPromptCacheSnapshot(url: preambleURL))
+```
+
+``ChatSession/PromptCache/turn()`` copies the cache as it stood before the reply to the last
+user message. Every later prompt of the conversation starts there, so a session that holds the
+conversation resumes from the copy even when its cache cannot trim, as a rotated sliding window
+or a recurrent layer:
+
+```swift
+if let turn = await session.cache.turn() {
+    try savePromptCache(url: conversationURL, snapshot: turn)
+}
+
+let resumed = ChatSession(model, instructions: instructions, history: history)
+try await resumed.cache.attach(try loadPromptCacheSnapshot(url: conversationURL))
 ```
 
 Evict cached on-demand components through their model container:

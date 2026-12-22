@@ -454,7 +454,7 @@ final class HarmonyChatSessionRoundTripTests: XCTestCase {
 
         for try await _ in session.streamDetails(to: "Weather in Paris?") {}
         model.beginPass()
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
 
         let call = ToolCall(
             function: .init(name: "get_weather", arguments: ["city": .string("Rome")]), id: "rome")
@@ -463,7 +463,7 @@ final class HarmonyChatSessionRoundTripTests: XCTestCase {
             history: [.user("Weather in Rome?"), .assistant("", toolCalls: [call])],
             generateParameters: parameters,
             tools: [Self.weatherTool])
-        try await resumed.attachCache(try XCTUnwrap(promptCache))
+        try await resumed.cache.attach(try XCTUnwrap(promptCache))
         let reply = try await resumed.respond(to: [
             .tool(#"{"forecast":"rain"}"#, id: "rome", name: "get_weather")
         ])

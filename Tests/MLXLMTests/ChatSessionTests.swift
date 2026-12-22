@@ -3372,7 +3372,7 @@ public class ChatSessionTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("safetensors")
         do {
-            try await session.saveCache(to: url)
+            try await session.cache.save(to: url)
             XCTFail("expected ChatSessionError.noCacheAvailable")
         } catch ChatSessionError.noCacheAvailable {
             // expected
@@ -3387,7 +3387,7 @@ public class ChatSessionTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("safetensors")
-        try await initial.saveCache(to: url)
+        try await initial.cache.save(to: url)
 
         let promptCache = try loadPromptCacheSnapshot(url: url)
         let restored = ChatSession(
@@ -3413,7 +3413,7 @@ public class ChatSessionTests: XCTestCase {
             .appendingPathExtension("safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
 
-        try await session.saveCache(to: url)
+        try await session.cache.save(to: url)
         let restored = try loadPromptCacheSnapshot(url: url)
         let restoredState = try XCTUnwrap(restored.state?[stateKey])
 
@@ -3499,7 +3499,7 @@ public class ChatSessionTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
-        try await session.saveCache(to: url)
+        try await session.cache.save(to: url)
 
         let restored = try loadPromptCacheSnapshot(url: url)
         XCTAssertNotNil(
@@ -3518,7 +3518,7 @@ public class ChatSessionTests: XCTestCase {
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension("safetensors")
             defer { try? FileManager.default.removeItem(at: url) }
-            try await session.saveCache(to: url)
+            try await session.cache.save(to: url)
             return try loadPromptCacheSnapshot(url: url)
                 .state?[DecodeStateAdvancingModel.stepKey]?.item(Int32.self)
         }
@@ -3541,7 +3541,7 @@ public class ChatSessionTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("safetensors")
         defer { try? FileManager.default.removeItem(at: url) }
-        try await session.saveCache(to: url)
+        try await session.cache.save(to: url)
 
         let snapshot = try loadPromptCacheSnapshot(url: url)
         XCTAssertNotNil(
@@ -3768,7 +3768,7 @@ public class ChatSessionTests: XCTestCase {
         let session = ChatSession(
             model(), history: [.user("first")], generateParameters: generationParameters)
 
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
 
         XCTAssertNil(promptCache)
     }
@@ -3782,13 +3782,13 @@ public class ChatSessionTests: XCTestCase {
         let firstRenderedLength = await lengthIterator.next()
         let firstPromptLength = try XCTUnwrap(firstRenderedLength)
 
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
         let detached = try XCTUnwrap(promptCache)
         let status = try await session.cacheStatus()
         XCTAssertEqual(detached.tokens?.count, firstPromptLength + 3)
         XCTAssertEqual(status.phase, .planned)
 
-        try await session.attachCache(detached)
+        try await session.cache.attach(detached)
         let reply = try await collectGeneration(session.streamDetails(to: "second"))
 
         XCTAssertEqual(reply.info.cachedPromptTokenCount, firstPromptLength + 3)
@@ -3803,7 +3803,7 @@ public class ChatSessionTests: XCTestCase {
         let firstRenderedLength = await lengthIterator.next()
         let firstPromptLength = try XCTUnwrap(firstRenderedLength)
 
-        _ = await session.detachCache()
+        _ = await session.cache.detach()
         let reply = try await collectGeneration(session.streamDetails(to: "second"))
         let secondRenderedLength = await lengthIterator.next()
         let secondPromptLength = try XCTUnwrap(secondRenderedLength)
@@ -3828,7 +3828,7 @@ public class ChatSessionTests: XCTestCase {
         let firstPromptLength = try XCTUnwrap(firstRenderedLength)
 
         // An application writes an idle conversation's cache away from the session's owner.
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
         try await Task.detached {
             try savePromptCache(url: url, snapshot: try XCTUnwrap(promptCache))
         }.value
@@ -3836,7 +3836,7 @@ public class ChatSessionTests: XCTestCase {
         let resumed = ChatSession(
             context, history: [.user("first"), .assistant(answer)],
             generateParameters: GenerateParameters(maxTokens: 3))
-        try await resumed.attachCache(try loadPromptCacheSnapshot(url: url))
+        try await resumed.cache.attach(try loadPromptCacheSnapshot(url: url))
         let reply = try await collectGeneration(resumed.streamDetails(to: "second"))
         let secondRenderedLength = await lengthIterator.next()
         let secondPromptLength = try XCTUnwrap(secondRenderedLength)
@@ -3857,10 +3857,10 @@ public class ChatSessionTests: XCTestCase {
         _ = try await session.respond(to: "first")
         let firstRenderedLength = await lengthIterator.next()
         let firstPromptLength = try XCTUnwrap(firstRenderedLength)
-        try await session.saveCache(to: url)
+        try await session.cache.save(to: url)
 
         let restored = try loadPromptCacheSnapshot(url: url)
-        let detached = await session.detachCache()
+        let detached = await session.cache.detach()
         XCTAssertEqual(restored.tokens?.count, firstPromptLength + 3)
         XCTAssertEqual(restored.tokens, detached?.tokens)
     }
@@ -3869,20 +3869,20 @@ public class ChatSessionTests: XCTestCase {
         let (context, _) = prefixPreservingModel()
         let session = ChatSession(context, generateParameters: GenerateParameters(maxTokens: 3))
         _ = try await session.respond(to: "first")
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
         let detached = try XCTUnwrap(promptCache)
         let fragment = PromptCacheSnapshot(cache: detached.cache, state: detached.state)
 
         // The session kept its transcript, which a cache without tokens cannot be matched to.
         do {
-            try await session.attachCache(fragment)
+            try await session.cache.attach(fragment)
             XCTFail("expected a prompt cache without tokens to be rejected")
         } catch is KVCacheError {
             // expected
         }
 
         let fresh = ChatSession(context, generateParameters: GenerateParameters(maxTokens: 3))
-        try await fresh.attachCache(fragment)
+        try await fresh.cache.attach(fragment)
         let reply = try await collectGeneration(fresh.streamDetails(to: "second"))
         let status = try await fresh.cacheStatus()
 
@@ -3896,12 +3896,12 @@ public class ChatSessionTests: XCTestCase {
         let (context, _) = prefixPreservingModel()
         let session = ChatSession(context, generateParameters: GenerateParameters(maxTokens: 3))
         _ = try await session.respond(to: "first")
-        let promptCache = await session.detachCache()
+        let promptCache = await session.cache.detach()
         let detached = try XCTUnwrap(promptCache)
         let tokens = try XCTUnwrap(detached.tokens)
 
         do {
-            try await session.attachCache(
+            try await session.cache.attach(
                 PromptCacheSnapshot(
                     cache: detached.cache, state: detached.state,
                     tokens: Array(tokens.dropLast())))
@@ -3922,8 +3922,8 @@ public class ChatSessionTests: XCTestCase {
         _ = try await session.respond(
             to: "inspect this",
             image: .array(MLXArray([Float(0)])))
-        let promptCache = await session.detachCache()
-        try await session.attachCache(try XCTUnwrap(promptCache))
+        let promptCache = await session.cache.detach()
+        try await session.cache.attach(try XCTUnwrap(promptCache))
         let reply = try await collectGeneration(session.streamDetails(to: "describe it"))
 
         // Equal tokens cannot prove the cache holds this image rather than another.
