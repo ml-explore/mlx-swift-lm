@@ -1752,10 +1752,18 @@ public final class ChatSession {
                             let memoryPolicy = speculativeDecoding.memoryPolicy,
                             let draftModelBytes = speculativeDecoding.estimatedDraftModelBytes
                         {
-                            speculativeMemoryEvaluation = memoryPolicy.evaluate(
-                                mainModelBytes:
-                                    SpeculativeDecodingMemoryPolicy.modelWeightBytes(model),
-                                draftModelBytes: draftModelBytes)
+                            let mainModelBytes =
+                                SpeculativeDecodingMemoryPolicy.modelWeightBytes(model)
+                            // A loaded draft model already counts against the available memory.
+                            let isDraftModelLoaded = await loadedDraftModel.read { $0 != nil }
+                            speculativeMemoryEvaluation =
+                                isDraftModelLoaded
+                                ? memoryPolicy.evaluate(
+                                    mainModelBytes: mainModelBytes,
+                                    draftModelBytes: draftModelBytes)
+                                : memoryPolicy.evaluateBeforeLoadingDraftModel(
+                                    mainModelBytes: mainModelBytes,
+                                    draftModelBytes: draftModelBytes)
                         } else {
                             speculativeMemoryEvaluation = nil
                         }

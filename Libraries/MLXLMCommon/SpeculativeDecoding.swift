@@ -156,13 +156,19 @@ public struct SpeculativeDecodingMemoryEvaluation: Sendable, Equatable {
     /// Memory budget used for the decision. `nil` means no budget was available.
     public let limitBytes: Int?
 
+    /// Memory the process could still use before loading the draft model. `nil` means it was not
+    /// checked or is unknown.
+    public let availableBytes: Int?
+
     /// Action selected by the policy.
     public let action: SpeculativeDecodingMemoryAction
 
     /// Whether speculative decoding is within the available budget.
     public var isWithinBudget: Bool {
-        guard let limitBytes else { return true }
-        return estimatedBytes <= limitBytes
+        if let limitBytes, estimatedBytes > limitBytes { return false }
+        // The main model is already resident, so only the new bytes have to fit.
+        if let availableBytes, draftModelBytes + additionalBytes > availableBytes { return false }
+        return true
     }
 
     /// Whether speculative decoding should be used.
@@ -182,6 +188,9 @@ public struct SpeculativeDecodingMemoryPolicy: Sendable, Hashable {
     /// Action to take when the estimate exceeds the budget.
     public let action: SpeculativeDecodingMemoryAction
 
+    /// Whether to also check the memory left to the process before loading a draft model.
+    private var checksAvailableMemory = false
+
     public init(
         limitBytes: Int? = nil,
         additionalBytes: Int = 0,
@@ -193,8 +202,14 @@ public struct SpeculativeDecodingMemoryPolicy: Sendable, Hashable {
     }
 
     /// Default policy using `GPU.maxRecommendedWorkingSetBytes()` when available.
+    ///
+    /// On iOS, tvOS and visionOS the system can terminate an app below that size. There,
+    /// ``ChatSession`` also checks that a draft model given by `draftModelBytes` fits in the
+    /// memory left to the process before loading it.
     public static var recommendedWorkingSet: Self {
-        Self(limitBytes: defaultSpeculativeDecodingMemoryLimit())
+        var policy = Self(limitBytes: defaultSpeculativeDecodingMemoryLimit())
+        policy.checksAvailableMemory = true
+        return policy
     }
 
     /// Evaluate explicit byte estimates. This is useful before loading a draft model.
@@ -207,6 +222,26 @@ public struct SpeculativeDecodingMemoryPolicy: Sendable, Hashable {
             draftModelBytes: max(0, draftModelBytes),
             additionalBytes: additionalBytes,
             limitBytes: limitBytes,
+            availableBytes: nil,
+            action: action
+        )
+    }
+
+    /// Evaluates a draft model that is not loaded yet, beside a main model that is.
+    func evaluateBeforeLoadingDraftModel(
+        mainModelBytes: Int,
+        draftModelBytes: Int
+    ) -> SpeculativeDecodingMemoryEvaluation {
+        let evaluation = evaluate(
+            mainModelBytes: mainModelBytes, draftModelBytes: draftModelBytes)
+        guard checksAvailableMemory, evaluation.isWithinBudget else { return evaluation }
+        return SpeculativeDecodingMemoryEvaluation(
+            mainModelBytes: evaluation.mainModelBytes,
+            draftModelBytes: evaluation.draftModelBytes,
+            additionalBytes: additionalBytes,
+            limitBytes: limitBytes,
+            availableBytes: ProcessMemory.current.availableBytes(
+                fitting: evaluation.draftModelBytes + additionalBytes),
             action: action
         )
     }
