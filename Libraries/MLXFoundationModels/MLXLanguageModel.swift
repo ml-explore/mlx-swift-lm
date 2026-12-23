@@ -186,6 +186,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     }
 
     /// Gets a constraint over a cached compiled grammar (compiling it on first use).
+    ///
+    /// - Throws: `GrammarError.invalidJSONSchema` for an invalid JSON schema, or
+    ///   `GrammarError.constraintCompilationFailed` if compiling the grammar or
+    ///   creating a matcher fails.
     static func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -241,6 +245,19 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// never asked for an eviction.
     public static func evictAll() async {
         await cache.evictAll()
+    }
+
+    /// Sets how many compiled grammars the shared cache keeps, across all models.
+    ///
+    /// Defaults to 8. Each cached grammar holds memory that grows with the
+    /// model's vocabulary and the grammar's size. Measure in your app, and lower
+    /// the limit (or pass 0) if memory is tight. Lowering the limit drops the
+    /// least recently used grammars immediately.
+    ///
+    /// - Precondition: `count >= 0`.
+    public static func setMaxConstraintTemplates(_ count: Int) async {
+        precondition(count >= 0, "maxConstraintTemplates must be >= 0, got \(count)")
+        await cache.setMaxConstraintTemplates(count)
     }
 
     /// Drops this model from the shared cache, freeing the GPU memory held by its
@@ -441,9 +458,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         // single contiguous, serialized block.
         //
         // We deliberately do NOT pre-build a constraint template here:
-        // makeConstraint is keyed on modelID:kind:source, where `source` is the
-        // per-request schema/tool grammar that prewarm doesn't possess — a
-        // pre-built constraint would land under a key no real respond() reads.
+        // makeConstraint is keyed on modelID:kind:fastForward:source, where
+        // `source` is the per-request schema/tool grammar that prewarm doesn't
+        // possess — a pre-built constraint would land under a key no real
+        // respond() reads.
         let tokenizer = await container.tokenizer
         _ = try await Self.makeGrammarTokenizer(
             modelID: modelID, tokenizer: tokenizer)

@@ -191,8 +191,10 @@ public enum LoRATrain {
         let model = model as! any LLMModel
         let logits = model(inputs, cache: nil).asType(.float32)
 
-        // mask padding tokens
-        let lengthMask = MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< lengths[0..., .newAxis]
+        // A sample of n tokens has n - 1 targets: mask the padding, and the token that follows the
+        // last one.
+        let lengthMask =
+            MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< (lengths - 1)[0..., .newAxis]
 
         // calculate the loss
         let ntoks = lengthMask.sum()
@@ -334,6 +336,10 @@ public enum LoRATrain {
         loss: @escaping LoraLossFunction = loss, tokenizer: Tokenizer, parameters: Parameters,
         progress: (Progress) -> ProgressDisposition
     ) throws {
+        if (model as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "LoRA training is not supported on a pipeline-parallel model.")
+        }
         // def train(model, train_set, val_set, optimizer, loss, tokenizer, args)
 
         guard parameters.completedIterations < parameters.iterations else { return }

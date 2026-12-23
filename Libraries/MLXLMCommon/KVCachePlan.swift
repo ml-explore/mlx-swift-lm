@@ -443,6 +443,12 @@ package final class KVCacheStorage {
         }
     }
 
+    /// Whether every leaf cache supports taking and restoring a checkpoint.
+    package var supportsCheckpoint: Bool {
+        !KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .contains { $0.checkpointStrategy == .unsupported }
+    }
+
     /// Whether a supported leaf needs more than a trim to recover an arbitrary prefix.
     package var needsCheckpoint: Bool {
         let strategies = KVCacheTree.leaves(in: cache, includingAuxiliary: true)
@@ -458,11 +464,17 @@ package final class KVCacheStorage {
             .contains { $0.checkpointStrategy == .copy }
     }
 
+    /// Whether ``checkpoint()`` can save every leaf.
+    package var canCheckpoint: Bool {
+        KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .allSatisfy { $0.checkpointStrategy != .unsupported }
+    }
+
     /// Copies only bounded state, including within composite caches. Unknown leaves refuse.
     package func checkpoint() -> Checkpoint? {
         precondition(!roundIsOpen, "cannot checkpoint while a staged round is open")
+        guard canCheckpoint else { return nil }
         let leaves = KVCacheTree.leaves(in: cache, includingAuxiliary: true)
-        guard leaves.allSatisfy({ $0.checkpointStrategy != .unsupported }) else { return nil }
         let saved = leaves.map { leaf -> Checkpoint.Leaf in
             let recovery: Checkpoint.Recovery
             switch leaf.checkpointStrategy {
@@ -512,6 +524,11 @@ package final class KVCacheStorage {
         cache = restored
         processedTokenCount = checkpoint.processedTokenCount
         return true
+    }
+
+    /// Drop the record ``rewindLastRound(_:)`` needs, once nothing will rewind the last commit.
+    package func discardLastRound() {
+        lastRound = nil
     }
 
     /// How much of the emitted sequence the given leaf can still describe, outside a round.

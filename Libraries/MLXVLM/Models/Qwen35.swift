@@ -12,10 +12,6 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-private enum Qwen35VLError: Error {
-    case featureTokenMismatch(expected: Int, actual: Int)
-}
-
 private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
     "qwen35.precomputedPositionIds")
 private let ropeDeltasKey = LMOutput.Key<MLXArray>(
@@ -1633,8 +1629,17 @@ private final class Qwen35Vision: Module {
 }
 
 public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+    private var lookupOnly = false
+
     public var inputOnlyEmbeddings: [Embedding] {
-        languageModel.lmHead == nil ? [] : [languageModel.model.embedTokens]
+        lookupOnly || languageModel.lmHead != nil ? [languageModel.model.embedTokens] : []
+    }
+
+    /// Decision models read a few rows of the tied table and never project the vocabulary.
+    package convenience init(forDecisions config: Qwen35Configuration) {
+        self.init(config)
+        lookupOnly = true
+        languageModel.model.embedTokens.freeze()
     }
 
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
@@ -1671,58 +1676,6 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         return try onDemandVision.load().model
     }
 
-    private func mergeInputIdsWithImageFeatures(
-        imageFeatures: MLXArray,
-        inputEmbeds: MLXArray,
-        inputIds: MLXArray,
-        imageTokenIndex: Int,
-        videoTokenIndex: Int
-    ) throws -> (MLXArray, MLXArray) {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        var specialMask = imageMask .|| videoMask
-
-        let nImageTokens = specialMask.sum().item(Int.self)
-
-        specialMask = expandedDimensions(specialMask, axis: -1)
-        let maskExpanded = broadcast(specialMask, to: inputEmbeds.shape)
-
-        let nImageFeatures = imageFeatures.dim(0)
-        let nImageMaskElements = maskExpanded.sum().item(Int.self)
-        let imageFeatureSize = imageFeatures.size
-
-        guard nImageMaskElements == imageFeatureSize else {
-            throw Qwen35VLError.featureTokenMismatch(expected: nImageTokens, actual: nImageFeatures)
-        }
-
-        let originalShape = inputEmbeds.shape
-        let flattenedEmbeds = inputEmbeds.flattened()
-        let flattenedFeatures = imageFeatures.flattened()
-        let flattenedMask = maskExpanded.flattened()
-
-        let indices = nonZero(flattenedMask.asType(.bool))
-
-        var result = flattenedEmbeds
-        if !indices.isEmpty && indices.count == flattenedFeatures.size {
-            let indexArray = MLXArray(indices.map { UInt32($0) })
-            result[indexArray] = flattenedFeatures
-        }
-
-        result = result.reshaped(originalShape)
-        let visualMask = specialMask.squeezed(axis: -1).asType(.bool)
-        return (result, visualMask)
-    }
-
-    private func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
-        }
-        return indices
-    }
-
     private func combinedFrames(imageFrames: [THW]?, videoFrames: [THW]?) -> [THW] {
         var frames: [THW] = []
         if let imageFrames { frames.append(contentsOf: imageFrames) }
@@ -1730,8 +1683,43 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         return frames
     }
 
-    /// Vision tower + image→token merge over the input, shared by `prepare`
-    /// and `prepareContinuation` (mirrors `Qwen25VL.inputEmbeddings`).
+    /// Compute the visual embeddings and M-RoPE positions once before windowing.
+    package func prefillInputs(
+        _ input: LMInput, inputIds: MLXArray, positionOffset: Int = 0
+    ) throws -> (embeddings: MLXArray?, positions: MLXArray, deltas: MLXArray) {
+        // Vision tower + image→token merge — once, over the whole remainder;
+        // chunks slice the merged embeddings below.
+        let (_, imageFrames, videoFrames, inputEmbeddings) =
+            try visionInputEmbeddings(input)
+
+        // Offset-aware M-RoPE positions for the whole remainder — once. The new
+        // image's t/h/w indices diverge from the anchor; the returned delta is
+        // in the same offset frame.
+        let (positionIds, ropeDeltas) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: inputIds,
+            imageGridTHW: imageFrames,
+            videoGridTHW: videoFrames,
+            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            visionStartTokenId: config.visionStartTokenId,
+            attentionMask: input.text.mask,
+            positionOffset: positionOffset
+        )
+
+        return (inputEmbeddings, positionIds, ropeDeltas)
+    }
+
+    package func hiddenStates(
+        tokens: MLXArray, embeddings: MLXArray?, positions: MLXArray, cache: [KVCache]?
+    ) -> MLXArray {
+        languageModel.model(tokens, inputsEmbeds: embeddings, cache: cache, positionIds: positions)
+    }
+
+    package func embeddingRows(_ ids: MLXArray) -> MLXArray {
+        languageModel.model.embedTokens(ids)
+    }
+
     private func visionInputEmbeddings(
         _ input: LMInput
     ) throws -> (
@@ -1768,7 +1756,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)
 
-            let (mergedEmbeds, _) = try mergeInputIdsWithImageFeatures(
+            let (mergedEmbeds, _) = try Qwen3VL.mergeInputIdsWithImageFeatures(
                 imageFeatures: visionFeatures,
                 inputEmbeds: textEmbeds,
                 inputIds: inputIds,
@@ -1880,25 +1868,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
         let remainderLength = inputIds.dim(-1)
         precondition(remainderLength > 0, "prepareContinuation needs a non-empty remainder")
 
-        // Vision tower + image→token merge — once, over the whole remainder;
-        // chunks slice the merged embeddings below.
-        let (_, imageFrames, videoFrames, inputEmbeddings) =
-            try visionInputEmbeddings(input)
-
-        // Offset-aware M-RoPE positions for the whole remainder — once. The new
-        // image's t/h/w indices diverge from the anchor; the returned delta is
-        // in the same offset frame.
-        let (positionIds, ropeDeltas) = Qwen3VLLanguage.getRopeIndex(
-            inputIds: inputIds,
-            imageGridTHW: imageFrames,
-            videoGridTHW: videoFrames,
-            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
-            imageTokenId: config.imageTokenId,
-            videoTokenId: config.videoTokenId,
-            visionStartTokenId: config.visionStartTokenId,
-            attentionMask: input.text.mask,
-            positionOffset: positionOffset
-        )
+        let (inputEmbeddings, positionIds, ropeDeltas) = try prefillInputs(
+            input, inputIds: inputIds, positionOffset: positionOffset)
 
         // Chunk the forward. Each window forwards `chunk` query tokens against
         // the growing cache, so the full-attention scratch stays `[heads,

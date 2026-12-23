@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMCommon
 
 /// A minimal one-marker-per-role template for mechanics tests. Not a real model family:
 /// prompts stay short and segment assertions stay readable.
@@ -18,7 +19,9 @@ import Foundation
 /// for one turn plus the generated tokens (including EOS) is a prefix of the next
 /// turn's rendering.
 ///
-/// Tool calls render as canonical JSON (sorted keys).
+/// Tool calls render as canonical JSON (sorted keys) after `<|tool_call|>`, which no
+/// library parser reads. Set `toolCallFormat` to render them as that format's wire text
+/// instead, which the library parses.
 public struct MinimalChatTemplate: ScriptedChatTemplate {
 
     public struct Markers: Sendable, Equatable {
@@ -38,18 +41,39 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
     public var markers: Markers
     /// Markers registered as multi-token text instead of atomic specials.
     public var nonAtomicMarkers: Set<String>
+    /// Renders `tool_calls`, or `nil` for the `<|tool_call|>` JSON form.
+    public let toolCallRenderer: ScriptedToolCallRenderer?
 
-    public init(markers: Markers = .init(), nonAtomicMarkers: Set<String> = []) {
+    /// - Parameter toolCallFormat: one of ``ScriptedToolCallRenderer/supportedFormats``.
+    ///   Its tags join the markers, so `nonAtomicMarkers` can name them too.
+    /// - Parameter markers: atomic marker tokens
+    /// - Parameter nonAtomicMarkers: multi-token markers
+    public init(
+        markers: Markers = .init(), nonAtomicMarkers: Set<String> = [],
+        toolCallFormat: ToolCallFormat? = nil
+    ) {
         self.markers = markers
         self.nonAtomicMarkers = nonAtomicMarkers
+        self.toolCallRenderer = toolCallFormat.map { format in
+            guard let renderer = ScriptedToolCallRenderer(format: format) else {
+                preconditionFailure("no scripted renderer for tool call format \(format)")
+            }
+            return renderer
+        }
+    }
+
+    public var toolCallFormat: ToolCallFormat? { toolCallRenderer?.format }
+
+    private var allMarkers: [String] {
+        markers.all + (toolCallRenderer?.specialTokens ?? [])
     }
 
     public var specialTokens: [String] {
-        markers.all.filter { !nonAtomicMarkers.contains($0) }
+        allMarkers.filter { !nonAtomicMarkers.contains($0) }
     }
 
     public var textMarkers: [String] {
-        markers.all.filter { nonAtomicMarkers.contains($0) }
+        allMarkers.filter { nonAtomicMarkers.contains($0) }
     }
 
     public var endOfTurnToken: String? {
@@ -80,9 +104,13 @@ public struct MinimalChatTemplate: ScriptedChatTemplate {
 
             if let calls = message["tool_calls"] as? [[String: any Sendable]] {
                 for call in calls {
-                    segments.append(markers.toolCall)
-                    segments.append(
-                        try ScriptedTemplateMessage.canonicalJSON(call["function"] ?? call))
+                    let function = call["function"] as? [String: any Sendable] ?? call
+                    if let toolCallRenderer {
+                        segments.append(try toolCallRenderer.render(function: function))
+                    } else {
+                        segments.append(markers.toolCall)
+                        segments.append(try ScriptedTemplateMessage.canonicalJSON(function))
+                    }
                 }
             }
             segments.append(markers.end)
