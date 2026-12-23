@@ -213,19 +213,20 @@ class BailingMoeGate: Module, UnaryLayer {
         let (bsz, seqLen, _) = (x.dim(0), x.dim(1), x.dim(2))
 
         let logits = gate(x)
-        var scores = sigmoid(logits.asType(.float32))
-        let scoresForChoice = scores + expertBias
+        let originalScores = sigmoid(logits.asType(.float32))
+        let scoresForChoice = originalScores + expertBias
         let groupScores = scoresForChoice.reshaped(bsz, seqLen, self.nGroup, -1)
 
         let topKGroup = top(groupScores, k: 2, axis: -1).sum(axis: -1, keepDims: true)
         var k = nGroup - topkGroup
         let groupIdx = argPartition(topKGroup, kth: k - 1, axis: -2)[.ellipsis, ..<k, 0...]
-        scores = putAlong(groupScores, groupIdx, values: MLXArray(0.0), axis: -2)
-        scores = flattened(scores, start: -2, end: -1)
+        var chosen = putAlong(groupScores, groupIdx, values: MLXArray(0.0), axis: -2)
+        chosen = flattened(chosen, start: -2, end: -1)
 
+        // The bias only picks the experts; their weights come from the scores without it.
         k = topK
-        let inds = argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
-        scores = takeAlong(scores, inds, axis: -1)
+        let inds = argPartition(-chosen, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+        var scores = takeAlong(originalScores, inds, axis: -1)
         if topK > 1, normTopkProb {
             let denominator = scores.sum(axis: -1, keepDims: true) + 1e-20
             scores = scores / denominator
