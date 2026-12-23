@@ -55,3 +55,36 @@ package func nextTokenVocabularyProjection(
     let rows = quantizedVocabularyProjectionInput(hidden, projection: head ?? embedding)
     return head?(rows) ?? embedding.asLinear(rows)
 }
+
+/// Project `hidden` `[..., hidden]` onto the vocabulary rows of `tokens` only.
+///
+/// Reading a few rows costs far less than the whole projection. A layer with its own forward,
+/// such as an adapter, projects everything and selects the columns.
+package func vocabularyProjection(
+    _ hidden: MLXArray, of tokens: MLXArray, head: Linear?, embedding: Embedding
+) -> MLXArray {
+    let rows: MLXArray
+    var bias: MLXArray?
+    if let head {
+        if let head = head as? QuantizedLinear, type(of: head) == QuantizedLinear.self,
+            head.globalScale == nil
+        {
+            rows = dequantized(
+                head.weight[tokens], scales: head.scales[tokens], biases: head.biases?[tokens],
+                groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+        } else if type(of: head) == Linear.self {
+            rows = head.weight[tokens]
+        } else {
+            return take(head(hidden), tokens, axis: -1)
+        }
+        bias = head.bias?[tokens]
+    } else if type(of: embedding) == Embedding.self
+        || type(of: embedding) == QuantizedEmbedding.self
+    {
+        rows = embedding(tokens)
+    } else {
+        return take(embedding.asLinear(hidden), tokens, axis: -1)
+    }
+    let logits = matmul(hidden.asType(.float32), rows.asType(.float32).T)
+    return bias.map { logits + $0 } ?? logits
+}

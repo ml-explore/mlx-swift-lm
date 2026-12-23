@@ -151,7 +151,8 @@ public class LlamaModelInner: Module {
     }
 
     func forward(
-        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true,
+        onLayer: ((MLXArray) -> Void)? = nil
     ) -> MLXArray {
         var h = embedTokens(inputs)
 
@@ -161,6 +162,7 @@ public class LlamaModelInner: Module {
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
+            onLayer?(h)
         }
 
         if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
@@ -212,6 +214,13 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
     public func nextTokenLogits(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        nextTokenLogits(input, cache: cache, state: state, onLayer: nil)
+    }
+
+    package func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?,
+        onLayer: ((MLXArray) -> Void)?
+    ) -> LMOutput {
         if let pipeline = model.pipeline {
             let hidden = model.forward(input.tokens, cache: cache, gather: false)
             return .init(
@@ -221,7 +230,8 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
         }
         return .init(
             logits: nextTokenVocabularyProjection(
-                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
+                model.forward(input.tokens, cache: cache, gather: true, onLayer: onLayer),
+                head: lmHead, embedding: model.embedTokens))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -248,6 +258,13 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
         } catch {
             return NoSystemMessageGenerator()
         }
+    }
+}
+
+extension LlamaModel: LayerObservableLanguageModel {
+    package func logits(of tokens: MLXArray, from hiddenStates: MLXArray) -> MLXArray {
+        vocabularyProjection(
+            model.norm(hiddenStates), of: tokens, head: lmHead, embedding: model.embedTokens)
     }
 }
 
