@@ -916,10 +916,16 @@ public struct Mistral3MessageGenerator: MessageGenerator {
     public init() {}
 
     public func generate(message: Chat.Message) -> Message {
-        // For Mistral3 VLM, images come before text in the content
+        // For Mistral3 VLM, images come before text in the content.
+        // A tool result without images goes as a string: some of these templates write it
+        // with `|string`, which spells out a list of parts.
+        let content: any Sendable =
+            message.role == .tool && message.images.isEmpty
+            ? message.content
+            : contentParts(for: message, layout: .imagesThenText)
         var dictionary: Message = [
             "role": message.role.rawValue,
-            "content": contentParts(for: message, layout: .imagesThenText),
+            "content": content,
         ]
         addToolMetadata(to: &dictionary, for: message)
         return dictionary
