@@ -113,6 +113,11 @@ public final class DecisionModelFactory: Sendable {
                 resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
             return DecisionModelContainer(model: model, tokenizer: tokenizer)
                 .decisionContainer(modelID: modelID)
+        case .d1LFM3:
+            let (model, tokenizer) = try await loadD1LFM3(
+                resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
+            return DecisionModelContainer(model: model, tokenizer: tokenizer)
+                .decisionContainer(modelID: modelID)
         case .oneJev:
             var resolved = resolved
             resolved.messageGenerator = nil
@@ -170,6 +175,37 @@ public final class DecisionModelFactory: Sendable {
         return (D1(base, imageSettings: processor.imageSettings), context.tokenizer)
     }
 
+    /// `VLMModelFactory.shared` refuses a d1-2B checkpoint as a chat model, so this one builds it.
+    private static let lfm3Factory = VLMModelFactory(
+        typeRegistry: ModelTypeRegistry(creators: ["lfm3_vl": createLFM3VL]),
+        processorRegistry: VLMProcessorTypeRegistry.shared, modelRegistry: VLMRegistry.shared)
+
+    /// d1-2B: an LFM3-VL model with the checkpoint's d1 settings.
+    func loadD1LFM3(
+        resolved: ResolvedModelConfiguration, modelID: String, tokenizerLoader: any TokenizerLoader
+    ) async throws -> (D1LFM3, any Tokenizer) {
+        // Read first, so a refused checkpoint loads no weights.
+        let configuration = try decode(
+            D1LFM3Configuration.self, file: "config.json", in: resolved.modelDirectory,
+            name: resolved.name)
+        let calibration = try decode(
+            D1LFM3Calibration.self, file: "calibration.json", in: resolved.modelDirectory,
+            name: resolved.name)
+        // The `Tokenizer` protocol cannot list special tokens.
+        let specialTokens = try decode(
+            D1LFM3SpecialTokens.self, file: "tokenizer.json", in: resolved.tokenizerDirectory,
+            name: resolved.name)
+        let context = try await Self.lfm3Factory._load(
+            configuration: resolved, tokenizerLoader: tokenizerLoader)
+        guard let base = context.model as? LFM3VL else {
+            throw DecisionError.unsupportedModel("\(modelID) did not load as an LFM3-VL model.")
+        }
+        let model = D1LFM3(
+            base, configuration: configuration, temperature: calibration.temperature,
+            specialTokens: specialTokens.names)
+        return (model, context.tokenizer)
+    }
+
     /// Load a decision model that has no generative counterpart: build it from `config.json`
     /// with `create`, load its weights and tokenizer, and wrap it.
     func loadDecisionModel(
@@ -214,18 +250,9 @@ public final class DecisionModelFactory: Sendable {
     private func loadDescriptor(_ resolved: ResolvedModelConfiguration) throws
         -> DecisionDescriptor
     {
-        let url = resolved.modelDirectory.appending(component: "config.json")
-        var descriptor: DecisionDescriptor
-        do {
-            descriptor = try JSONDecoder.json5().decode(
-                DecisionDescriptor.self, from: Data(contentsOf: url))
-        } catch let error as DecodingError {
-            throw ModelFactoryError.configurationDecodingError(
-                url.lastPathComponent, resolved.name, error)
-        } catch {
-            throw ModelFactoryError.configurationFileError(
-                url.lastPathComponent, resolved.name, error)
-        }
+        var descriptor = try decode(
+            DecisionDescriptor.self, file: "config.json", in: resolved.modelDirectory,
+            name: resolved.name)
         if descriptor.modelType == "qwen3_5" {
             struct DecisionConfig: Decodable {
                 let format_id: String
@@ -250,11 +277,31 @@ public final class DecisionModelFactory: Sendable {
         }
         return descriptor
     }
+
+    /// Decode a JSON file of the checkpoint. A file that cannot be read or parsed throws
+    /// `ModelFactoryError`; errors the type throws itself pass through.
+    private func decode<T: Decodable>(
+        _ type: T.Type, file: String, in directory: URL, name: String
+    ) throws -> T {
+        let data: Data
+        do {
+            data = try Data(contentsOf: directory.appending(component: file))
+        } catch {
+            throw ModelFactoryError.configurationFileError(file, name, error)
+        }
+        do {
+            return try JSONDecoder.json5().decode(type, from: data)
+        } catch let error as DecodingError {
+            throw ModelFactoryError.configurationDecodingError(file, name, error)
+        }
+    }
 }
 
 enum DecisionArchitecture: Sendable, Equatable {
     /// LiquidAI d1: LFM2-VL weights with an answer-slot readout.
     case d1
+    /// LiquidAI d1-2B: LFM3-VL weights read with set attention at the answer slots.
+    case d1LFM3
     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
     case d1Omni
     case glide
@@ -267,6 +314,8 @@ enum DecisionArchitecture: Sendable, Equatable {
 struct DecisionDescriptor: Decodable, Sendable {
     var modelType: String
     var autoModel: String?
+    var architectures: [String]
+    var attention: String?
     var glide: GLiDEConfiguration?
     var formatID: String?
     private var supportsGLiNER = false
@@ -276,6 +325,9 @@ struct DecisionDescriptor: Decodable, Sendable {
         switch modelType {
         case "lfm2_vl", "lfm2-vl":
             autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
+        case "lfm3_vl":
+            // Only set attention is ported, so `supports` is false for the rest.
+            namesD1Model && attention == "set" ? .d1LFM3 : nil
         case "modernbert":
             glide?.supported == true ? .glide : nil
         case "qwen3_5" where formatID == "onejev-slot-v2":
@@ -289,7 +341,15 @@ struct DecisionDescriptor: Decodable, Sendable {
         }
     }
 
+    private var namesD1Model: Bool {
+        autoModel?.hasSuffix("D1Model") == true || architectures.contains("D1Model")
+    }
+
     var unsupportedMessage: String {
+        if modelType == "lfm3_vl", namesD1Model {
+            // A missing `d1_attention` is `causal` in the reference.
+            return "Unsupported d1_attention '\(attention ?? "causal")': only 'set' is supported."
+        }
         let autoModel = autoModel.map { " with AutoModel '\($0)'" } ?? ""
         return "Unsupported decision model type '\(modelType)'\(autoModel)."
     }
@@ -297,6 +357,8 @@ struct DecisionDescriptor: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case autoMap = "auto_map"
+        case architectures
+        case attention = "d1_attention"
     }
 
     private enum AutoMapKeys: String, CodingKey {
@@ -312,5 +374,8 @@ struct DecisionDescriptor: Decodable, Sendable {
         // auto_map entries can be lists; only a string AutoModel names a class.
         let autoMap = try? container.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
         autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
+        architectures =
+            (try? container.decodeIfPresent([String].self, forKey: .architectures)) ?? []
+        attention = try? container.decodeIfPresent(String.self, forKey: .attention)
     }
 }

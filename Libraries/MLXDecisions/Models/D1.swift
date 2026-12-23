@@ -33,9 +33,9 @@ enum D1Prompt {
             + (0 ..< 200).map { "#\($0)" } + upper.flatMap { a in upper.map { a + $0 } }
     }()
 
-    /// Labels that are all single letters are their own codes; otherwise `A`…`Z`, or
-    /// `00`, `01`, … past 26 options.
-    static func optionCodes(_ labels: [String]) -> [String] {
+    /// Labels that are all single letters are their own codes; otherwise `A`…`Z`. Past 26
+    /// options, scheme 2 gives `AA`, `AB`, … and any other scheme `00`, `01`, ….
+    static func optionCodes(_ labels: [String], scheme: Int = 1) -> [String] {
         let stripped = labels.map(pythonStrip)
         if !stripped.isEmpty, stripped.allSatisfy(isSingleLetter) {
             return stripped
@@ -43,11 +43,18 @@ enum D1Prompt {
         if labels.count <= 26 {
             return (0 ..< labels.count).map { String(UnicodeScalar(UInt8(65 + $0))) }
         }
+        if scheme == 2 {
+            let letters = (0 ..< 26).map { String(UnicodeScalar(UInt8(65 + $0))) }
+            return Array(
+                (letters + letters.flatMap { a in letters.map { a + $0 } }).prefix(labels.count))
+        }
         return (0 ..< labels.count).map { String(format: "%02d", $0) }
     }
 
     /// A distinct single-token code for every label.
-    static func aliases(_ labels: [String], tokenizer: any Tokenizer) throws -> [Alias] {
+    static func aliases(
+        _ labels: [String], tokenizer: any Tokenizer, scheme: Int = 1
+    ) throws -> [Alias] {
         var used = Set<Int>()
         var out = [Alias]()
         func take(_ code: String) -> Bool {
@@ -57,7 +64,7 @@ enum D1Prompt {
             used.insert(ids[0])
             return true
         }
-        for code in optionCodes(labels) {
+        for code in optionCodes(labels, scheme: scheme) {
             if !take(code), !fallbackPool.contains(where: take) {
                 throw DecisionError.noSingleTokenAlias(optionCount: labels.count)
             }
@@ -66,10 +73,11 @@ enum D1Prompt {
     }
 
     /// The aliases of a choice question's options; none for other questions.
-    static func aliases(for question: DecisionQuestion, tokenizer: any Tokenizer) throws -> [Alias]
-    {
+    static func aliases(
+        for question: DecisionQuestion, tokenizer: any Tokenizer, scheme: Int = 1
+    ) throws -> [Alias] {
         guard case .choice(let options) = question.criteria else { return [] }
-        return try aliases(options.map(\.label), tokenizer: tokenizer)
+        return try aliases(options.map(\.label), tokenizer: tokenizer, scheme: scheme)
     }
 
     /// The distinct ids of the texts that encode to a single token, in order.

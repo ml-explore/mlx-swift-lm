@@ -181,6 +181,7 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `fastvlm`, `llava_qwen2` | FastVLM |
 | `pixtral` | Pixtral |
 | `mistral3` | Mistral 3 VLM |
+| `lfm3_vl` | LFM3 VL (text, image, video). A checkpoint that names `D1Model` in `architectures` or `auto_map.AutoModel` is a LiquidAI d1 decision model, such as d1-2B: loading it here throws, after any download, and `VLMTypeRegistry.shared.contains` still answers true for it; load it with MLXDecisions. |
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `qwen4_exp`, `qwen4_moe` | Qwen3.8-Flash-Next and Qwen4 MoE (Qwen4-35B-A3B): text, images, and video with the Qwen3.5 vision tower, which loads on the first image; reasoning and XML tool calls; MTP drafting with `Qwen4MoEMTPDraftModel` (`Qwen4ExpMTPDraftModel` for text targets) |
@@ -193,6 +194,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 
 | model_type | Description |
 |------------|-------------|
+| `lfm3_vl` with `D1Model` in `architectures` or at the end of `auto_map.AutoModel`, and `d1_attention` `set` | LiquidAI d1-2B: decisions about text and JSON. `VLMModelFactory` throws for it. |
 | `lfm2_vl`, `lfm2-vl` with `auto_map.AutoModel` ending in `D1Model` | LiquidAI d1-3B: decisions about text, JSON, and images. `VLMModelFactory` loads it as a plain LFM2-VL chat model. |
 | `modernbert` with GLiDE encoder metadata in `decision_config.json` | `fastino/GLiDE-0.4B` answers questions about text and JSON. Requires `readout.safetensors`. |
 | `qwen3_5` with `onejev-slot-v2` in `decision_config.json` | OmniJev OneJev1.6-0.8B for text, JSON and images. |
@@ -200,7 +202,7 @@ Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](d
 | `d1_omni` | LiquidAI d1-omni-600M: decisions about text, JSON, and images or audio. Decisions only. |
 
 LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
-d1-3B to use on an iPhone, and `LiquidAI/d1-omni-600M-MLX-8bit`.
+d1-3B to use on an iPhone, `LiquidAI/d1-2B-MLX-8bit` and `LiquidAI/d1-omni-600M-MLX-8bit`.
 
 ## Loading Any Model
 

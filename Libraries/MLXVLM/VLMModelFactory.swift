@@ -52,14 +52,14 @@ public struct BaseProcessorConfiguration: Codable, Sendable {
 
 /// Creates a function that loads a configuration file and instantiates a model with the proper configuration
 private func create<C: Decodable, M>(
-    _ configurationType: C.Type, _ modelInit: @escaping (C) -> M
+    _ configurationType: C.Type, _ modelInit: @escaping (C) throws -> M
 ) -> (Data) throws -> M {
     { data in
         let configuration = try JSONDecoder.json5().decode(C.self, from: data)
         if let validating = configuration as? ModelConfigurationValidating {
             try validating.validateModelConfiguration()
         }
-        return modelInit(configuration)
+        return try modelInit(configuration)
     }
 }
 
@@ -78,6 +78,11 @@ private func create<C: Decodable, P>(
         }
         return processorInit(configuration, tokenizer)
     }
+}
+
+/// Builds `LFM3VL` for MLXDecisions, also from the d1 checkpoints `VLMTypeRegistry` refuses.
+package func createLFM3VL(configuration: Data) throws -> any LanguageModel {
+    try create(LFM3VLConfiguration.self, LFM3VL.init)(configuration)
 }
 
 /// Registry of model type, e.g 'llama', to functions that can instantiate the model from configuration.
@@ -107,7 +112,16 @@ public enum VLMTypeRegistry {
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
-        "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
+        "lfm3_vl": create(LFM3VLConfiguration.self) { configuration in
+            // The refusal is here, not in `LFM3VL.init`: MLXDecisions builds `LFM3VL` for
+            // these checkpoints.
+            guard !configuration.isDecisionModel else {
+                throw ModelFactoryError.invalidConfiguration(
+                    "This lfm3_vl checkpoint is a LiquidAI d1 decision model. "
+                        + "Load it with MLXDecisions.")
+            }
+            return LFM3VL(configuration)
+        },
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
