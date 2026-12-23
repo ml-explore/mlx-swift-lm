@@ -3328,6 +3328,74 @@ public class ChatSessionTests: XCTestCase {
         XCTAssertEqual(loadCount, 1)
     }
 
+    func testRecommendedWorkingSetDoesNotLoadADraftModelThatDoesNotFit() async throws {
+        let session = ChatSession(
+            model(),
+            speculativeDecoding: SpeculativeDecodingConfig(
+                draftModelBytes: 2,
+                numDraftTokens: 2,
+                memoryPolicy: .recommendedWorkingSet
+            ) {
+                throw UnexpectedDraftModelLoadError()
+            },
+            generateParameters: GenerateParameters(maxTokens: 4, temperature: 0.0)
+        )
+
+        let info = try await ProcessMemory.$current.withValue(
+            ProcessMemory(available: { 1 }, cached: { 0 }, clearCache: {})
+        ) {
+            try await completionInfo(of: session, to: "hello")
+        }
+
+        XCTAssertNil(info.speculativeDecodingTelemetry)
+        XCTAssertEqual(info.speculativeDecodingFallbackReason, .memoryBudgetExceeded)
+    }
+
+    func testRecommendedWorkingSetKeepsUsingALoadedDraftModel() async throws {
+        let loadCounter = DraftModelLoadCounter()
+        let session = ChatSession(
+            model(),
+            speculativeDecoding: SpeculativeDecodingConfig(
+                draftModelBytes: 2,
+                numDraftTokens: 2,
+                memoryPolicy: .recommendedWorkingSet
+            ) {
+                await loadCounter.increment()
+                return ModelContainer(context: Self.makeModel())
+            },
+            generateParameters: GenerateParameters(maxTokens: 4, temperature: 0.0)
+        )
+
+        // Loading the draft model leaves less memory than its own size.
+        for available in [2, 1] {
+            let info = try await ProcessMemory.$current.withValue(
+                ProcessMemory(available: { available }, cached: { 0 }, clearCache: {})
+            ) {
+                try await completionInfo(of: session, to: "hello")
+            }
+            XCTAssertNotNil(info.speculativeDecodingTelemetry)
+            XCTAssertNil(info.speculativeDecodingFallbackReason)
+        }
+
+        let loadCount = await loadCounter.value
+        XCTAssertEqual(loadCount, 1)
+    }
+
+    private func completionInfo(
+        of session: ChatSession, to prompt: String
+    ) async throws -> GenerateCompletionInfo {
+        var info: GenerateCompletionInfo?
+        for try await generation in session.streamDetails(
+            to: prompt,
+            role: .user,
+            images: [] as [UserInput.Image],
+            videos: [] as [UserInput.Video]
+        ) {
+            info = generation.info ?? info
+        }
+        return try XCTUnwrap(info)
+    }
+
     // MARK: - KV Cache
 
     func testCurrentCacheNilBeforeGeneration() async throws {
