@@ -167,26 +167,19 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         mtpNumHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .mtpNumHiddenLayers) ?? 0
 
-        layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? []
-        if layerTypes.isEmpty {
-            // A negative interval gives the same layers as its magnitude, as it always has.
-            guard fullAttentionInterval != 0 else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .fullAttentionInterval, in: c,
-                    debugDescription: "full_attention_interval must not be zero")
-            }
-            guard hiddenLayers > 0 else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .hiddenLayers, in: c,
-                    debugDescription: "num_hidden_layers must be positive")
-            }
-            let interval = fullAttentionInterval
-            layerTypes = (0 ..< hiddenLayers).map {
-                ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention"
-            }
+        let explicitLayerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)
+        // Transformers names the QSA layers "indexed_attention".
+        let normalizedLayerTypes = explicitLayerTypes?.map {
+            $0 == "indexed_attention" ? HybridAttentionSchedule.fullAttention : $0
         }
-        // transformers saves the QSA layers as "indexed_attention".
-        layerTypes = layerTypes.map { $0 == "indexed_attention" ? "full_attention" : $0 }
+        guard hiddenLayers > 0 else {
+            throw ModelFactoryError.invalidConfiguration("num_hidden_layers must be positive")
+        }
+        layerTypes = try HybridAttentionSchedule(
+            hiddenLayerCount: hiddenLayers,
+            fullAttentionInterval: fullAttentionInterval,
+            explicitLayerTypes: normalizedLayerTypes?.isEmpty == false ? normalizedLayerTypes : nil
+        ).layerTypes
 
         guard let theta = ropeParameters["rope_theta"]?.asFloat() else {
             throw DecodingError.dataCorruptedError(
@@ -217,6 +210,40 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         let args = text
         func invalid(_ message: String) -> ModelFactoryError {
             .invalidConfiguration("qwen4_exp: \(message)")
+        }
+        // A zero or negative size reaches a division or an array shape and stops the process.
+        let positive = [
+            ("hidden_size", args.hiddenSize), ("num_attention_heads", args.attentionHeads),
+            ("num_key_value_heads", args.kvHeads), ("head_dim", args.headDim),
+            ("vocab_size", args.vocabularySize), ("num_experts", args.numExperts),
+            ("linear_num_key_heads", args.linearNumKeyHeads),
+            ("linear_num_value_heads", args.linearNumValueHeads),
+            ("linear_conv_kernel_dim", args.linearConvKernelDim), ("hc_count", args.hcCount),
+            ("indexer_head_dim", args.indexerHeadDim),
+            ("ple_conv_kernel_size", args.pleConvKernelSize),
+        ]
+        for (name, value) in positive where value <= 0 {
+            throw invalid("\(name) must be positive, got \(value)")
+        }
+        let nonNegative = [
+            ("moe_intermediate_size", args.moeIntermediateSize),
+            ("shared_expert_intermediate_size", args.sharedExpertIntermediateSize),
+            ("linear_key_head_dim", args.linearKeyHeadDim),
+            ("linear_value_head_dim", args.linearValueHeadDim), ("hc_lowrank", args.hcLowrank),
+            ("indexer_n_heads", args.indexerHeads),
+        ]
+        for (name, value) in nonNegative where value < 0 {
+            throw invalid("\(name) must not be negative, got \(value)")
+        }
+        guard args.attentionHeads % args.kvHeads == 0 else {
+            throw invalid(
+                "num_attention_heads \(args.attentionHeads) is not a multiple of "
+                    + "num_key_value_heads \(args.kvHeads)")
+        }
+        guard args.linearNumValueHeads % args.linearNumKeyHeads == 0 else {
+            throw invalid(
+                "linear_num_value_heads \(args.linearNumValueHeads) is not a multiple of "
+                    + "linear_num_key_heads \(args.linearNumKeyHeads)")
         }
         guard args.layerTypes.count == args.hiddenLayers else {
             throw invalid(
@@ -260,6 +287,12 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         // These size the rotary arrays.
         guard args.headDim > 0, args.partialRotaryFactor > 0, args.partialRotaryFactor <= 1 else {
             throw invalid("head_dim must be positive and partial_rotary_factor in (0, 1]")
+        }
+        let scaledHeadDim = (Float(args.headDim) * args.partialRotaryFactor).rounded(.towardZero)
+        guard let rotaryDim = Int(exactly: scaledHeadDim), rotaryDim > 0,
+            rotaryDim.isMultiple(of: 2)
+        else {
+            throw invalid("head_dim times partial_rotary_factor must be a positive even number")
         }
         guard args.mropeSection.allSatisfy({ (0 ... args.headDim).contains($0) }) else {
             throw invalid("rope_parameters.mrope_section entries must be between 0 and head_dim")

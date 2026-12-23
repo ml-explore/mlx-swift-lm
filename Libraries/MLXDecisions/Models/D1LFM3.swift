@@ -186,7 +186,7 @@ enum D1LFM3Prompt {
 ///
 /// ``DecisionModelFactory`` wraps the `LFM3VL` it loads from `lfm3_vl` checkpoints that name
 /// `D1Model`; `VLMModelFactory` refuses them. Questions read together change each other's answers.
-final class D1LFM3: Module, DecisionModel {
+final class D1LFM3: Module, DecisionModel, DecisionBackboneProviding {
     /// The LFM3-VL model, a child module so that `train(false)` reaches it.
     let base: LFM3VL
     var configuration: D1LFM3Configuration
@@ -279,19 +279,4 @@ final class D1LFM3: Module, DecisionModel {
         return base.languageModel.logits(slots)
             .take(MLXArray(tokens.map { Int32($0) }), axis: -1).asType(.float32)
     }
-}
-
-extension D1LFM3: ModelComponentsProviding {
-    /// The components of the LFM3-VL model, at their paths in this model.
-    var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        base.modelComponents.mapValues { parts in
-            parts.map {
-                CheckpointComponent(
-                    name: $0.name, namespaces: $0.namespaces, destination: "base.\($0.destination)",
-                    excludedNamespaces: $0.excludedNamespaces)
-            }
-        }
-    }
-
-    var onDemandComponents: [AnyOnDemandComponent] { base.onDemandComponents }
 }

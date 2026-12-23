@@ -18,6 +18,10 @@ final class Qwen35ContinuationTests: XCTestCase {
     // MARK: - Tiny model
 
     private func makeTinyModel() throws -> Qwen35 {
+        try Self.makeModel()
+    }
+
+    static func makeModel(tied: Bool = false) throws -> Qwen35 {
         let json = """
             {
                 "model_type": "qwen3_5_vl",
@@ -28,6 +32,7 @@ final class Qwen35ContinuationTests: XCTestCase {
                 "vocab_size": 512,
                 "text_config": {
                     "model_type": "qwen3_5",
+                    "tie_word_embeddings": \(tied),
                     "hidden_size": 64,
                     "num_hidden_layers": 4,
                     "intermediate_size": 128,
