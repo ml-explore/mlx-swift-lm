@@ -914,6 +914,60 @@ public class ChatSessionTests: XCTestCase {
         }
     }
 
+    private struct PeerWithLostRingHistory: PipelineTransport {
+        func receive(like x: MLXArray, from rank: Int) -> MLXArray { x }
+        func send(_ x: MLXArray, to rank: Int) -> MLXArray { x }
+        func allGather(_ x: MLXArray) -> MLXArray { x }
+        func allMin(_ x: MLXArray) -> MLXArray { x }
+        func allMax(_ x: MLXArray) -> MLXArray { MLXArray([Int32(1)]) }
+    }
+
+    private final class RingTestModel: Module, PipelineParallelModel {
+        let preparedImages: AsyncStream<Bool>.Continuation
+        let pipelineStage: PipelineStage?
+
+        init(preparedImages: AsyncStream<Bool>.Continuation, pipelineStage: PipelineStage?) {
+            self.preparedImages = preparedImages
+            self.pipelineStage = pipelineStage
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            preparedImages.yield(input.image != nil)
+            let length = input.text.cacheSequenceLength
+            (cache.first as? RingSlidingKVCache)?.beginPrefill(promptLength: length)
+            let output = self(input.text, cache: cache, state: state)
+            prefill.progress?(length, length)
+            try Task.checkCancellation()
+            return .logits(output)
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            let tokens = input.tokens.reshaped(1, 1, -1, 1)
+            _ = cache?.first?.update(keys: tokens, values: tokens)
+            let logits = (MLXArray(0 ..< Int32(100)) .== 11).asType(.float32).reshaped(1, 1, 100)
+            return LMOutput(logits: logits, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            [RingSlidingKVCache(windowSize: 2)]
+        }
+    }
+
+    private func ringSessionContext(
+        preparedImages: AsyncStream<Bool>.Continuation, pipelineStage: PipelineStage? = nil
+    ) -> ModelContext {
+        let (_, renderedLengths) = AsyncStream<Int>.makeStream()
+        let tokenizer = PrefixPreservingTokenizer(renderedLengthContinuation: renderedLengths)
+        return ModelContext(
+            configuration: .init(id: "test-ring"),
+            model: RingTestModel(preparedImages: preparedImages, pipelineStage: pipelineStage),
+            processor: MediaAwareInputProcessor(tokenizer: tokenizer), tokenizer: tokenizer)
+    }
+
     /// A conformer that honors the protocol's shape but not its contract: it returns
     /// a suffix starting `extraDrop` tokens past the boundary it was handed. It never
     /// returns `nil`, so a nil-only check would let it through.
@@ -3394,6 +3448,149 @@ public class ChatSessionTests: XCTestCase {
             ctx, promptCache: promptCache, generateParameters: generationParameters)
         let result = try await restored.respond(to: "hello again")
         XCTAssertGreaterThan(result.count, targetLength, result)
+    }
+
+    func testWrappedRingSessionReplaysTheImageAndTranscript() async throws {
+        let (preparedImages, continuation) = AsyncStream<Bool>.makeStream()
+        var images = preparedImages.makeAsyncIterator()
+        let context = ringSessionContext(preparedImages: continuation)
+        let parameters = GenerateParameters(maxTokens: 6, temperature: 0)
+        let session = ChatSession(context, generateParameters: parameters)
+        let image = UserInput.Image.array(MLXArray([Float(0)]).materialized())
+        let reply = try await session.respond(to: "inspect", image: image)
+        let firstPrefillHadImage = await images.next()
+        XCTAssertEqual(firstPrefillHadImage, true)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await session.saveCache(to: url)
+        let snapshot = try loadPromptCacheSnapshot(url: url)
+        let ring = try XCTUnwrap(snapshot.cache.first as? RingSlidingKVCache)
+        XCTAssertGreaterThan(ring.offset, try XCTUnwrap(ring.maxSize))
+
+        let raw = ChatSession(context, promptCache: snapshot, generateParameters: parameters)
+        let metadata = ring.metaState
+        do {
+            _ = try await raw.respond(to: "describe")
+            XCTFail("a raw snapshot cannot replay overwritten tokens")
+        } catch ChatSessionError.noHistoryAvailable {
+            XCTAssertEqual(ring.metaState, metadata)
+        }
+
+        let cold = ChatSession(
+            context, history: [.user("inspect", images: [image]), .assistant(reply)],
+            generateParameters: parameters)
+        func followUp(_ session: ChatSession) async throws -> (String, GenerateCompletionInfo) {
+            var output = ""
+            var info: GenerateCompletionInfo?
+            for try await event in session.streamDetails(to: "describe") {
+                output += event.chunk ?? ""
+                if let completion = event.info { info = completion }
+            }
+            return (output, try XCTUnwrap(info))
+        }
+        let warmResult = try await followUp(session)
+        let coldResult = try await followUp(cold)
+        XCTAssertEqual(warmResult.0, coldResult.0)
+        XCTAssertEqual(warmResult.1.cachedPromptTokenCount, 0)
+        XCTAssertEqual(warmResult.1.promptTokenCount, coldResult.1.promptTokenCount)
+        let replayHadImage = await images.next()
+        XCTAssertEqual(replayHadImage, true)
+    }
+
+    func testIndependentQuestionsReuseTheSameIntactImageSnapshot() async throws {
+        let (preparedImages, continuation) = AsyncStream<Bool>.makeStream()
+        var images = preparedImages.makeAsyncIterator()
+        let context = ringSessionContext(preparedImages: continuation)
+        let parameters = GenerateParameters(maxTokens: 6, temperature: 0)
+        let image = UserInput.Image.array(MLXArray([Float(0)]).materialized())
+        let input = try await context.processor.prepare(
+            input: UserInput(chat: [.user("document", images: [image])]))
+        let prefix = try context.model.newCache(parameters: parameters)
+        let result = try context.model.prepare(input, cache: prefix, state: nil, prefill: .init())
+        guard case .logits(let output) = result else { return XCTFail("expected image prefill") }
+        eval(prefix)
+        let imageWasPrefilled = await images.next()
+        XCTAssertEqual(imageWasPrefilled, true)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = ChatSession(
+            context, promptCache: PromptCacheSnapshot(cache: prefix, state: output.state),
+            generateParameters: parameters)
+        try await source.saveCache(to: url)
+        let expectedOffset = try XCTUnwrap(prefix.first?.offset)
+        for question in ["title?", "author?"] {
+            let snapshot = try loadPromptCacheSnapshot(url: url)
+            let restored = try XCTUnwrap(snapshot.cache.first as? RingSlidingKVCache)
+            XCTAssertEqual(restored.offset, expectedOffset)
+            let session = ChatSession(
+                context, promptCache: snapshot, generateParameters: parameters)
+            let reply = try await session.respond(to: question)
+            let usedImage = await images.next()
+            XCTAssertEqual(usedImage, false)
+            XCTAssertFalse(reply.isEmpty)
+            let prefillLength = await session.withCache {
+                ($0?.first as? RingSlidingKVCache)?.prefillLength ?? -1
+            }
+            XCTAssertEqual(prefillLength, expectedOffset + question.count + 3)
+        }
+    }
+
+    func testCancelledRawRingFollowUpRestoresImagePrefixForRetry() async throws {
+        let (_, preparedImages) = AsyncStream<Bool>.makeStream()
+        let context = ringSessionContext(preparedImages: preparedImages)
+        let image = UserInput.Image.array(MLXArray([Float(0)]).materialized())
+        let input = try await context.processor.prepare(
+            input: UserInput(chat: [.user("document", images: [image])]))
+        let prefix = try context.model.newCache(parameters: nil)
+        _ = try context.model.prepare(input, cache: prefix, state: nil, prefill: .init())
+        eval(prefix)
+        let expectedMetadata = try XCTUnwrap(prefix.first?.metaState)
+
+        let parameters = GenerateParameters(maxTokens: 3, temperature: 0)
+        let session = ChatSession(
+            context, promptCache: PromptCacheSnapshot(cache: prefix),
+            generateParameters: parameters)
+        session.generateParameters.prefill.progress = { _, _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        do {
+            _ = try await session.respond(to: "title?")
+            XCTFail("expected prefill to throw CancellationError")
+        } catch is CancellationError {
+            let metadata = await session.withCache { $0?.first?.metaState ?? [] }
+            XCTAssertEqual(metadata, expectedMetadata)
+        }
+
+        session.generateParameters = parameters
+        let reply = try await session.respond(to: "title?")
+        XCTAssertFalse(reply.isEmpty)
+    }
+
+    func testRawPipelineSnapshotRejectsRingHistoryLostOnPeer() async throws {
+        let (_, preparedImages) = AsyncStream<Bool>.makeStream()
+        let stage = try PipelineStage(
+            rank: 0, size: 2, layerCount: 2, transport: PeerWithLostRingHistory())
+        let context = ringSessionContext(preparedImages: preparedImages, pipelineStage: stage)
+        let ring = RingSlidingKVCache(windowSize: 2)
+        let keys = MLXArray.ones([1, 1, 1, 1])
+        _ = ring.update(keys: keys, values: keys)
+        eval(ring.state)
+        XCTAssertFalse(ring.hasLostHistory)
+        let metadata = ring.metaState
+
+        let session = ChatSession(
+            context, promptCache: PromptCacheSnapshot(cache: [ring]),
+            generateParameters: .init(maxTokens: 1, temperature: 0))
+        do {
+            _ = try await session.respond(to: "title?")
+            XCTFail("all ranks must reject a raw snapshot with overwritten history")
+        } catch ChatSessionError.noHistoryAvailable {
+            XCTAssertEqual(ring.metaState, metadata)
+        }
     }
 
     func testSaveCachePreservesRestoredState() async throws {

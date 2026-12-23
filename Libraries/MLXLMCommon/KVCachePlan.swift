@@ -129,6 +129,12 @@ package final class KVCacheStorage {
         }
     }
     package let plan: KVCachePlan
+
+    var hasLostRingHistory: Bool {
+        KVCacheTree.leaves(in: cache).contains {
+            ($0.cache as? RingSlidingKVCache)?.hasLostHistory == true
+        }
+    }
     package fileprivate(set) var isApplicationTerminal = false
 
     private var openRound: KVCacheRound?
@@ -402,8 +408,15 @@ package final class KVCacheStorage {
                     return leaf.checkpointStrategy == .trim
                         && Self.canTrim(leaf.cache, back: offset)
                 case .copy(let copy):
-                    return type(of: leaf.cache) == type(of: copy)
-                        && leaf.cache.maxSize == copy.maxSize
+                    guard type(of: leaf.cache) == type(of: copy) else { return false }
+                    if let ring = leaf.cache as? RingSlidingKVCache,
+                        let saved = copy as? RingSlidingKVCache
+                    {
+                        // The protected prefix belongs to the saved state. Only the
+                        // model's decode window must agree with the live cache.
+                        return ring.windowSize == saved.windowSize
+                    }
+                    return leaf.cache.maxSize == copy.maxSize
                 case .deferredCopy(let checkpoint):
                     if let copy = checkpoint.copy {
                         return Recovery.copy(copy).canRestore(leaf)
