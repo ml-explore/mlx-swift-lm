@@ -81,12 +81,10 @@ struct OnyxToolRestartRule: PromptCacheReuseRule {
 
             let fields = header.split(whereSeparator: \.isWhitespace)
             if fields.first == "assistant",
-                let to = fields.dropFirst().first(where: { $0.hasPrefix("to=") })
+                let to = fields.dropFirst().first(where: { $0.hasPrefix("to=") }),
+                case .tool = OnyxRecipient(to.dropFirst(3))
             {
-                let recipient = to.dropFirst(3)
-                if recipient != "self", recipient != "user", !recipient.isEmpty {
-                    commits.append(terminator)
-                }
+                commits.append(terminator)
             }
             index = terminator + 1
         }

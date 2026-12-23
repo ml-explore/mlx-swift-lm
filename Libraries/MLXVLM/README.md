@@ -72,6 +72,7 @@ The following models have been tried:
 - mlx-community/gemma-3-27b-it-qat-4bit
 - HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx
 - mlx-community/Muse-Glimmer-30B-4bit
+- meta-models/Muse-Glimmer-1.5-30B-INT4
 - mlx-community/Inkling-2-Mini-4bit
 - ibm-granite/granite-docling-v2-500m-mlx
 - ibm-granite/granite-docling-v2-2b-mlx
