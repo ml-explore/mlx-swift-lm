@@ -250,10 +250,12 @@ let (loadedCache, metadata) = try loadPromptCache(url: fileURL)
 Cache files are `.safetensors` format with metadata.
 
 A `PromptCacheSnapshot` keeps a cache with its model state and, optionally, the tokens
-it represents. `ChatSession.detachCache()` returns one with its tokens, and
-`ChatSession.attachCache(_:)` matches them to the session's transcript, so a saved
-conversation resumes where its cache ends. `ChatSession.preambleCache()` returns the cache
-after the instructions and the tools, which a new conversation with them resumes from:
+it represents. `ChatSession.cache.detach()` returns one with its tokens, and
+`ChatSession.cache.attach(_:)` matches them to the session's transcript, so a saved
+conversation resumes where its cache ends. `ChatSession.cache.preamble()` returns the cache
+after the instructions and the tools, which a new conversation with them resumes from.
+`ChatSession.cache.turn()` returns the cache before the reply to the last user message, which
+the same conversation resumes from even when its cache cannot trim:
 
 ```swift
 try savePromptCache(url: fileURL, snapshot: snapshot)

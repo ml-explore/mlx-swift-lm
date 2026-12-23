@@ -309,13 +309,13 @@ final class ChatSessionCheckpointTests: XCTestCase {
         let instructions = String(repeating: "word ", count: 30)
         let (session, model) = try makeSession(reply: "answer", instructions: instructions)
         _ = try await respond(session, to: firstQuestion)
-        let copied = await session.preambleCache()
+        let copied = await session.cache.preamble()
         let tokens = copied?.tokens
 
         // A cleared fork stands for a new session with the same configuration and model.
         let next = await session.fork(history: [])
         await next.clear()
-        try await next.attachCache(try XCTUnwrap(copied))
+        try await next.cache.attach(try XCTUnwrap(copied))
         model.clearForwards()
         let reply = try await respond(next, to: "reason")
 
@@ -335,8 +335,8 @@ final class ChatSessionCheckpointTests: XCTestCase {
         _ = try await respond(session, to: firstQuestion)
         let next = await session.fork(history: [])
         await next.clear()
-        let copied = await session.preambleCache()
-        try await next.attachCache(try XCTUnwrap(copied))
+        let copied = await session.cache.preamble()
+        try await next.cache.attach(try XCTUnwrap(copied))
 
         let first = try await respond(next, to: "reason")
         _ = try await respond(cold, to: "reason")
@@ -358,14 +358,14 @@ final class ChatSessionCheckpointTests: XCTestCase {
         let instructions = String(repeating: "word ", count: 30)
         let (session, model) = try makeSession(reply: "answer", instructions: instructions)
         _ = try await respond(session, to: firstQuestion)
-        let copied = await session.preambleCache()
+        let copied = await session.cache.preamble()
         let tokens = copied?.tokens
         let next = await session.fork(history: [])
         await next.clear()
-        try await next.attachCache(try XCTUnwrap(copied))
+        try await next.cache.attach(try XCTUnwrap(copied))
         _ = try await respond(next, to: "reason")
 
-        let again = await next.preambleCache()
+        let again = await next.cache.preamble()
         let fork = await next.fork(history: [])
         model.clearForwards()
         let reply = try await respond(fork, to: "answer")
@@ -385,7 +385,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
         _ = try await respond(untouched, to: firstQuestion)
         _ = try await respond(session, to: firstQuestion)
 
-        _ = await session.preambleCache()
+        _ = await session.cache.preamble()
         untouchedModel.clearForwards()
         model.clearForwards()
         let expected = try await respond(untouched, to: "word")
@@ -404,11 +404,11 @@ final class ChatSessionCheckpointTests: XCTestCase {
             recurrentState: false)
         _ = try await respond(session, to: firstQuestion)
         let status = try await session.cacheStatus()
-        let copied = await session.preambleCache()
+        let copied = await session.cache.preamble()
 
         let next = await session.fork(history: [])
         await next.clear()
-        try await next.attachCache(try XCTUnwrap(copied))
+        try await next.cache.attach(try XCTUnwrap(copied))
         model.clearForwards()
         let reply = try await respond(next, to: "reason")
 
@@ -425,9 +425,85 @@ final class ChatSessionCheckpointTests: XCTestCase {
         let (session, _) = try makeSession(
             reply: "answer", instructions: String(repeating: "word ", count: 30))
 
-        let preamble = await session.preambleCache()
+        let preamble = await session.cache.preamble()
 
         XCTAssertNil(preamble)
+    }
+
+    func testTheTurnCacheResumesTheConversationInAnotherSession() async throws {
+        // A wrapped window with and without recurrent state: neither can trim to the turn.
+        for recurrentState in [true, false] {
+            let reply = "<think>\nreason\n</think>\n\nanswer"
+            let instructions = String(repeating: "word ", count: 30)
+            let (warm, warmModel) = try makeSession(
+                reply: reply, instructions: instructions, recurrentState: recurrentState)
+            let (session, model) = try makeSession(
+                reply: reply, instructions: instructions, recurrentState: recurrentState)
+            let first = try await respond(session, to: firstQuestion)
+            _ = try await respond(warm, to: firstQuestion)
+            let copied = await session.cache.turn()
+            let tokens = copied?.tokens
+
+            // A cleared fork stands for a new session with the same configuration and model.
+            let blank = await session.fork(history: [])
+            await blank.clear()
+            let resumed = await blank.fork(history: [
+                .user(firstQuestion), .assistant(first.text),
+            ])
+            try await resumed.cache.attach(try XCTUnwrap(copied))
+            model.clearForwards()
+            warmModel.clearForwards()
+            let next = try await respond(resumed, to: "word")
+            let expected = try await respond(warm, to: "word")
+
+            let firstPrompt = try render([("system", instructions), ("user", firstQuestion)])
+            let secondPrompt = try render([
+                ("system", instructions), ("user", firstQuestion), ("assistant", first.text),
+                ("user", "word"),
+            ])
+            XCTAssertEqual(tokens, Array(firstPrompt.dropLast()), "\(recurrentState)")
+            XCTAssertEqual(next.info.cachedPromptTokenCount, firstPrompt.count - 1)
+            XCTAssertEqual(next.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount)
+            XCTAssertEqual(next.text, expected.text)
+            assertResumes(model, from: firstPrompt.count - 1, of: secondPrompt)
+        }
+    }
+
+    func testTakingTheTurnCacheKeepsTheSessionCache() async throws {
+        let (untouched, untouchedModel) = try makeSession(reply: "answer")
+        let (session, model) = try makeSession(reply: "answer")
+        _ = try await respond(untouched, to: firstQuestion)
+        _ = try await respond(session, to: firstQuestion)
+        let before = try await session.cacheStatus()
+
+        let copied = await session.cache.turn()
+        let after = try await session.cacheStatus()
+        untouchedModel.clearForwards()
+        model.clearForwards()
+        let expected = try await respond(untouched, to: "word")
+        let reply = try await respond(session, to: "word")
+
+        XCTAssertNotNil(copied)
+        XCTAssertEqual(after.processedTokenCount, before.processedTokenCount)
+        XCTAssertEqual(after.checkpoint?.tokens, before.checkpoint?.tokens)
+        XCTAssertGreaterThan(expected.info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount)
+        XCTAssertEqual(
+            model.forwards.first?.stateBefore, untouchedModel.forwards.first?.stateBefore)
+    }
+
+    func testThereIsNoTurnCacheBeforeTheFirstResponseOrForACacheThatTrims() async throws {
+        let (fresh, _) = try makeSession(reply: "answer")
+        let (trimmable, _) = try makeSession(
+            reply: "answer", instructions: String(repeating: "word ", count: 30),
+            slidingWindowPattern: 1, recurrentState: false)
+        _ = try await respond(trimmable, to: firstQuestion)
+
+        let none = await fresh.cache.turn()
+        let trimmed = await trimmable.cache.turn()
+
+        XCTAssertNil(none)
+        XCTAssertNil(trimmed)
     }
 
     func testAForkWithOtherInstructionsDoesNotResumeAfterThePreamble() async throws {

@@ -215,7 +215,7 @@ public final class ChatSession {
         var uncommittedTokens: [Int] = []
 
         /// `false` after ``ChatSession/fork(history:)`` or
-        /// ``ChatSession/attachCache(_:)`` pairs the cache with a
+        /// ``ChatSession/PromptCache/attach(_:)`` pairs the cache with a
         /// transcript it was not built from. Until the next prompt is reconciled,
         /// only an exact token match can reuse it.
         var transcriptBuiltCache = true
@@ -619,7 +619,7 @@ public final class ChatSession {
         let allowsMTPRecovery: Bool?
     }
 
-    private enum Cache {
+    private enum CacheContent {
         /// `state` is the per-call model state (e.g. M-RoPE rope deltas)
         /// from the last prefill against this cache. It must survive across
         /// turns: without it, a model that anchors positions on carried
@@ -635,7 +635,7 @@ public final class ChatSession {
         }
 
         /// A copy that shares no mutable state with this cache.
-        func copy() -> Cache {
+        func copy() -> CacheContent {
             guard case .kvcache(let stored) = self else { return self }
             return .kvcache(stored.copy())
         }
@@ -646,7 +646,7 @@ public final class ChatSession {
         /// placeholder renders the same tokens for different pixels. A
         /// transcript with media on either side therefore starts cold, and
         /// nothing is copied.
-        func replacingTranscript(with history: [Chat.Message]) -> Cache {
+        func replacingTranscript(with history: [Chat.Message]) -> CacheContent {
             guard case .kvcache(let stored) = self,
                 let conversation = stored.conversation,
                 !conversation.messages.carriesMedia, !history.carriesMedia
@@ -676,13 +676,16 @@ public final class ChatSession {
                 cache: stored.main.cache, state: stored.state, tokens: stored.representedTokens)
         }
 
-        /// A copy of the cache as it stood after the instructions and the tools, or `nil` when the
-        /// session kept no checkpoint there.
-        func preamble() -> PromptCacheSnapshot? {
-            guard case .kvcache(let stored) = self, stored.conversation?.checkpoints.preamble != nil
+        /// A copy of the cache as it stood at the checkpoint `place` selects, or `nil` when the
+        /// session kept no checkpoint there. The cache itself is untouched.
+        func snapshot(
+            at place: KeyPath<Conversation.Checkpoints, Conversation.Checkpoint?>
+        ) -> PromptCacheSnapshot? {
+            guard case .kvcache(let stored) = self,
+                stored.conversation?.checkpoints[keyPath: place] != nil
             else { return nil }
             let copy = stored.copy()
-            guard let checkpoint = copy.conversation?.checkpoints.preamble,
+            guard let checkpoint = copy.conversation?.checkpoints[keyPath: place],
                 copy.main.restore(checkpoint.prefill.cache),
                 copy.main.processedTokenCount == checkpoint.tokens.count
             else { return nil }
@@ -700,7 +703,7 @@ public final class ChatSession {
             _ promptCache: consuming PromptCacheSnapshot,
             transcript: [Chat.Message]?,
             plan: KVCachePlan
-        ) throws -> Cache {
+        ) throws -> CacheContent {
             let cache = try plan.validated(promptCache.cache)
             // Each response uses the cache on another thread.
             eval(cache)
@@ -730,7 +733,7 @@ public final class ChatSession {
     private let model: ModelContainer
     public var instructions: String?
     private let steeringRequests = SessionSteering()
-    private let cache: SerialAccessContainer<Cache>
+    private let cacheContent: SerialAccessContainer<CacheContent>
     private let loadedDraftModel: SerialAccessContainer<ModelContainer?>
     public var processing: UserInput.Processing
     public var generateParameters: GenerateParameters
@@ -764,7 +767,7 @@ public final class ChatSession {
     /// planned by the current ``generateParameters``.
     public nonisolated(nonsending) func cacheStatus() async throws -> KVCacheStatus {
         let parameters = generateParameters
-        if let realized = await cache.read({ cache -> KVCacheStatus? in
+        if let realized = await cacheContent.read({ cache -> KVCacheStatus? in
             guard case .kvcache(let stored) = cache else { return nil }
             return KVCacheStatus(
                 cache: stored.main.cache,
@@ -810,7 +813,7 @@ public final class ChatSession {
     ) {
         self.model = model
         self.instructions = instructions
-        self.cache = .init(.empty)
+        self.cacheContent = .init(.empty)
         self.loadedDraftModel = .init(speculativeDecoding?.draftModel)
         self.processing = processing
         self.generateParameters = generateParameters
@@ -846,7 +849,7 @@ public final class ChatSession {
     ) {
         self.model = ModelContainer(context: model)
         self.instructions = instructions
-        self.cache = .init(.empty)
+        self.cacheContent = .init(.empty)
         self.loadedDraftModel = .init(speculativeDecoding?.draftModel)
         self.processing = processing
         self.generateParameters = generateParameters
@@ -886,7 +889,7 @@ public final class ChatSession {
     ) {
         self.model = model
         self.instructions = instructions
-        self.cache = .init(.history(history))
+        self.cacheContent = .init(.history(history))
         self.loadedDraftModel = .init(speculativeDecoding?.draftModel)
         self.processing = processing
         self.generateParameters = generateParameters
@@ -926,7 +929,7 @@ public final class ChatSession {
     ) {
         self.model = ModelContainer(context: model)
         self.instructions = instructions
-        self.cache = .init(.history(history))
+        self.cacheContent = .init(.history(history))
         self.loadedDraftModel = .init(speculativeDecoding?.draftModel)
         self.processing = processing
         self.generateParameters = generateParameters
@@ -940,7 +943,7 @@ public final class ChatSession {
     /// Initialize the `ChatSession` with a pre-built KV cache.
     ///
     /// This enables prefix caching: build a KV cache from a long shared context (e.g. a
-    /// system prompt and document) once, save it via ``saveCache(to:)``, and restore it
+    /// system prompt and document) once, save it via ``PromptCache/save(to:)``, and restore it
     /// across multiple sessions to avoid re-prefilling the same tokens each time.
     ///
     /// > Important: If the cache was built from a session that already included system
@@ -990,7 +993,7 @@ public final class ChatSession {
         self.instructions = instructions
         // Each response uses the cache on another thread, and a fork shares its arrays.
         eval(cache)
-        self.cache = .init(
+        self.cacheContent = .init(
             .kvcache(
                 .init(
                     cache: cache,
@@ -1009,7 +1012,7 @@ public final class ChatSession {
     /// Initialize the `ChatSession` with a pre-built KV cache.
     ///
     /// This enables prefix caching: build a KV cache from a long shared context (e.g. a
-    /// system prompt and document) once, save it via ``saveCache(to:)``, and restore it
+    /// system prompt and document) once, save it via ``PromptCache/save(to:)``, and restore it
     /// across multiple sessions to avoid re-prefilling the same tokens each time.
     ///
     /// > Important: If the cache was built from a session that already included system
@@ -1059,7 +1062,7 @@ public final class ChatSession {
         self.instructions = instructions
         // Each response uses the cache on another thread, and a fork shares its arrays.
         eval(cache)
-        self.cache = .init(
+        self.cacheContent = .init(
             .kvcache(
                 .init(
                     cache: cache,
@@ -1147,10 +1150,10 @@ public final class ChatSession {
     }
 
     /// A session configured like `source` that starts from `cache`.
-    private init(forking source: ChatSession, cache: Cache) {
+    private init(forking source: ChatSession, cache: CacheContent) {
         self.model = source.model
         self.instructions = source.instructions
-        self.cache = .init(cache)
+        self.cacheContent = .init(cache)
         // The same configuration loads the same draft model, so the sessions share it.
         self.loadedDraftModel = source.loadedDraftModel
         self.processing = source.processing
@@ -1483,7 +1486,7 @@ public final class ChatSession {
             [
                 model,
                 instructions, processing, tools, toolDispatch,
-                additionalContext, cache, loadedDraftModel, generateParameters = parameters,
+                additionalContext, cacheContent, loadedDraftModel, generateParameters = parameters,
                 components, speculativeDecoding, steeringRequests
             ] in
             defer {
@@ -1497,7 +1500,7 @@ public final class ChatSession {
                 let toolValidationSchemas: [ToolSpec]? =
                     toolDispatch == nil ? tools : (tools ?? [])
 
-                try await cache.update { cache in
+                try await cacheContent.update { cache in
                     steeringRequests.start(steering)
 
                     // these are all Sendable
@@ -2102,7 +2105,7 @@ public final class ChatSession {
                             }
                             // A cache that trims back to any prefix needs no checkpoint to
                             // rewrite a turn. It still records the preamble, for
-                            // `preambleCache()`: its checkpoint holds only where to trim.
+                            // `cache.preamble()`: its checkpoint holds only where to trim.
                             let canCheckpointPreamble =
                                 generateParameters.prefill.chunking == .balanced
                                 && !containsNewMedia && !carriesPreparedMedia
@@ -2662,7 +2665,7 @@ public final class ChatSession {
 
     /// Clear the session history and cache, preserving system instructions.
     public func clear() async {
-        await cache.update { cache in
+        await cacheContent.update { cache in
             cache = .empty
         }
     }
@@ -2673,11 +2676,11 @@ public final class ChatSession {
     /// transcript, as a session initialized with that history would. This does not preserve
     /// exact warm-cache continuation or clear the process-wide allocator cache. Retained media
     /// and caches shared with forks may keep memory alive. To resume warm instead, move the
-    /// cache out with ``detachCache()`` and back with ``attachCache(_:)``.
+    /// cache out with ``PromptCache/detach()`` and back with ``PromptCache/attach(_:)``.
     ///
     /// - Throws: ``ChatSessionError/noHistoryAvailable`` for a raw cache without a transcript.
     public nonisolated(nonsending) func evict() async throws {
-        try await cache.update { cache in
+        try await cacheContent.update { cache in
             guard case .kvcache(let stored) = cache else { return }
             guard stored.conversation != nil else {
                 throw ChatSessionError.noHistoryAvailable
@@ -2711,7 +2714,7 @@ public final class ChatSession {
     ) async throws -> Int {
         guard speculativeDecoding == nil else { return 0 }
         let results = SendableBox(results)
-        return try await cache.update {
+        return try await cacheContent.update {
             [model, instructions, processing, tools, additionalContext, generateParameters]
             cache in
             guard case .kvcache(var stored) = cache, stored.draft == nil,
@@ -2773,105 +2776,44 @@ public final class ChatSession {
     ///   this one
     /// - Returns: a session that owns a copy of this session's cache
     public nonisolated(nonsending) func fork(history: [Chat.Message]? = nil) async -> ChatSession {
-        let forked = await cache.read { cache in
+        let forked = await cacheContent.read { cache in
             SendableBox(history.map(cache.replacingTranscript) ?? cache.copy())
         }.consume()
         return ChatSession(forking: self, cache: forked)
     }
 
+    /// The session's prompt cache: copies of its checkpoints, and moving the cache in and out.
+    ///
+    /// ```swift
+    /// // Keep where an idle conversation stands, also across a relaunch:
+    /// if let turn = await session.cache.turn() {
+    ///     try savePromptCache(url: url, snapshot: turn)
+    /// }
+    ///
+    /// // Later:
+    /// let resumed = ChatSession(model, instructions: instructions, history: history)
+    /// try await resumed.cache.attach(loadPromptCacheSnapshot(url: url))
+    /// ```
+    public var cache: PromptCache { PromptCache(session: self) }
+
     /// Move this session's cache out, keeping the conversation it holds.
-    ///
-    /// The session can still respond: without a cache, its next response prefills the whole
-    /// conversation, as after ``evict()``. Attaching the snapshot again with ``attachCache(_:)``
-    /// can avoid that, so an application can keep the caches of idle conversations outside their
-    /// sessions — on disk with ``savePromptCache(url:snapshot:)``, for example — and bring one
-    /// back when its conversation resumes. Moving copies nothing, and the snapshot can be
-    /// handed to another task to write.
-    ///
-    /// The snapshot carries the tokens its cache represents, or none when the session cannot
-    /// vouch for them, as for a session restored from a raw cache.
-    ///
-    /// The snapshot omits the draft cache and any MTP drafter continuation. After reattaching
-    /// it, the session may reuse a matching main cache prefix with or without speculation,
-    /// depending on the drafter. Some drafters require a full prefill to resume speculation.
-    ///
-    /// The snapshot also omits checkpoints. If the prompt diverges beyond where the cache
-    /// can trim, as when a template drops a past reply's reasoning, the session rebuilds
-    /// the cache after an attach. A response in progress finishes before the cache is moved.
-    ///
-    /// - Returns: the session's cache, or `nil` when it holds none
+    @available(*, deprecated, renamed: "cache.detach()")
     public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
-        await cache.update { cache in
-            SendableBox(cache.detach())
-        }.consume()
+        await cache.detach()
     }
 
     /// Copy this session's cache as it stood after the instructions and the tools.
-    ///
-    /// Every conversation with the same instructions and tools starts with these tokens, so a
-    /// new conversation can continue from the copy instead of prefilling them, also after a
-    /// relaunch:
-    ///
-    /// ```swift
-    /// if let preamble = await session.preambleCache() {
-    ///     try savePromptCache(url: url, snapshot: preamble)
-    /// }
-    ///
-    /// // Later, or after a relaunch:
-    /// let next = ChatSession(model, instructions: instructions, tools: tools)
-    /// try await next.attachCache(loadPromptCacheSnapshot(url: url))
-    /// _ = try await next.respond(to: "What is the weather like?")  // prefills only the message
-    /// ```
-    ///
-    /// A conversation with other instructions or tools reuses only the tokens it shares with the
-    /// copy. A session that continues from the copy takes the checkpoints of a session that
-    /// prefilled the preamble, so its next turns and its forks resume from the same places. The
-    /// session keeps its own cache. A response in progress finishes before the copy.
-    ///
-    /// - Returns: the copy, or `nil` when the session kept no checkpoint after the instructions,
-    ///   as before its first response to a user message
+    @available(*, deprecated, renamed: "cache.preamble()")
     public nonisolated(nonsending) func preambleCache() async -> sending PromptCacheSnapshot? {
-        await cache.read { cache in
-            SendableBox(cache.preamble())
-        }.consume()
+        await cache.preamble()
     }
 
-    /// Continue from a cache built elsewhere, such as one taken with ``detachCache()``.
-    ///
-    /// The cache replaces the one the session holds, and its tokens are matched to the prompt
-    /// the session renders, as for ``fork(history:)``: the next response reuses the cache up to
-    /// the first token that differs and prefills the rest. A cache saved to disk therefore
-    /// resumes its conversation in a new session:
-    ///
-    /// ```swift
-    /// let promptCache = try loadPromptCacheSnapshot(url: url)
-    /// let session = ChatSession(model, instructions: instructions, history: history)
-    /// try await session.attachCache(promptCache)
-    /// ```
-    ///
-    /// A transcript with images, videos or audios starts from an empty cache instead: their
-    /// placeholder tokens are the same for different media, so they cannot prove the cache
-    /// matches. A snapshot without tokens has nothing to match, so it continues as a fragment,
-    /// like a session created with a `promptCache`, and only a session without a transcript
-    /// accepts it.
-    ///
-    /// The cache must come from this model. The next response rebuilds a cache whose plan or
-    /// layer kinds differ from the ones the session's ``generateParameters`` create, as it does
-    /// when a cached conversation's configuration changes. A response in progress finishes
-    /// before the cache is replaced.
-    ///
-    /// - Parameter promptCache: the cache to continue from
-    /// - Throws: if the cache does not fit the session's cache configuration, its tokens
-    ///   disagree with the positions it holds, or it has no tokens and the session holds a
-    ///   transcript
+    /// Continue from a cache built elsewhere, such as one taken with ``PromptCache/detach()``.
+    @available(*, deprecated, renamed: "cache.attach(_:)")
     public nonisolated(nonsending) func attachCache(
         _ promptCache: consuming PromptCacheSnapshot
     ) async throws {
-        let plan = try generateParameters.kvCachePlan()
-        let promptCache = SendableBox(promptCache)
-        try await cache.update { cache in
-            cache = try .adopting(promptCache.consume(), transcript: cache.transcript, plan: plan)
-        }
+        try await cache.attach(promptCache)
     }
 
     /// Wait for registered response runners and exclusive access to the KVCache.
@@ -2879,7 +2821,7 @@ public final class ChatSession {
     /// Use this after cancelling a stream consumer to await inference and GPU cleanup.
     nonisolated(nonsending) public func synchronize() async {
         await steeringRequests.synchronize()
-        await cache.read { _ in }
+        await cacheContent.read { _ in }
     }
 
     /// Return the legacy runtime-only view of the configured KV-cache strategy.
@@ -2889,7 +2831,7 @@ public final class ChatSession {
     @available(*, deprecated, message: "Use cacheStatus() for unified cache diagnostics.")
     public func kvCacheRuntimeReport() async throws -> KVCacheRuntimeReport? {
         let kvCachePlan = try generateParameters.kvCachePlan()
-        return try await cache.read { cache in
+        return try await cacheContent.read { cache in
             guard case .kvcache(let stored) = cache else { return nil }
             try stored.requirePlan(kvCachePlan)
             _ = try stored.main.plan.validated(stored.main.cache)
@@ -2903,7 +2845,7 @@ public final class ChatSession {
     func withCache<R: Sendable>(_ body: @Sendable ([KVCache]?) async throws -> R) async rethrows
         -> R?
     {
-        try await cache.read { cache in
+        try await cacheContent.read { cache in
             switch cache {
             case .kvcache(let stored):
                 return try await body(stored.main.cache)
@@ -2915,7 +2857,7 @@ public final class ChatSession {
 
     /// Return model-wide cache progress for test support.
     func cacheProgress() async -> (main: Int, draft: Int?)? {
-        await cache.read { cache in
+        await cacheContent.read { cache in
             guard case .kvcache(let stored) = cache else { return nil }
             return (
                 main: stored.main.processedTokenCount,
@@ -2941,37 +2883,15 @@ public final class ChatSession {
     }
 
     /// Saves the current KV cache to disk.
-    ///
-    /// Use ``loadPromptCacheSnapshot(url:)`` and an initializer that accepts a
-    /// `promptCache` to restore the saved cache and model state in a future session.
-    ///
-    /// > Important: This saves the KV state and the tokens it represents, not the structured
-    /// > transcript retained by `ChatSession`. A session created with the loaded snapshot
-    /// > therefore uses fragment-based continuation and is not suitable for
-    /// > conversation-aware structured tool continuations. Persist the messages separately,
-    /// > restore them with a history initializer, and hand that session the snapshot with
-    /// > ``attachCache(_:)`` when the transcript is required.
-    ///
-    /// - Parameter url: the file URL to write the cache to
-    /// - Throws: ``ChatSessionError/noCacheAvailable`` if no generation has occurred yet,
-    ///   or any error thrown by the underlying file write
+    @available(*, deprecated, renamed: "cache.save(to:)")
     public func saveCache(to url: URL) async throws {
-        try await cache.read { cache in
-            switch cache {
-            case .kvcache(let stored):
-                try savePromptCache(
-                    url: url, cache: stored.main.cache, state: stored.state,
-                    tokens: stored.representedTokens)
-            default:
-                throw ChatSessionError.noCacheAvailable
-            }
-        }
+        try await cache.save(to: url)
     }
 }
 
 /// Errors thrown by ``ChatSession``.
 public enum ChatSessionError: LocalizedError {
-    /// ``ChatSession/saveCache(to:)`` was called before any generation occurred.
+    /// ``ChatSession/PromptCache/save(to:)`` was called before any generation occurred.
     case noCacheAvailable
     /// A raw cache has no transcript from which to rebuild after eviction, or after a
     /// cancelled prefill left it unusable.
@@ -2987,7 +2907,7 @@ public enum ChatSessionError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .noCacheAvailable:
-            "No KV cache is available. Call respond() or streamResponse() before saveCache(to:)."
+            "No KV cache is available. Call respond() or streamResponse() before cache.save(to:)."
         case .noHistoryAvailable:
             "Cannot rebuild a cache without its conversation history. Clear the session to start a new conversation, or restore the prompt cache in a new session."
         case .emptyPreparedInput:
@@ -3005,5 +2925,173 @@ extension [Chat.Message] {
     /// carries any cannot be matched to a cache token by token.
     fileprivate var carriesMedia: Bool {
         contains { !$0.images.isEmpty || !$0.videos.isEmpty || !$0.audios.isEmpty }
+    }
+}
+
+extension ChatSession {
+    /// A view of a ``ChatSession``'s prompt cache, from ``ChatSession/cache``.
+    ///
+    /// Each method waits for a response in progress to finish. The copies, ``preamble()`` and
+    /// ``turn()``, leave the session's cache as it is. A copy holds the cache, its model state
+    /// and the tokens it represents, so ``savePromptCache(url:snapshot:)`` can write it and
+    /// ``attach(_:)`` can resume from it, in this session or another one of the same model.
+    public struct PromptCache {
+        fileprivate let session: ChatSession
+
+        /// Copy the cache as it stood after the instructions and the tools.
+        ///
+        /// Every conversation with the same instructions and tools starts with these tokens, so a
+        /// new conversation can continue from the copy instead of prefilling them, also after a
+        /// relaunch:
+        ///
+        /// ```swift
+        /// if let preamble = await session.cache.preamble() {
+        ///     try savePromptCache(url: url, snapshot: preamble)
+        /// }
+        ///
+        /// // Later, or after a relaunch:
+        /// let next = ChatSession(model, instructions: instructions, tools: tools)
+        /// try await next.cache.attach(loadPromptCacheSnapshot(url: url))
+        /// _ = try await next.respond(to: "What is the weather like?")  // prefills only the message
+        /// ```
+        ///
+        /// A conversation with other instructions or tools reuses only the tokens it shares with
+        /// the copy. A session that continues from the copy takes the checkpoints of a session
+        /// that prefilled the preamble, so its next turns and its forks resume from the same
+        /// places.
+        ///
+        /// - Returns: the copy, or `nil` when the session kept no checkpoint after the
+        ///   instructions, as before its first response to a user message
+        public nonisolated(nonsending) func preamble() async -> sending PromptCacheSnapshot? {
+            await session.cacheContent.read { cache in
+                SendableBox(cache.snapshot(at: \.preamble))
+            }.consume()
+        }
+
+        /// Copy the cache as it stood before the reply to the last user message.
+        ///
+        /// Every later prompt of the conversation starts with these tokens, even when the chat
+        /// template renders the reply differently, as when it drops the reply's reasoning. A
+        /// session that holds the conversation and continues from the copy therefore prefills
+        /// only that reply and what follows it, for any cache: one that cannot trim, such as a
+        /// rotated sliding window or the state of a recurrent layer, resumes too.
+        ///
+        /// ```swift
+        /// // Keep an idle conversation, also across a relaunch:
+        /// if let turn = await session.cache.turn() {
+        ///     try savePromptCache(url: url, snapshot: turn)
+        /// }
+        ///
+        /// // Later:
+        /// let resumed = ChatSession(model, instructions: instructions, history: history)
+        /// try await resumed.cache.attach(loadPromptCacheSnapshot(url: url))
+        /// ```
+        ///
+        /// The session keeps this checkpoint only for a cache that cannot trim back to every
+        /// prefix. A cache that can trim needs none: ``detach()`` on a ``ChatSession/fork(history:)``
+        /// gives the whole cache, and the next prompt trims it to where the two differ.
+        ///
+        /// - Returns: the copy, or `nil` when the session kept no checkpoint before the reply,
+        ///   as for a cache that can trim, a prompt with media, or a session with a draft model
+        public nonisolated(nonsending) func turn() async -> sending PromptCacheSnapshot? {
+            await session.cacheContent.read { cache in
+                SendableBox(cache.snapshot(at: \.turn))
+            }.consume()
+        }
+
+        /// Move the cache out, keeping the conversation it holds.
+        ///
+        /// The session can still respond: without a cache, its next response prefills the whole
+        /// conversation, as after ``ChatSession/evict()``. Attaching the snapshot again with
+        /// ``attach(_:)`` can avoid that, so an application can keep the caches of idle
+        /// conversations outside their sessions — on disk with
+        /// ``savePromptCache(url:snapshot:)``, for example — and bring one back when its
+        /// conversation resumes. Moving copies nothing, and the snapshot can be handed to
+        /// another task to write.
+        ///
+        /// The snapshot carries the tokens its cache represents, or none when the session cannot
+        /// vouch for them, as for a session restored from a raw cache.
+        ///
+        /// The snapshot omits the draft cache and any MTP drafter continuation. After
+        /// reattaching it, the session may reuse a matching main cache prefix with or without
+        /// speculation, depending on the drafter. Some drafters require a full prefill to resume
+        /// speculation.
+        ///
+        /// The snapshot also omits checkpoints. If the prompt diverges beyond where the cache
+        /// can trim, as when a template drops a past reply's reasoning, the session rebuilds
+        /// the cache after an attach. ``turn()`` gives a copy that resumes such a cache.
+        ///
+        /// - Returns: the session's cache, or `nil` when it holds none
+        public nonisolated(nonsending) func detach() async -> sending PromptCacheSnapshot? {
+            await session.cacheContent.update { cache in
+                SendableBox(cache.detach())
+            }.consume()
+        }
+
+        /// Continue from a cache built elsewhere, such as one taken with ``detach()``.
+        ///
+        /// The cache replaces the one the session holds, and its tokens are matched to the prompt
+        /// the session renders, as for ``ChatSession/fork(history:)``: the next response reuses
+        /// the cache up to the first token that differs and prefills the rest. A cache saved to
+        /// disk therefore resumes its conversation in a new session:
+        ///
+        /// ```swift
+        /// let promptCache = try loadPromptCacheSnapshot(url: url)
+        /// let session = ChatSession(model, instructions: instructions, history: history)
+        /// try await session.cache.attach(promptCache)
+        /// ```
+        ///
+        /// A transcript with images, videos or audios starts from an empty cache instead: their
+        /// placeholder tokens are the same for different media, so they cannot prove the cache
+        /// matches. A snapshot without tokens has nothing to match, so it continues as a
+        /// fragment, like a session created with a `promptCache`, and only a session without a
+        /// transcript accepts it.
+        ///
+        /// The cache must come from this model. The next response rebuilds a cache whose plan or
+        /// layer kinds differ from the ones the session's ``ChatSession/generateParameters``
+        /// create, as it does when a cached conversation's configuration changes.
+        ///
+        /// - Parameter promptCache: the cache to continue from
+        /// - Throws: if the cache does not fit the session's cache configuration, its tokens
+        ///   disagree with the positions it holds, or it has no tokens and the session holds a
+        ///   transcript
+        public nonisolated(nonsending) func attach(
+            _ promptCache: consuming PromptCacheSnapshot
+        ) async throws {
+            let plan = try session.generateParameters.kvCachePlan()
+            let promptCache = SendableBox(promptCache)
+            try await session.cacheContent.update { cache in
+                cache = try .adopting(
+                    promptCache.consume(), transcript: cache.transcript, plan: plan)
+            }
+        }
+
+        /// Save the cache to disk.
+        ///
+        /// Use ``loadPromptCacheSnapshot(url:)`` and an initializer that accepts a `promptCache`
+        /// to restore the saved cache and model state in a future session.
+        ///
+        /// > Important: This saves the KV state and the tokens it represents, not the structured
+        /// > transcript retained by `ChatSession`. A session created with the loaded snapshot
+        /// > therefore uses fragment-based continuation and is not suitable for
+        /// > conversation-aware structured tool continuations. Persist the messages separately,
+        /// > restore them with a history initializer, and hand that session the snapshot with
+        /// > ``attach(_:)`` when the transcript is required.
+        ///
+        /// - Parameter url: the file URL to write the cache to
+        /// - Throws: ``ChatSessionError/noCacheAvailable`` if no generation has occurred yet,
+        ///   or any error thrown by the underlying file write
+        public func save(to url: URL) async throws {
+            try await session.cacheContent.read { cache in
+                switch cache {
+                case .kvcache(let stored):
+                    try savePromptCache(
+                        url: url, cache: stored.main.cache, state: stored.state,
+                        tokens: stored.representedTokens)
+                default:
+                    throw ChatSessionError.noCacheAvailable
+                }
+            }
+        }
     }
 }

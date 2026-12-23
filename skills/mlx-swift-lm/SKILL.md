@@ -328,26 +328,31 @@ resumes the conversation without prefilling it. The snapshot carries the tokens 
 represents, so it can be saved to disk and restored in a later launch.
 
 ```swift
-if let promptCache = await session.detachCache() {
+if let promptCache = await session.cache.detach() {
     try savePromptCache(url: fileURL, snapshot: promptCache)
 }
 
 let resumed = ChatSession(modelContainer, history: history)
-try await resumed.attachCache(try loadPromptCacheSnapshot(url: fileURL))
+try await resumed.cache.attach(try loadPromptCacheSnapshot(url: fileURL))
 ```
 
-A new conversation shares only the instructions and the tools. `preambleCache()` copies the
+A new conversation shares only the instructions and the tools. `session.cache.preamble()` copies the
 cache as it stood after them, so a new session, also in a later launch, prefills only its
 messages. The session keeps its own cache.
 
 ```swift
-if let preamble = await session.preambleCache() {
+if let preamble = await session.cache.preamble() {
     try savePromptCache(url: preambleURL, snapshot: preamble)
 }
 
 let next = ChatSession(modelContainer, instructions: instructions, tools: tools)
-try await next.attachCache(try loadPromptCacheSnapshot(url: preambleURL))
+try await next.cache.attach(try loadPromptCacheSnapshot(url: preambleURL))
 ```
+
+`session.cache.turn()` copies the cache as it stood before the reply to the last user message.
+The same conversation resumes from it even when its cache cannot trim (a rotated sliding
+window, a recurrent layer). It is `nil` for a cache that can trim: use `cache.detach()` on a
+`fork()` there.
 
 ## 5. Secondary Workflow: VLM Inference
 
