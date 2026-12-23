@@ -473,6 +473,14 @@ public func initializeRope(
             base: base,
             scalingConfig: scalingConfig
         )
+    } else if ropeType == "dynamic" {
+        return DynamicNTKScalingRoPE(
+            dims: dims,
+            maxPositionEmbeddings: maxPositionEmbeddings ?? 2048,
+            traditional: traditional,
+            base: base,
+            factor: scalingConfig?["factor"]?.asFloat() ?? 1.0
+        )
     } else if ropeType == "llama3" {
         return Llama3RoPE(
             dims: dims,
