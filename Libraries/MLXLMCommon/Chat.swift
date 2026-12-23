@@ -89,15 +89,23 @@ public enum Chat: Sendable {
             Self(role: .system, content: content, images: images, videos: videos)
         }
 
+        /// An assistant turn.
+        ///
+        /// `reasoning` is what the model thought before `content`, for a caller that received the
+        /// two apart. It reaches the chat template as `reasoning_content` when the model's message
+        /// generator passes it on. An empty string is the same as `nil`.
         public static func assistant(
             _ content: String,
             images: [UserInput.Image] = [],
             videos: [UserInput.Video] = [],
-            toolCalls: [ToolCall]? = nil
+            toolCalls: [ToolCall]? = nil,
+            reasoning: String? = nil
         ) -> Self {
-            Self(
+            var message = Self(
                 role: .assistant, content: content, images: images, videos: videos,
                 tool: toolCalls.map { .calls($0) })
+            message.reasoning = reasoning?.isEmpty == false ? reasoning : nil
+            return message
         }
 
         public static func user(
@@ -167,7 +175,7 @@ extension MessageGenerator {
         return dictionary
     }
 
-    /// Adds reasoning the session recorded apart from the content, as `reasoning_content`.
+    /// Adds reasoning kept apart from the content, as `reasoning_content`.
     /// Qwen and Gemma 4 templates replay it; templates that do not read the key ignore it.
     package func addReasoning(to dictionary: inout Message, for message: Chat.Message) {
         if let reasoning = message.reasoning {
