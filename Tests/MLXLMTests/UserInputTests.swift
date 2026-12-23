@@ -197,19 +197,25 @@ public class UserInputTests: XCTestCase {
 
         let messages = Mistral3MessageGenerator().generate(messages: chat)
 
+        // Some Mistral 3 templates write a tool result with `|string`, so it is not a list.
         let expected: [[String: any Sendable]] = [
             [
                 "role": "tool",
-                "content": [
-                    [
-                        "type": "text",
-                        "text": "The weather is sunny, 14°C.",
-                    ]
-                ],
+                "content": "The weather is sunny, 14°C.",
             ]
         ]
 
         assertEqual(expected, messages)
+    }
+
+    public func testMistral3ToolResultWithImagesKeepsItsParts() {
+        var result = Chat.Message.tool("A screenshot.")
+        result.images = [.url(URL(fileURLWithPath: "/tmp/image.png"))]
+
+        let message = Mistral3MessageGenerator().generate(message: result)
+
+        let parts = message["content"] as? [[String: String]]
+        XCTAssertEqual(parts?.compactMap { $0["type"] }, ["image", "text"])
     }
 
     public func testCustomMessageGeneratorsPreserveToolMetadata() throws {
