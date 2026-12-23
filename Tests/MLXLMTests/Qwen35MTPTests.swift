@@ -464,6 +464,102 @@ struct Qwen35MTPMetalTests {
         #expect(state.cache.allSatisfy { $0.offset == 7 })
     }
 
+    /// The prefill pauses at each checkpoint in one forward per piece, and each checkpoint keeps
+    /// the target's hidden state of the last token it holds, as one forward over the prompt has it.
+    @Test
+    func testQwen35PrefillCheckpointsKeepTheBoundaryHiddenState() throws {
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(
+                qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                    .utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let prompt = MLXArray([Int32(1), 2, 3, 4, 5, 6])
+        var emitting = LMOutput.State()
+        emitting[mtpEmitFlagKey] = true
+        let hidden = try #require(
+            target(LMInput.Text(tokens: prompt[.newAxis]), cache: nil, state: emitting)
+                .state?[mtpLastHiddenStatesKey])
+
+        let parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+        let iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: prompt), mainModel: target,
+            drafter: MLXLLM.Qwen35MTPDraftModel(cfg),
+            mainCacheStorage: KVCacheStorage(
+                try target.newCache(parameters: parameters), plan: try parameters.kvCachePlan()),
+            parameters: parameters, blockSize: 2, checkpointsAt: [2, 4])
+
+        #expect(iterator.prefillCheckpoints.map(\.cache.processedTokenCount) == [2, 4])
+        for (checkpoint, position) in zip(iterator.prefillCheckpoints, [2, 4]) {
+            let boundaryHidden = try #require(checkpoint.boundaryHidden)
+            #expect(
+                allClose(
+                    boundaryHidden, hidden[0..., (position - 1) ..< position, 0...], atol: 1e-4
+                )
+                .item(Bool.self))
+        }
+        #expect(iterator.passthroughReason == nil)
+    }
+
+    /// A drafter that returns to an earlier boundary holds the cache of one that stopped there,
+    /// so it drafts the same after the same suffix.
+    @Test
+    func testQwen35TextDrafterRewindsToAnEarlierBoundary() throws {
+        let cfg = try JSONDecoder().decode(
+            MLXLLM.Qwen35TextConfiguration.self,
+            from: Data(qwen35TextConfigJSON(mtpLayers: 1).utf8))
+        let target = MLXLLM.Qwen35TextModel(cfg)
+        let drafter = MLXLLM.Qwen35MTPDraftModel(cfg)
+        let sampler = GenerateParameters(temperature: 0).sampler()
+        let prompt = MLXArray([Int32(1), 2, 3, 4, 5, 6]).reshaped([1, 6])
+        var emitting = LMOutput.State()
+        emitting[mtpEmitFlagKey] = true
+        let hidden = try #require(
+            target(LMInput.Text(tokens: prompt), cache: nil, state: emitting)
+                .state?[mtpLastHiddenStatesKey])
+        func canonical(through length: Int, bonus: Int32) -> MTPDrafterState {
+            var state = drafter.makeState(parameters: nil)
+            drafter.prepareDrafterState(
+                target: target, promptTokens: prompt[0..., ..<length],
+                targetHidden: hidden[0..., ..<length, 0...], firstBonus: MLXArray([bonus]),
+                positionDeltas: nil, state: &state, sampler: sampler)
+            _ = drafter.finalizeDrafterState(
+                target: target, targetBoundaryHidden: hidden[0..., (length - 1) ..< length, 0...],
+                targetProcessedTokenCount: length, discardedTargetTokens: 0,
+                positionDeltas: nil, state: &state)
+            return state
+        }
+
+        var stopped = canonical(through: 3, bonus: 4)
+        var rewound = canonical(through: 6, bonus: 9)
+        #expect(drafter.rewindDrafterState(by: 3, state: &rewound))
+        #expect(rewound.nextPosition == stopped.nextPosition)
+        for (lhs, rhs) in zip(rewound.cache, stopped.cache) {
+            #expect(lhs.offset == rhs.offset)
+            for (a, b) in zip(lhs.state, rhs.state) {
+                #expect(allClose(a, b).item(Bool.self))
+            }
+        }
+
+        let boundaryHidden = hidden[0..., 2 ..< 3, 0...]
+        func resume(_ state: inout MTPDrafterState) -> MLXArray? {
+            guard
+                drafter.resumeDrafterState(
+                    target: target, suffixTokens: prompt[0..., 3...],
+                    suffixTargetHidden: hidden[0..., 3..., 0...],
+                    targetBoundaryHidden: boundaryHidden, firstBonus: MLXArray([Int32(9)]),
+                    positionDeltas: nil, state: &state, sampler: sampler)
+            else { return nil }
+            return state.seedHidden
+        }
+        let fromStopped = try #require(resume(&stopped))
+        let fromRewound = try #require(resume(&rewound))
+        #expect(allClose(fromRewound, fromStopped).item(Bool.self))
+
+        var short = canonical(through: 3, bonus: 4)
+        #expect(!drafter.rewindDrafterState(by: 3, state: &short))
+    }
+
     @Test
     func testQwen35TextDrafterFinalizationAlsoDiscardsTargetLookahead() throws {
         let cfg = try JSONDecoder().decode(
@@ -592,6 +688,76 @@ struct Qwen35MTPMetalTests {
         #expect(forkSecond.info.cachedPromptTokenCount > 0)
         #expect((forkSecond.info.proposedDraftTokens ?? 0) > 0)
         #expect(forkSecond.info.passthroughReason == nil)
+    }
+
+    /// A hybrid target cannot trim back, so a turn whose template rewrites the reply before it,
+    /// and a conversation forked under the same instructions, resume at a checkpoint. A stateful
+    /// drafter must not turn that off.
+    @Test(arguments: [false, true])
+    func testQwen35HybridChatSessionResumesAtCheckpointsWhileSpeculating(vision: Bool)
+        async throws
+    {
+        let target: any LanguageModel
+        let drafterModel: any MTPDrafterModel
+        if vision {
+            let cfg = try JSONDecoder().decode(
+                MLXVLM.Qwen35Configuration.self,
+                from: Data(
+                    qwen35VLMConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                        .utf8))
+            target = MLXVLM.Qwen35(cfg)
+            drafterModel = MLXVLM.Qwen35VLMNextNDraftModel(cfg)
+        } else {
+            let cfg = try JSONDecoder().decode(
+                MLXLLM.Qwen35TextConfiguration.self,
+                from: Data(
+                    qwen35TextConfigJSON(mtpLayers: 1, hiddenLayers: 2, fullAttentionInterval: 2)
+                        .utf8))
+            target = MLXLLM.Qwen35TextModel(cfg)
+            drafterModel = MLXLLM.Qwen35MTPDraftModel(cfg)
+        }
+
+        let tokenizer = ReversibleQwenMTPTokenizer(dropsReplies: true)
+        let processor = ReversibleQwenMTPInputProcessor(tokenizer: tokenizer)
+        let context = ModelContext(
+            configuration: processor.configuration,
+            model: target,
+            processor: processor,
+            tokenizer: tokenizer)
+        let drafter = MTPDrafterContainer(
+            context: MTPDrafterContext(
+                configuration: processor.configuration, model: drafterModel))
+        let instructions = [3, 5, 7, 9, 11, 13].map(tokenizer.text(for:)).joined()
+        func session(speculating: Bool) throws -> ChatSession {
+            ChatSession(
+                context, instructions: instructions,
+                speculativeDecoding: speculating
+                    ? try SpeculativeDecodingConfig(mtpDrafter: drafter, blockSize: 2) : nil,
+                generateParameters: .init(maxTokens: 4, temperature: 0))
+        }
+        func turns(_ session: ChatSession) async throws -> [(
+            text: String, info: GenerateCompletionInfo
+        )] {
+            let first = try await collectQwenChatDetails(
+                session.streamDetails(to: tokenizer.text(for: 2) + tokenizer.text(for: 3)))
+            let followUp = try await collectQwenChatDetails(
+                session.streamDetails(to: tokenizer.text(for: 4)))
+            let other = try await collectQwenChatDetails(
+                await session.fork(history: []).streamDetails(to: tokenizer.text(for: 6)))
+            return [first, followUp, other]
+        }
+
+        let speculative = try await turns(try session(speculating: true))
+        let targetOnly = try await turns(try session(speculating: false))
+
+        #expect(targetOnly[1].info.cachedPromptTokenCount > 0)
+        #expect(targetOnly[2].info.cachedPromptTokenCount == 6)
+        for (speculated, expected) in zip(speculative, targetOnly) {
+            #expect(speculated.text == expected.text)
+            #expect(speculated.info.cachedPromptTokenCount == expected.info.cachedPromptTokenCount)
+            #expect((speculated.info.proposedDraftTokens ?? 0) > 0)
+            #expect(speculated.info.passthroughReason == nil)
+        }
     }
 
     @Test
@@ -726,8 +892,10 @@ struct Qwen35MTPMetalTests {
     }
 }
 
-private struct ReversibleQwenMTPTokenizer: Tokenizer {
+struct ReversibleQwenMTPTokenizer: Tokenizer {
     private let scalarBase = 0xE000
+    /// Renders past replies empty, as a Qwen template drops their reasoning.
+    var dropsReplies = false
 
     var bosToken: String? { nil }
     var eosToken: String? { nil }
@@ -757,14 +925,16 @@ private struct ReversibleQwenMTPTokenizer: Tokenizer {
         additionalContext _: [String: any Sendable]?
     ) throws -> [Int] {
         messages.flatMap { message in
-            encode(
-                text: message["content"] as? String ?? "",
-                addSpecialTokens: false)
+            dropsReplies && message["role"] as? String == "assistant"
+                ? []
+                : encode(
+                    text: message["content"] as? String ?? "",
+                    addSpecialTokens: false)
         }
     }
 }
 
-private struct ReversibleQwenMTPInputProcessor: UserInputProcessor {
+struct ReversibleQwenMTPInputProcessor: UserInputProcessor {
     let tokenizer: ReversibleQwenMTPTokenizer
     let configuration = ModelConfiguration(id: "tiny-qwen-mtp-chat-session")
 
@@ -874,13 +1044,15 @@ private func qwen35TextConfigJSON(
     mtpUseDedicatedEmbeddings: Bool = false,
     numExperts: Int = 0,
     hiddenSize: Int = 16,
-    vocabularySize: Int = 16
+    vocabularySize: Int = 16,
+    hiddenLayers: Int = 1,
+    fullAttentionInterval: Int = 1
 ) -> String {
     """
     {
       "model_type": "qwen3_5_text",
       "hidden_size": \(hiddenSize),
-      "num_hidden_layers": 1,
+      "num_hidden_layers": \(hiddenLayers),
       "intermediate_size": 32,
       "num_attention_heads": 2,
       "num_key_value_heads": 1,
@@ -897,7 +1069,7 @@ private func qwen35TextConfigJSON(
       "max_position_embeddings": 64,
       "tie_word_embeddings": true,
       "attention_bias": false,
-      "full_attention_interval": 1,
+      "full_attention_interval": \(fullAttentionInterval),
       "mtp_num_hidden_layers": \(mtpLayers),
       "mtp_use_dedicated_embeddings": \(mtpUseDedicatedEmbeddings),
       "num_experts": \(numExperts),
@@ -916,7 +1088,9 @@ private func qwen35TextConfigJSON(
 private func qwen35VLMConfigJSON(
     mtpLayers: Int,
     hiddenSize: Int = 16,
-    vocabularySize: Int = 16
+    vocabularySize: Int = 16,
+    hiddenLayers: Int = 1,
+    fullAttentionInterval: Int = 1
 ) -> String {
     """
     {
@@ -924,7 +1098,9 @@ private func qwen35VLMConfigJSON(
       "text_config": \(qwen35TextConfigJSON(
           mtpLayers: mtpLayers,
           hiddenSize: hiddenSize,
-          vocabularySize: vocabularySize)),
+          vocabularySize: vocabularySize,
+          hiddenLayers: hiddenLayers,
+          fullAttentionInterval: fullAttentionInterval)),
       "vision_config": {
         "model_type": "qwen3_5_vit",
         "depth": 1,

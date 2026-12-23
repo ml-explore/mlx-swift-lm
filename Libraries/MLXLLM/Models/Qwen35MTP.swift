@@ -187,6 +187,10 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             state: &state)
     }
 
+    public func rewindDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
+        rewindShiftedMTPDrafterState(by: count, state: &state)
+    }
+
     public func resumeDrafterState(
         target: any LanguageModel,
         suffixTokens: MLXArray,
@@ -203,7 +207,7 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             suffixTargetHidden.dim(1) >= suffixLength,
             targetBoundaryHidden.dim(1) == 1,
             state.proposalAppended == 0,
-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+            mtpDrafterCache(state.cache, endsAt: state.nextPosition)
         else { return false }
 
         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
@@ -221,7 +225,7 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: lmHead, sampler: sampler)
         state.proposalAppended = 0
-        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+        return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
     }
 
     public func draftBlock(

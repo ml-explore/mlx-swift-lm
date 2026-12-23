@@ -1313,6 +1313,223 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
+    /// A chunked MTP prefill pauses at each checkpoint, and each checkpoint keeps the streams of
+    /// the last row it holds, as one forward over the prompt has them. Progress counts the whole
+    /// prompt across the pieces.
+    func testChunkedMTPPrefillRecordsCheckpointsWithTheirStreams() throws {
+        final class ProgressLog: @unchecked Sendable {
+            var processed = [Int]()
+        }
+        let targets: [(String, any LanguageModel)] = [
+            ("vlm", try referenceModel()), ("llm", try textModel()),
+        ]
+        let prompt = MLXArray((0 ..< 11).map { Int32(200 + $0 * 31) })
+        var emitting = LMOutput.State()
+        emitting[mtpEmitFlagKey] = true
+        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3)
+        for (label, model) in targets {
+            let streams = try XCTUnwrap(
+                model(LMInput.Text(tokens: prompt[.newAxis]), cache: nil, state: emitting)
+                    .state?[mtpLastHiddenStatesKey], label)
+            let text = try configuration().text
+            let drafter = withRandomState(MLXRandom.RandomState(seed: 9)) {
+                Qwen4ExpMTPDraftModel(text)
+            }
+            eval(drafter)
+            let log = ProgressLog()
+            var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
+            parameters.prefill = PrefillParameters(
+                stepSize: 4, progress: { processed, _ in log.processed.append(processed) })
+
+            var plain = try TokenIterator(
+                input: LMInput(tokens: prompt), model: model, parameters: parameters)
+            let expected = Array(AnyIterator { plain.next() })
+
+            log.processed.removeAll()
+            var speculative = try MTPSpeculativeTokenIterator(
+                input: LMInput(tokens: prompt), mainModel: model, drafter: drafter,
+                mainCacheStorage: KVCacheStorage(
+                    try model.newCache(parameters: parameters),
+                    plan: try parameters.kvCachePlan()),
+                parameters: parameters, blockSize: 2, checkpointsAt: [3, 9])
+            XCTAssertEqual(
+                speculative.prefillCheckpoints.map(\.cache.processedTokenCount), [3, 9], label)
+            XCTAssertEqual(log.processed, [2, 3, 6, 8, 9, 10, 11], label)
+            for (checkpoint, position) in zip(speculative.prefillCheckpoints, [3, 9]) {
+                let boundary = try XCTUnwrap(checkpoint.boundaryHidden, label)
+                XCTAssertTrue(
+                    allClose(
+                        boundary, streams[0..., (position - 1) ..< position, 0...],
+                        rtol: tolerance, atol: tolerance
+                    ).item(Bool.self), "\(label), checkpoint at \(position)")
+            }
+            let tokens = Array(AnyIterator { speculative.next() })
+            XCTAssertEqual(tokens, expected, label)
+            XCTAssertNil(speculative.passthroughReason, label)
+            XCTAssertGreaterThan(speculative.proposedDraftTokens, 0, label)
+        }
+    }
+
+    /// A head that returns to an earlier boundary holds the caches of one that stopped there, so
+    /// it drafts the same after the same suffix.
+    func testDrafterRewindsToAnEarlierBoundary() throws {
+        let configuration = try configuration()
+        let seed = MLXRandom.RandomState(seed: 9)
+        let drafters: [(String, any LanguageModel, any ResumableMTPDrafterModel)] = [
+            (
+                "vlm", try referenceModel(),
+                withRandomState(seed) { Qwen4MoEMTPDraftModel(configuration.text) }
+            ),
+            (
+                "llm", try textModel(),
+                withRandomState(seed) { Qwen4ExpMTPDraftModel(configuration.text) }
+            ),
+        ]
+        let sampler = GenerateParameters(temperature: 0).sampler()
+        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) }).reshaped(1, -1)
+        var emitting = LMOutput.State()
+        emitting[mtpEmitFlagKey] = true
+        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3)
+        for (label, target, drafter) in drafters {
+            eval(drafter as! Module)
+            let streams = try XCTUnwrap(
+                target(LMInput.Text(tokens: prompt), cache: nil, state: emitting)
+                    .state?[mtpLastHiddenStatesKey], label)
+            func canonical(through length: Int, bonus: Int32) -> MTPDrafterState {
+                var state = drafter.makeState(parameters: nil)
+                drafter.prepareDrafterState(
+                    target: target, promptTokens: prompt[0..., ..<length],
+                    targetHidden: streams[0..., ..<length, 0...], firstBonus: MLXArray([bonus]),
+                    positionDeltas: nil, state: &state, sampler: sampler)
+                XCTAssertTrue(
+                    drafter.finalizeDrafterState(
+                        target: target,
+                        targetBoundaryHidden: streams[0..., (length - 1) ..< length, 0...],
+                        targetProcessedTokenCount: length, discardedTargetTokens: 0,
+                        positionDeltas: nil, state: &state), label)
+                return state
+            }
+
+            var stopped = canonical(through: 4, bonus: 7)
+            var rewound = canonical(through: 9, bonus: 7)
+            XCTAssertTrue(drafter.rewindDrafterState(by: 5, state: &rewound), label)
+            XCTAssertEqual(rewound.nextPosition, 3, label)
+
+            func resume(_ state: inout MTPDrafterState) -> MLXArray? {
+                guard
+                    drafter.resumeDrafterState(
+                        target: target, suffixTokens: prompt[0..., 4...],
+                        suffixTargetHidden: streams[0..., 4..., 0...],
+                        targetBoundaryHidden: streams[0..., 3 ..< 4, 0...],
+                        firstBonus: MLXArray([Int32(7)]), positionDeltas: nil, state: &state,
+                        sampler: sampler)
+                else { return nil }
+                return state.seedToken
+            }
+            let fromStopped = try XCTUnwrap(resume(&stopped), label)
+            let fromRewound = try XCTUnwrap(resume(&rewound), label)
+            XCTAssertEqual(fromRewound.item(Int.self), fromStopped.item(Int.self), label)
+            XCTAssertEqual(rewound.nextPosition, 9, label)
+            let left = KVCacheTree.leaves(in: rewound.cache, includingAuxiliary: true)
+            let right = KVCacheTree.leaves(in: stopped.cache, includingAuxiliary: true)
+            XCTAssertEqual(left.count, right.count, label)
+            for (x, y) in zip(left, right) {
+                XCTAssertEqual(x.cache.offset, 9, "\(label) \(x.path)")
+                XCTAssertEqual(x.cache.offset, y.cache.offset, "\(label) \(x.path)")
+                for (u, v) in zip(x.cache.state, y.cache.state) {
+                    XCTAssertTrue(
+                        allClose(u, v, rtol: tolerance, atol: tolerance).item(Bool.self),
+                        "\(label) \(x.path)")
+                }
+            }
+
+            var short = canonical(through: 4, bonus: 7)
+            XCTAssertFalse(drafter.rewindDrafterState(by: 4, state: &short), label)
+        }
+    }
+
+    /// A Qwen4 target cannot trim back, so a turn whose template rewrites the reply before it,
+    /// and a conversation forked under the same instructions, resume at a checkpoint. The MTP
+    /// head must not turn that off, with the prefill in chunks.
+    func testChatSessionResumesAtCheckpointsWhileSpeculating() async throws {
+        let configuration = try configuration()
+        let seed = MLXRandom.RandomState(seed: 9)
+        let targets: [(String, any LanguageModel, any MTPDrafterModel)] = [
+            (
+                "vlm", try referenceModel(),
+                withRandomState(seed) { Qwen4MoEMTPDraftModel(configuration.text) }
+            ),
+            (
+                "llm", try textModel(),
+                withRandomState(seed) { Qwen4ExpMTPDraftModel(configuration.text) }
+            ),
+        ]
+        let tokenizer = ReversibleQwenMTPTokenizer(dropsReplies: true)
+        let processor = ReversibleQwenMTPInputProcessor(tokenizer: tokenizer)
+        let instructions = [3, 5, 7, 9, 11, 13].map(tokenizer.text(for:)).joined()
+        var parameters = GenerateParameters(maxTokens: 4, temperature: 0)
+        parameters.prefill = PrefillParameters(stepSize: 4)
+
+        func collect(_ stream: AsyncThrowingStream<Generation, Error>) async throws -> (
+            text: String, info: GenerateCompletionInfo
+        ) {
+            var text = ""
+            var info: GenerateCompletionInfo?
+            for try await event in stream {
+                text += event.chunk ?? ""
+                if let completion = event.info { info = completion }
+            }
+            return (text, try XCTUnwrap(info))
+        }
+
+        for (label, target, drafterModel) in targets {
+            eval(drafterModel as! Module)
+            let context = ModelContext(
+                configuration: processor.configuration, model: target, processor: processor,
+                tokenizer: tokenizer)
+            let drafter = MTPDrafterContainer(
+                context: MTPDrafterContext(
+                    configuration: processor.configuration, model: drafterModel))
+            func turns(speculating: Bool) async throws -> [(
+                text: String, info: GenerateCompletionInfo
+            )] {
+                let session = ChatSession(
+                    context, instructions: instructions,
+                    speculativeDecoding: speculating
+                        ? try SpeculativeDecodingConfig(mtpDrafter: drafter, blockSize: 2) : nil,
+                    generateParameters: parameters)
+                let question = tokenizer.text(for: 2) + tokenizer.text(for: 3)
+                let first = try await collect(session.streamDetails(to: question))
+                // An app that forks every turn with the whole transcript.
+                let forkedFollowUp = try await collect(
+                    await session.fork(history: [.user(question), .assistant(first.text)])
+                        .streamDetails(to: tokenizer.text(for: 4)))
+                let followUp = try await collect(session.streamDetails(to: tokenizer.text(for: 4)))
+                let other = try await collect(
+                    await session.fork(history: []).streamDetails(to: tokenizer.text(for: 6)))
+                return [first, followUp, other, forkedFollowUp]
+            }
+
+            let speculative = try await turns(speculating: true)
+            let targetOnly = try await turns(speculating: false)
+
+            XCTAssertGreaterThan(targetOnly[1].info.cachedPromptTokenCount, 0, label)
+            XCTAssertEqual(targetOnly[2].info.cachedPromptTokenCount, 6, label)
+            XCTAssertEqual(
+                targetOnly[3].info.cachedPromptTokenCount,
+                targetOnly[1].info.cachedPromptTokenCount, label)
+            for (turn, (speculated, expected)) in zip(speculative, targetOnly).enumerated() {
+                let label = "\(label), turn \(turn)"
+                XCTAssertEqual(speculated.text, expected.text, label)
+                XCTAssertEqual(
+                    speculated.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount,
+                    label)
+                XCTAssertGreaterThan(speculated.info.proposedDraftTokens ?? 0, 0, label)
+                XCTAssertNil(speculated.info.passthroughReason, label)
+            }
+        }
+    }
+
     /// A masked prompt, which the streams path does not take, prefills in one forward for an
     /// MTP drafter, so the drafter still reads the streams of every row.
     func testMaskedMTPPromptPrefillsInOneForward() throws {

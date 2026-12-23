@@ -190,6 +190,9 @@ struct PromptCacheState: Sendable {
     /// The length of a candidate checkpoint. Applying a restore must verify its
     /// token prefix and cache compatibility before reusing it.
     var checkpointLength: Int?
+
+    /// The speculative state can return to the candidate checkpoint with the main cache.
+    var speculativeStateFollowsCheckpoint = false
 }
 
 /// One reusability rule.
@@ -368,10 +371,11 @@ struct RestoreCheckpointRule: PromptCacheReuseRule {
             checkpointLength <= cache.cachedTokens.count,
             checkpointLength < turn.promptTokens.count,
             cache.mainCacheIsAligned,
-            // A restore returns the main cache only, so speculative state may
-            // follow it only when it is rebuilt from the prompt.
+            // A restore returns the main cache, so speculative state may follow it
+            // only when it returns with it or is rebuilt from the prompt.
             !turn.usesSpeculativeDecoding
-                || cache.speculativeReuseCapability == .rebuildableFromPrompt,
+                || cache.speculativeReuseCapability == .rebuildableFromPrompt
+                || cache.speculativeStateFollowsCheckpoint,
             !turn.carriesNewMedia,
             !turn.carriesPreparedMedia,
             !turn.carriesAttentionMask,

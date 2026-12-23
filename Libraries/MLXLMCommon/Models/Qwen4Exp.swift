@@ -2732,20 +2732,54 @@ package final class Qwen4ExpMTPPredictor: Module {
         let prompt = normalizedMTPTokenBatch(promptTokens)
         guard prompt.dim(-1) > 0 else { return }
         let shifted = concatenated([prompt[0..., 1...], normalizedMTPColumn(firstBonus)], axis: 1)
-        // In prefill chunks, so a long prompt never builds its whole attention at once.
-        let total = shifted.dim(1)
-        let step = PrefillParameters.defaultStepSize
-        var streams = MLXArray()
-        for start in stride(from: 0, to: total, by: step) {
-            let range = start ..< min(start + step, total)
-            streams = self(
-                shifted[0..., range], streams: targetStreams[0..., range, 0...], target: target,
-                cache: state.cache)
-            if range.upperBound < total { asyncEval(state.cache) }
-        }
-        state.nextPosition = total
+        let streams = extend(shifted, streams: targetStreams, target: target, cache: state.cache)
+        state.nextPosition = shifted.dim(1)
         state.seedToken = sample(streams, target: target, sampler: sampler)
         state.proposalAppended = 0
+    }
+
+    /// Extend the head's caches, which end one token before the target, over `suffixTokens`
+    /// and draft the token after `firstBonus`. Each token pairs with the streams of the one
+    /// before: the first with `boundaryStreams`, the last row the target held.
+    package func resume(
+        target: any Qwen4ExpMTPTarget, suffixTokens: MLXArray, suffixStreams: MLXArray,
+        boundaryStreams: MLXArray, firstBonus: MLXArray, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> Bool {
+        let suffix = normalizedMTPTokenBatch(suffixTokens)
+        let length = suffix.dim(-1)
+        guard length > 0, suffixStreams.dim(1) >= length, boundaryStreams.dim(1) == 1,
+            state.proposalAppended == 0,
+            mtpDrafterCache(state.cache, endsAt: state.nextPosition)
+        else { return false }
+
+        let tokens = concatenated([suffix, normalizedMTPColumn(firstBonus)], axis: 1)
+        let streams = concatenated(
+            [boundaryStreams, suffixStreams[0..., ..<length, 0...]], axis: 1)
+        let last = extend(tokens, streams: streams, target: target, cache: state.cache)
+        state.nextPosition += tokens.dim(1)
+        state.seedToken = sample(last, target: target, sampler: sampler)
+        state.proposalAppended = 0
+        return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
+    }
+
+    /// The head's streams of the last chunk after appending `tokens` and the `streams` that
+    /// predicted them to `cache`, in prefill chunks so a long prompt never builds its whole
+    /// attention at once.
+    private func extend(
+        _ tokens: MLXArray, streams: MLXArray, target: any Qwen4ExpMTPTarget, cache: [KVCache]
+    ) -> MLXArray {
+        let total = tokens.dim(1)
+        let step = PrefillParameters.defaultStepSize
+        var last = MLXArray()
+        for start in stride(from: 0, to: total, by: step) {
+            let range = start ..< min(start + step, total)
+            last = self(
+                tokens[0..., range], streams: streams[0..., range, 0...], target: target,
+                cache: cache)
+            if range.upperBound < total { asyncEval(cache) }
+        }
+        return last
     }
 
     /// The draft of the round: the token committed with the last round, or one step from

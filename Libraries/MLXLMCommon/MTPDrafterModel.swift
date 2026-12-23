@@ -321,6 +321,40 @@ public protocol ResumableMTPDrafterModel: StatefulMTPDrafterModel {
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     ) -> Bool
+
+    /// Return `state`, canonical at a target boundary, to the canonical boundary `count` target
+    /// tokens earlier, as when the target returns to a prompt checkpoint.
+    ///
+    /// Return `false` when the private state cannot follow. The caller then keeps the target
+    /// cache and drops only the MTP continuation. The default returns `false`.
+    func rewindDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool
+}
+
+extension ResumableMTPDrafterModel {
+    public func rewindDrafterState(by _: Int, state _: inout MTPDrafterState) -> Bool { false }
+}
+
+/// Whether every cache of a drafter holds `position` entries. A `CacheList` keeps them in its
+/// children.
+package func mtpDrafterCache(_ cache: [KVCache], endsAt position: Int) -> Bool {
+    KVCacheTree.leaves(in: cache, includingAuxiliary: true).allSatisfy {
+        $0.cache.offset == position
+    }
+}
+
+/// Return a canonical shifted drafter cache `count` target tokens earlier.
+///
+/// A canonical shifted cache ends one position before the target, so it trims the same number
+/// of entries as the target drops.
+package func rewindShiftedMTPDrafterState(by count: Int, state: inout MTPDrafterState) -> Bool {
+    guard count > 0, state.proposalAppended == 0, state.seedToken == nil,
+        state.nextPosition >= count,
+        mtpDrafterCache(state.cache, endsAt: state.nextPosition),
+        trimPromptCache(state.cache, numTokens: count) == count
+    else { return false }
+
+    state.nextPosition -= count
+    return mtpDrafterCache(state.cache, endsAt: state.nextPosition)
 }
 
 /// Normalize a shifted drafter cache at a resumable target boundary.
@@ -346,7 +380,7 @@ package func finalizeShiftedMTPDrafterState(
     state.seedToken = nil
     state.seedHidden = nil
     return state.nextPosition == targetProcessedTokenCount - 1
-        && state.cache.allSatisfy { $0.offset == state.nextPosition }
+        && mtpDrafterCache(state.cache, endsAt: state.nextPosition)
 }
 
 /// Iterator-owned MTP continuation carried atomically with a ChatSession's
@@ -367,6 +401,24 @@ package struct MTPDrafterContinuation {
         self.state = consume state
         self.targetBoundaryHidden = targetBoundaryHidden
         self.targetProcessedTokenCount = targetProcessedTokenCount
+    }
+
+    /// This continuation where the target holds its first `position` tokens, the last of which
+    /// has `boundaryHidden`, or `nil` when `drafter` cannot return there.
+    package func rewound(
+        to position: Int, boundaryHidden: MLXArray, by drafter: any ResumableMTPDrafterModel
+    ) -> MTPDrafterContinuation? {
+        guard position > 0, position <= targetProcessedTokenCount else { return nil }
+        var state = state
+        if position < targetProcessedTokenCount {
+            guard
+                drafter.rewindDrafterState(
+                    by: targetProcessedTokenCount - position, state: &state)
+            else { return nil }
+        }
+        return MTPDrafterContinuation(
+            state: state, targetBoundaryHidden: boundaryHidden,
+            targetProcessedTokenCount: position)
     }
 }
 

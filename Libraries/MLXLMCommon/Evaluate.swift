@@ -1134,6 +1134,9 @@ public struct DeferredTokenLogProbabilities {
 package struct PrefillCheckpoint {
     package let cache: KVCacheStorage.Checkpoint
     package let state: LMOutput.State?
+    /// The target's hidden state of the last token the cache holds, when the prefill emitted it
+    /// for a drafter. A resumable drafter needs it to return to the checkpoint.
+    package let boundaryHidden: MLXArray?
 }
 
 extension LanguageModel {
@@ -1488,7 +1491,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             try kvCachePlan.applyAndValidate(to: cacheStorage)
         }
         if let checkpoint = cacheStorage.checkpoint() {
-            prefillCheckpoints.append(PrefillCheckpoint(cache: checkpoint, state: state))
+            prefillCheckpoints.append(
+                PrefillCheckpoint(cache: checkpoint, state: state, boundaryHidden: nil))
         }
     }
 
