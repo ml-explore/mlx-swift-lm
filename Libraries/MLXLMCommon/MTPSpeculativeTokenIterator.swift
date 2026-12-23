@@ -140,7 +140,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public let blockSize: Int
 
     /// Chooses the block of each round up to `blockSize` when sizing is adaptive.
-    private var blockSizer: MTPBlockSizer?
+    private var blockSizer: SpeculativeBlockSizer?
 
     private var pendingTokens = [Int]()
     /// The verifier's log probabilities for `pendingTokens`, when requested.
@@ -315,7 +315,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             drafterBlockSize, Self.maximumBlockSize(for: mainCache))
         self.blockSize = effectiveBlockSize
         if blockSizing == .adaptive {
-            self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
+            self.blockSizer = SpeculativeBlockSizer(maximumBlockSize: effectiveBlockSize)
         }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,

@@ -7,11 +7,11 @@ import Testing
 private func lookupReference(
     _ history: [Int], maximumTokens: Int, maximumOrder: Int,
     minimumOrder: Int = 1, minimumOccurrences: Int = 1, minimumConfidence: Float = 0
-) -> [Int] {
-    var result = [Int]()
+) -> (tokens: [Int], orders: [Int]) {
+    var result = (tokens: [Int](), orders: [Int]())
     var suffix = history
     for _ in 0 ..< maximumTokens {
-        var candidate: Int?
+        var candidate: (token: Int, order: Int)?
         for order in stride(from: min(maximumOrder, suffix.count), through: minimumOrder, by: -1) {
             guard history.count > order else { continue }
             let key = suffix.suffix(order)
@@ -29,13 +29,14 @@ private func lookupReference(
             if let best, best.value >= minimumOccurrences,
                 Float(best.value) >= minimumConfidence * Float(total)
             {
-                candidate = best.key
+                candidate = (best.key, order)
                 break
             }
         }
         guard let candidate else { break }
-        result.append(candidate)
-        suffix.append(candidate)
+        result.tokens.append(candidate.token)
+        result.orders.append(candidate.order)
+        suffix.append(candidate.token)
     }
     return result
 }
@@ -53,9 +54,15 @@ struct PromptLookupIndexTests {
         let index = PromptLookupIndex(capacity: 64)
         index.append(contentsOf: [1, 2, 9, 1, 2, 7, 1, 2])
         var draft = [Int]()
-        index.draft(maximumTokens: 1, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
+        var orders = [Int]()
+        index.draft(
+            maximumTokens: 1, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
         #expect(draft == [7])
-        index.draft(maximumTokens: 8, minimumOccurrences: 1, minimumConfidence: 0.6, into: &draft)
+        #expect(orders == [2])
+        index.draft(
+            maximumTokens: 8, minimumOccurrences: 1, minimumConfidence: 0.6, into: &draft,
+            orders: &orders)
         #expect(draft.isEmpty)
     }
 
@@ -64,10 +71,12 @@ struct PromptLookupIndexTests {
         let index = PromptLookupIndex(capacity: 32)
         index.append(contentsOf: history)
         var draft = [Int]()
+        var orders = [Int]()
         for _ in 0 ..< 10 {
             index.draft(
-                maximumTokens: 20, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
-            #expect(draft == lookupReference(history, maximumTokens: 20, maximumOrder: 4))
+                maximumTokens: 20, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+                orders: &orders)
+            #expect(draft == lookupReference(history, maximumTokens: 20, maximumOrder: 4).tokens)
             #expect(index.count == history.count)
         }
     }
@@ -76,12 +85,15 @@ struct PromptLookupIndexTests {
         let index = PromptLookupIndex(capacity: 8, maximumOrder: 1)
         var history = [Int]()
         var draft = [Int]()
+        var orders = [Int]()
         for token in [1, 2, 1, 2, 1, 3, 1, 3, 1, 3, 1, 4, 1] {
             index.append(token)
             history.append(token)
             history = Array(history.suffix(8))
-            index.draft(maximumTokens: 4, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
-            #expect(draft == lookupReference(history, maximumTokens: 4, maximumOrder: 1))
+            index.draft(
+                maximumTokens: 4, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+                orders: &orders)
+            #expect(draft == lookupReference(history, maximumTokens: 4, maximumOrder: 1).tokens)
         }
     }
 
@@ -91,9 +103,14 @@ struct PromptLookupIndexTests {
         let history = (0 ..< 1_000).map { $0 % 7 }
         index.append(contentsOf: history)
         var draft = [Int]()
-        index.draft(maximumTokens: 12, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
+        var orders = [Int]()
+        index.draft(
+            maximumTokens: 12, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
         #expect(
-            draft == lookupReference(Array(history.suffix(8)), maximumTokens: 12, maximumOrder: 4))
+            draft
+                == lookupReference(Array(history.suffix(8)), maximumTokens: 12, maximumOrder: 4)
+                .tokens)
         #expect(index.count == 8)
     }
 
@@ -102,23 +119,33 @@ struct PromptLookupIndexTests {
         let index = PromptLookupIndex(capacity: 64)
         index.append(contentsOf: history)
         var draft = [Int]()
-        index.draft(maximumTokens: 12, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
-        #expect(draft == lookupReference(history, maximumTokens: 12, maximumOrder: 4))
+        var orders = [Int]()
+        index.draft(
+            maximumTokens: 12, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
+        #expect(draft == lookupReference(history, maximumTokens: 12, maximumOrder: 4).tokens)
     }
 
     @Test func resetAndEmptyDraftReuse() {
         let index = PromptLookupIndex(capacity: 8)
         var draft = [1, 2, 3]
+        var orders = [4]
         index.append(contentsOf: [1, 2, 1, 2, 1])
         let bytes = index.allocatedBytes
         index.reset()
-        index.draft(maximumTokens: 3, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
-        #expect(draft.isEmpty)
+        index.draft(
+            maximumTokens: 3, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
+        #expect(draft.isEmpty && orders.isEmpty)
         #expect(index.count == 0)
         index.append(contentsOf: [4, 5, 4])
-        index.draft(maximumTokens: 2, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
+        index.draft(
+            maximumTokens: 2, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
         #expect(draft == [5, 4])
-        index.draft(maximumTokens: 0, minimumOccurrences: 1, minimumConfidence: 0, into: &draft)
+        index.draft(
+            maximumTokens: 0, minimumOccurrences: 1, minimumConfidence: 0, into: &draft,
+            orders: &orders)
         #expect(draft.isEmpty)
         #expect(index.allocatedBytes == bytes)
     }
@@ -126,6 +153,7 @@ struct PromptLookupIndexTests {
     @Test func randomDifferentialWithEvictionAndThresholds() {
         var random = LookupRandom()
         var draft = [Int]()
+        var orders = [Int]()
         for capacity in [2, 3, 4, 5, 8, 17, 64] {
             for order in 1 ... 4 {
                 let index = PromptLookupIndex(capacity: capacity, maximumOrder: order)
@@ -140,14 +168,15 @@ struct PromptLookupIndexTests {
                     let confidence = Float(random.next() % 5) / 4
                     index.draft(
                         maximumTokens: 8, minimumOrder: minimumOrder,
-                        minimumOccurrences: occurrences, minimumConfidence: confidence, into: &draft
-                    )
-                    #expect(
-                        draft
-                            == lookupReference(
-                                history, maximumTokens: 8, maximumOrder: order,
-                                minimumOrder: minimumOrder, minimumOccurrences: occurrences,
-                                minimumConfidence: confidence))
+                        minimumOccurrences: occurrences, minimumConfidence: confidence,
+                        into: &draft,
+                        orders: &orders)
+                    let reference = lookupReference(
+                        history, maximumTokens: 8, maximumOrder: order,
+                        minimumOrder: minimumOrder, minimumOccurrences: occurrences,
+                        minimumConfidence: confidence)
+                    #expect(draft == reference.tokens)
+                    #expect(orders == reference.orders)
                     #expect(index.count == history.count)
                 }
             }
