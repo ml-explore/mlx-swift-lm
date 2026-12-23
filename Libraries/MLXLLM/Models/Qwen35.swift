@@ -671,7 +671,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // Decode (S == 1) runs through a compiled trace: fusion merges the
         // elementwise chains into fewer kernels, bit-identically. Prefill
         // stays unfused — it is GEMM-bound and would pay a trace per shape.
-        if x.dim(1) != 1 {
+        if training || x.dim(1) != 1 {
             return forward(x)
         }
         return compiledForward(self, x)
@@ -690,7 +690,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         gates = MLX.softmax(gates, axis: -1, precise: true)
 
         let (inds, scores) = moeRouterTopK(
-            gates, k: topK, normalize: normTopkProb)
+            gates, k: topK, normalize: normTopkProb, useFusedKernel: !training)
 
         let tokenCount = x.size / x.dim(-1)
         let flatX = x.reshaped(tokenCount, x.dim(-1))

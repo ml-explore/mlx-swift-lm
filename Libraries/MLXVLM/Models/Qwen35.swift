@@ -956,7 +956,7 @@ public enum Qwen35Language {
             gates = MLX.softmax(gates, axis: -1, precise: true)
 
             let (inds, scores) = moeRouterTopK(
-                gates, k: topK, normalize: normTopkProb)
+                gates, k: topK, normalize: normTopkProb, useFusedKernel: !training)
 
             let y = switchMLP(x, inds)
             let combined = weightedExpertSum(y, scores)
