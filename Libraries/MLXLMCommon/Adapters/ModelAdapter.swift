@@ -10,11 +10,25 @@ import MLX
 import MLXNN
 
 /// Errors that can occur when working with a `ModelAdapter`.
-public enum ModelAdapterError: Error {
+public enum ModelAdapterError: Error, LocalizedError {
     case unsupportedAdapterType(String)
     case incompatibleModelType
     /// The adapter targets a layer it cannot reproduce, such as a rotated quantized linear.
     case unsupportedLayer(key: String, type: String)
+    case invalidAdapterWeights(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedAdapterType(let type):
+            return "Unsupported adapter type: \(type)"
+        case .incompatibleModelType:
+            return "Model does not conform to LoRAModel"
+        case .unsupportedLayer(let key, let type):
+            return "Unsupported layer '\(key)' of type \(type)"
+        case .invalidAdapterWeights(let reason):
+            return "Invalid adapter weights: \(reason)"
+        }
+    }
 }
 
 /// Protocol defining an adapter that can modify a `LanguageModel`.
