@@ -875,6 +875,8 @@ public final class LLMModelFactory: GenericModelFactory {
         // Build a ModelConfiguration with loaded EOS token IDs and tool call format
         var mutableConfiguration = configuration
         mutableConfiguration.eosTokenIds = eosTokenIds
+        mutableConfiguration.extraEOSTokens.formUnion(
+            turnEndTokens(forModelType: baseConfig.modelType))
         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
         if mutableConfiguration.generationConfig == nil {
             mutableConfiguration.generationConfig = generationConfig
