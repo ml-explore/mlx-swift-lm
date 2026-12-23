@@ -849,6 +849,19 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider,
         return gemma4LogitSoftcap(out, config.finalLogitSoftcapping)
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let count = input.tokens.dim(-1)
+        guard config.numKvSharedLayers > 0, let cache, count > 1 else {
+            return callAsFunction(input, cache: cache, state: state)
+        }
+        // KV-shared layers write no cache, so only the cache writes of the earlier rows are
+        // evaluated, and the last token runs alone through every layer.
+        _ = model(input.tokens[.ellipsis, ..<(count - 1)], cache: cache)
+        return .init(logits: self(input.tokens[.ellipsis, (count - 1)...], cache: cache))
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let weights = filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: config.tieWordEmbeddings)

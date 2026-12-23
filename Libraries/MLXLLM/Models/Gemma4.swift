@@ -67,6 +67,12 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
         languageModel(inputs, cache: cache)
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        languageModel.nextTokenLogits(input, cache: cache, state: state)
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized = [String: MLXArray]()
         for (key, value) in weights {
