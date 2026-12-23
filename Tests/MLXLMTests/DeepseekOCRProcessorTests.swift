@@ -227,7 +227,7 @@ final class DeepseekOCRProcessorTests: XCTestCase {
 
     /// The model reads each page's tile grid from `image.frames`: a hand-built LMInput
     /// with a 2×1 grid must send the two local tiles through the projector as one batch,
-    /// after the global view. The projector probe records shapes without evaluating.
+    /// after the global view. The projector probe records the shapes.
     func testPrefillDerivesLocalTileBatchFromImageFrames() throws {
         let model = try makeModel()
         let probe = ProbeLinear(2048, 32)
@@ -236,8 +236,8 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         let tokens = MLXArray([Int32(0), Int32(20), Int32(21)]).reshaped(1, 3)
         let lmInput = LMInput(
             text: .init(tokens: tokens, mask: ones(like: tokens).asType(.int8)),
-            image: .init(pixels: zeros([1, 3, 1024, 1024]), frames: [THW(2, 1, 2)]),
-            video: .init(pixels: zeros([2, 3, 640, 640])))
+            image: .init(pixels: zeros([1, 3, 256, 256]), frames: [THW(2, 1, 2)]),
+            video: .init(pixels: zeros([2, 3, 192, 192])))
 
         let result = try model.prepare(
             lmInput, cache: try model.newCache(parameters: nil), state: nil, prefill: .init())
@@ -245,8 +245,8 @@ final class DeepseekOCRProcessorTests: XCTestCase {
             return XCTFail("expected prefill logits, got \(result)")
         }
 
-        // 1024² global view → 256 fused tokens; the 640² tiles → 100 tokens each.
-        XCTAssertEqual(probe.inputShapes, [[1, 256, 2048], [2, 100, 2048]])
+        // One token per 64² pixels: the 256² global view → 16, the 192² tiles → 9 each.
+        XCTAssertEqual(probe.inputShapes, [[1, 16, 2048], [2, 9, 2048]])
     }
 
     /// Python `get_input_embeddings` assigns `input_embeds[idx, image_indices] = features`:
@@ -667,7 +667,7 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         eval(model)
         let ids = MLXArray([Int32(0), Int32(20), Int32(21)])
         let page = LMInput.ProcessedImage(
-            pixels: zeros([1, 3, 1024, 1024]), frames: [THW(1, 1, 1)])
+            pixels: zeros([1, 3, 256, 256]), frames: [THW(1, 1, 1)])
 
         for image in [nil, page] {
             func logits(_ tokens: MLXArray) throws -> MLXArray {
@@ -932,25 +932,34 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         let config = try JSONDecoder().decode(
             DeepseekOCRConfiguration.self,
             from: Data(configJSON.utf8))
-        return DeepseekOCR(config)
+        let model = DeepseekOCR(config)
+        // The CLIP tower's size is fixed (over 1 GB of weights). Zeros broadcast from one
+        // scalar keep its shapes without the memory.
+        let clip = model.parameters().flattened().filter {
+            $0.0.hasPrefix("vision_model.transformer.")
+        }
+        model.update(
+            parameters: ModuleParameters.unflattened(
+                clip.map { ($0.0, broadcast(MLXArray(Float(0)), to: $0.1.shape)) }))
+        return model
     }
 
-    /// SAM-base vision geometry (so the tower accepts the processor's 1024² global view)
-    /// over a one-layer language model, with an R-SWA window as on Unlimited-OCR packs.
+    /// A narrow SAM encoder (one windowed layer, one global) for 256² views, over a one-layer
+    /// language model with an R-SWA window as on Unlimited-OCR packs.
     /// The vocabulary covers the test tokenizer's ids, so every embedding lookup is in range.
     private static let modelConfigJSON = #"""
         {
          "model_type": "deepseekocr",
          "sliding_window_size": 8,
          "vision_config": {
-          "hidden_size": 768,
-          "output_channels": 256,
-          "num_hidden_layers": 12,
-          "num_attention_heads": 12,
-          "image_size": 1024,
+          "hidden_size": 32,
+          "output_channels": 16,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 2,
+          "image_size": 256,
           "patch_size": 16,
-          "global_attn_indexes": [2, 5, 8, 11],
-          "mlp_dim": 3072
+          "global_attn_indexes": [1],
+          "mlp_dim": 64
          },
          "language_config": {
           "vocab_size": 1000,
@@ -970,14 +979,14 @@ final class DeepseekOCRProcessorTests: XCTestCase {
          "model_type": "deepseekocr",
          "image_token_id": 999,
          "vision_config": {
-          "hidden_size": 768,
-          "output_channels": 256,
-          "num_hidden_layers": 12,
-          "num_attention_heads": 12,
-          "image_size": 1024,
+          "hidden_size": 32,
+          "output_channels": 16,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 2,
+          "image_size": 256,
           "patch_size": 16,
-          "global_attn_indexes": [2, 5, 8, 11],
-          "mlp_dim": 3072
+          "global_attn_indexes": [1],
+          "mlp_dim": 64
          },
          "language_config": {
           "vocab_size": 1000,
