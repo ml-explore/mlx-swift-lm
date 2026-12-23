@@ -11,6 +11,20 @@ import XCTest
 @testable import MLXLMCommon
 @testable import MLXVLM
 
+/// Pad the header so the first tensor starts at `offset` modulo 8.
+func alignCheckpoint(_ url: URL, offset: Int) throws {
+    let original = try Data(contentsOf: url)
+    let count = original.prefix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        .littleEndian
+    let padding = (offset - Int((count + 8) % 8) + 8) % 8
+    var headerLength = (count + UInt64(padding)).littleEndian
+    var rebased = withUnsafeBytes(of: &headerLength) { Data($0) }
+    rebased.append(original.subdata(in: 8 ..< (8 + Int(count))))
+    rebased.append(Data(repeating: 32, count: padding))
+    rebased.append(original.subdata(in: (8 + Int(count)) ..< original.count))
+    try rebased.write(to: url)
+}
+
 final class FileBackedEmbeddingTests: XCTestCase {
     private final class Model: Module, BaseLanguageModel, InputOnlyEmbeddingsProviding {
         let lookupOnly: Bool
@@ -614,16 +628,7 @@ final class FileBackedEmbeddingTests: XCTestCase {
             arrays: Dictionary(
                 uniqueKeysWithValues: model.parameters().flattened().map { (prefix + $0, $1) }),
             url: url)
-        let original = try Data(contentsOf: url)
-        let count = original.prefix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
-            .littleEndian
-        let padding = (offset - Int((count + 8) % 8) + 8) % 8
-        var headerLength = (count + UInt64(padding)).littleEndian
-        var rebased = withUnsafeBytes(of: &headerLength) { Data($0) }
-        rebased.append(original.subdata(in: 8 ..< (8 + Int(count))))
-        rebased.append(Data(repeating: 32, count: padding))
-        rebased.append(original.subdata(in: (8 + Int(count)) ..< original.count))
-        try rebased.write(to: url)
+        try alignCheckpoint(url, offset: offset)
     }
 
     /// `url` loaded and prepared as `loadWeights` does, with eligible tables file-backed.
