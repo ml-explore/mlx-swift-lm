@@ -7,30 +7,85 @@
 /// for the duration of an `async` function.
 private actor AsyncMutex {
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
+    private var nextID: UInt64 = 0
 
-    private func lock() async {
+    private func lock() async throws {
+        // A cancelled caller never takes the lock.
+        try Task.checkCancellation()
         if !isLocked {
             isLocked = true
             return
         }
 
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
+        let id = nextID
+        nextID &+= 1
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (cont: CheckedContinuation<Void, any Error>) in
+                // Cancellation may have landed before the waiter was installed.
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id, cont))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
         }
+
+        // Granted, then cancelled before resuming: hand off and throw.
+        if Task.isCancelled {
+            unlock()
+            throw CancellationError()
+        }
+    }
+
+    /// Like `lock()`, but cancellation does not remove
+    /// the waiter: it runs when its turn comes. Shares the same FIFO queue,
+    /// so fairness holds across cancellable and non-cancellable waiters.
+    private func lockWithoutCancellationCheck() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+
+        let id = nextID
+        nextID &+= 1
+        // No cancellation handler is registered, so this never throws:
+        // only `unlock()` resumes the waiter, and it resumes with success.
+        try? await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<Void, any Error>) in
+            waiters.append((id, cont))
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).cont.resume(throwing: CancellationError())
     }
 
     private func unlock() {
         if let next = waiters.first {
             waiters.removeFirst()
-            next.resume()
+            next.cont.resume()
         } else {
             isLocked = false
         }
     }
 
-    func withLock<T>(_ body: () async throws -> sending T) async rethrows -> sending T {
-        await lock()
+    func withLock<T>(
+        _ body: () async throws -> sending T
+    ) async throws -> sending T {
+        try await lock()
+        defer { unlock() }
+        return try await body()
+    }
+
+    func withLockWithoutCancellationCheck<T>(
+        _ body: () async throws -> sending T
+    ) async rethrows -> sending T {
+        await lockWithoutCancellationCheck()
         defer { unlock() }
         return try await body()
     }
@@ -50,17 +105,52 @@ package final class SerialAccessContainer<T>: @unchecked Sendable {
         self.value = consume value
     }
 
-    public func read<R>(_ body: @Sendable (T) async throws -> sending R) async rethrows -> sending R
-    {
+    /// Read the value with exclusive access.
+    ///
+    /// Throws `CancellationError` if the calling task is cancelled before
+    /// access is granted; the body does not run in that case.
+    public func read<R>(
+        _ body: @Sendable (T) async throws -> sending R
+    ) async throws -> sending R {
         try await lock.withLock {
             try await body(value)
         }
     }
 
-    public func update<R>(_ body: @Sendable (inout T) async throws -> sending R) async rethrows
-        -> sending R
-    {
+    /// Update the value with exclusive access.
+    ///
+    /// Throws `CancellationError` if the calling task is cancelled before
+    /// access is granted; the body does not run in that case.
+    public func update<R>(
+        _ body: @Sendable (inout T) async throws -> sending R
+    ) async throws -> sending R {
         try await lock.withLock {
+            try await body(&value)
+        }
+    }
+
+    /// Read the value with exclusive access, without checking cancellation while
+    /// waiting for access.
+    ///
+    /// For short, bounded operations behind public non-throwing API: a
+    /// cancelled caller still runs the body when its turn comes.
+    package func readWithoutCancellationCheck<R>(
+        _ body: @Sendable (T) async throws -> sending R
+    ) async rethrows -> sending R {
+        try await lock.withLockWithoutCancellationCheck {
+            try await body(value)
+        }
+    }
+
+    /// Update the value with exclusive access, without checking cancellation while
+    /// waiting for access.
+    ///
+    /// For short, bounded operations behind public non-throwing API: a
+    /// cancelled caller still runs the body when its turn comes.
+    package func updateWithoutCancellationCheck<R>(
+        _ body: @Sendable (inout T) async throws -> sending R
+    ) async rethrows -> sending R {
+        try await lock.withLockWithoutCancellationCheck {
             try await body(&value)
         }
     }

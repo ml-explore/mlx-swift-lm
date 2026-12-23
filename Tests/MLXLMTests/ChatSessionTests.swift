@@ -59,6 +59,39 @@ public class ChatSessionTests: XCTestCase {
         }
     }
 
+    func testPerformCheckingCancellationThrowsWhenCancelledWhileQueued() async throws {
+        let container = ModelContainer(context: model())
+        let holderStarted = SteeringGate()
+        let releaseHolder = SteeringGate()
+
+        let holder = Task {
+            await container.perform { _ in
+                await holderStarted.release()
+                await releaseHolder.wait()
+            }
+        }
+        await holderStarted.wait()
+
+        let waiter = Task {
+            try await container.performCheckingCancellation { _ in
+                XCTFail("cancelled waiter should not run")
+            }
+        }
+        // Give the waiter a chance to queue, then cancel it. It must throw
+        // while the holder still holds the container.
+        try await Task.sleep(for: .milliseconds(50))
+        waiter.cancel()
+
+        do {
+            try await waiter.value
+            XCTFail("cancelled waiter should throw")
+        } catch is CancellationError {
+        }
+
+        await releaseHolder.release()
+        await holder.value
+    }
+
     private struct SteppedSteeringProcessor: UserInputProcessor {
         let base: TestInputProcessor
         let ready: AsyncStream<Void>.Continuation

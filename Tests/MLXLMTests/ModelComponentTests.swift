@@ -473,7 +473,7 @@ final class ModelComponentTests: XCTestCase {
         let container = SerialAccessContainer(model)
         let inspected = DispatchSemaphore(value: 0)
         let inspection = Task {
-            let pending = await container.read { model in
+            let pending = try await container.read { model in
                 pendingOnDemandComponents(of: model, among: [.vision]).map(\.component)
             }
             inspected.signal()
@@ -483,7 +483,7 @@ final class ModelComponentTests: XCTestCase {
         XCTAssertEqual(answered, .success, "state query waited for the load")
 
         release.signal()
-        let (pending, loadedDuringInspection, evictedDuringLoad) = await inspection.value
+        let (pending, loadedDuringInspection, evictedDuringLoad) = try await inspection.value
         XCTAssertEqual(pending, [.vision])
         XCTAssertFalse(loadedDuringInspection)
         XCTAssertFalse(evictedDuringLoad)

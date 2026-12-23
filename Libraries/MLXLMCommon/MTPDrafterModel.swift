@@ -423,7 +423,7 @@ public final class MTPDrafterContainer: Sendable {
 
     public var configuration: ModelConfiguration {
         get async {
-            await context.read { $0.configuration }
+            await context.readWithoutCancellationCheck { $0.configuration }
         }
     }
 
@@ -433,9 +433,28 @@ public final class MTPDrafterContainer: Sendable {
 
     /// Perform an action on the ``MTPDrafterContext``. Callers _must_ eval
     /// any `MLXArray` before returning as `MLXArray` is not `Sendable`.
+    ///
+    /// Waiting for access does not observe cancellation: a cancelled caller
+    /// still runs `action` when its turn comes. Use
+    /// `performCheckingCancellation(_:)` to throw `CancellationError` instead.
     public func perform<R: Sendable>(
         _ action: @Sendable (MTPDrafterContext) async throws -> sending R
     ) async rethrows -> sending R {
+        try await context.readWithoutCancellationCheck {
+            try await action($0)
+        }
+    }
+
+    /// Perform an action on the ``MTPDrafterContext``, throwing
+    /// `CancellationError` if the calling task is cancelled while waiting
+    /// for access.
+    ///
+    /// Like `perform(_:)`, but a cancelled caller never runs `action`.
+    /// Callers _must_ eval any `MLXArray` before returning as `MLXArray` is
+    /// not `Sendable`.
+    public func performCheckingCancellation<R: Sendable>(
+        _ action: @Sendable (MTPDrafterContext) async throws -> sending R
+    ) async throws -> sending R {
         try await context.read {
             try await action($0)
         }

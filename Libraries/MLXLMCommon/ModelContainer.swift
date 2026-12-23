@@ -38,19 +38,19 @@ public final class ModelContainer: ModelMemoryReporting {
 
     public var configuration: ModelConfiguration {
         get async {
-            await context.read { $0.configuration }
+            await context.readWithoutCancellationCheck { $0.configuration }
         }
     }
 
     public var processor: UserInputProcessor {
         get async {
-            await context.read { $0.processor }
+            await context.readWithoutCancellationCheck { $0.processor }
         }
     }
 
     public var tokenizer: Tokenizer {
         get async {
-            await context.read { $0.tokenizer }
+            await context.readWithoutCancellationCheck { $0.tokenizer }
         }
     }
 
@@ -69,7 +69,7 @@ public final class ModelContainer: ModelMemoryReporting {
         async rethrows
         -> sending R
     {
-        try await context.read {
+        try await context.readWithoutCancellationCheck {
             try action($0.model, $0.tokenizer)
         }
     }
@@ -81,7 +81,7 @@ public final class ModelContainer: ModelMemoryReporting {
     public func perform<V: Sendable, R: Sendable>(
         values: V, _ action: @Sendable (any LanguageModel, Tokenizer, V) throws -> sending R
     ) async rethrows -> sending R {
-        try await context.read {
+        try await context.readWithoutCancellationCheck {
             try action($0.model, $0.tokenizer, values)
         }
     }
@@ -93,10 +93,13 @@ public final class ModelContainer: ModelMemoryReporting {
     ///   the closure runs within the actor's isolation, ensuring thread-safe access to the model.
     /// - Note: The `sending` keyword indicates the return value is transferred (not shared) across
     ///   isolation boundaries, allowing non-Sendable types to be safely returned.
+    /// - Note: Waiting for access does not observe cancellation: a cancelled caller still
+    ///   runs `action` when its turn comes. Use `performCheckingCancellation(_:)` to throw
+    ///   `CancellationError` instead.
     public func perform<R: Sendable>(
         _ action: @Sendable (ModelContext) async throws -> sending R
     ) async rethrows -> sending R {
-        try await context.read {
+        try await context.readWithoutCancellationCheck {
             try await action($0)
         }
     }
@@ -107,7 +110,7 @@ public final class ModelContainer: ModelMemoryReporting {
     public func perform<V: Sendable, R: Sendable>(
         values: V, _ action: @Sendable (ModelContext, V) async throws -> R
     ) async rethrows -> sending R {
-        try await context.read {
+        try await context.readWithoutCancellationCheck {
             try await action($0, values)
         }
     }
@@ -119,6 +122,43 @@ public final class ModelContainer: ModelMemoryReporting {
         nonSendable values: consuming V, _ action: @Sendable (ModelContext, V) async throws -> R
     ) async rethrows -> sending R {
         let values = SendableBox(values)
+        return try await context.readWithoutCancellationCheck {
+            try await action($0, values.consume())
+        }
+    }
+
+    /// Perform an action on the ``ModelContext``, throwing `CancellationError`
+    /// if the calling task is cancelled while waiting for access.
+    ///
+    /// Like `perform(_:)`, but a cancelled caller never runs `action`.
+    /// Callers _must_ eval any `MLXArray` before returning as `MLXArray` is
+    /// not `Sendable`.
+    public func performCheckingCancellation<R: Sendable>(
+        _ action: @Sendable (ModelContext) async throws -> sending R
+    ) async throws -> sending R {
+        try await context.read {
+            try await action($0)
+        }
+    }
+
+    /// Perform an action on the ``ModelContext`` with additional context values,
+    /// throwing `CancellationError` if cancelled while waiting for access.
+    /// See `performCheckingCancellation(_:)`.
+    public func performCheckingCancellation<V: Sendable, R: Sendable>(
+        values: V, _ action: @Sendable (ModelContext, V) async throws -> R
+    ) async throws -> sending R {
+        try await context.read {
+            try await action($0, values)
+        }
+    }
+
+    /// Perform an action on the ``ModelContext`` with additional (non `Sendable`)
+    /// context values, throwing `CancellationError` if cancelled while waiting
+    /// for access. See `performCheckingCancellation(_:)`.
+    public func performCheckingCancellation<V, R: Sendable>(
+        nonSendable values: consuming V, _ action: @Sendable (ModelContext, V) async throws -> R
+    ) async throws -> sending R {
+        let values = SendableBox(values)
         return try await context.read {
             try await action($0, values.consume())
         }
@@ -127,7 +167,9 @@ public final class ModelContainer: ModelMemoryReporting {
     /// Update the owned `ModelContext`.
     /// - Parameter action: update action
     public func update(_ action: @Sendable (inout ModelContext) -> Void) async {
-        await context.update {
+        // Non-throwing API: the update always runs, even if cancelled
+        // while queued, rather than being silently skipped.
+        await context.updateWithoutCancellationCheck {
             action(&$0)
         }
     }
@@ -145,7 +187,9 @@ public final class ModelContainer: ModelMemoryReporting {
     /// - Returns: The components whose cached modules were evicted.
     @discardableResult
     public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> {
-        await context.read { $0.evict(components) }
+        // Non-throwing API: eviction always runs, even if cancelled
+        // while queued, rather than being silently skipped.
+        await context.readWithoutCancellationCheck { $0.evict(components) }
     }
 
     /// Authoritative planned cache status for the given generation parameters.
@@ -237,7 +281,7 @@ public final class ModelContainer: ModelMemoryReporting {
     ) async throws -> AsyncStream<Generation> {
         let needed = ModelComponent.needed(by: input)
         let input = SendableBox(input)
-        let components = await context.read { context in
+        let components = try await context.read { context in
             pendingOnDemandComponents(of: context.model, among: needed)
         }
         try await loadOnDemandComponents(components)

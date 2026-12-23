@@ -764,7 +764,7 @@ public final class ChatSession {
     /// planned by the current ``generateParameters``.
     public nonisolated(nonsending) func cacheStatus() async throws -> KVCacheStatus {
         let parameters = generateParameters
-        if let realized = await cache.read({ cache -> KVCacheStatus? in
+        if let realized = try await cache.read({ cache -> KVCacheStatus? in
             guard case .kvcache(let stored) = cache else { return nil }
             return KVCacheStatus(
                 cache: stored.main.cache,
@@ -2347,7 +2347,7 @@ public final class ChatSession {
                                 speculativeDecodingFallbackReason = .memoryBudgetExceeded
                                 generation = try defaultGeneration()
                             } else {
-                                let cachedDraftContainer = await loadedDraftModel.read { $0 }
+                                let cachedDraftContainer = try await loadedDraftModel.read { $0 }
                                 let draftContainer: ModelContainer
                                 if let cachedDraftContainer {
                                     draftContainer = cachedDraftContainer
@@ -2380,7 +2380,7 @@ public final class ChatSession {
                                     generation = try defaultGeneration()
                                 } else {
                                     if cachedDraftContainer == nil {
-                                        await loadedDraftModel.update { storedDraftModel in
+                                        try await loadedDraftModel.update { storedDraftModel in
                                             if storedDraftModel == nil {
                                                 storedDraftModel = draftContainer
                                             }
@@ -2662,7 +2662,9 @@ public final class ChatSession {
 
     /// Clear the session history and cache, preserving system instructions.
     public func clear() async {
-        await cache.update { cache in
+        // Non-throwing API: clearing always runs, even if cancelled
+        // while queued, rather than being silently skipped.
+        await cache.updateWithoutCancellationCheck { cache in
             cache = .empty
         }
     }
@@ -2773,7 +2775,8 @@ public final class ChatSession {
     ///   this one
     /// - Returns: a session that owns a copy of this session's cache
     public nonisolated(nonsending) func fork(history: [Chat.Message]? = nil) async -> ChatSession {
-        let forked = await cache.read { cache in
+        // Non-throwing API: the copy always runs, even if cancelled while queued.
+        let forked = await cache.readWithoutCancellationCheck { cache in
             SendableBox(history.map(cache.replacingTranscript) ?? cache.copy())
         }.consume()
         return ChatSession(forking: self, cache: forked)
@@ -2801,7 +2804,8 @@ public final class ChatSession {
     ///
     /// - Returns: the session's cache, or `nil` when it holds none
     public nonisolated(nonsending) func detachCache() async -> sending PromptCacheSnapshot? {
-        await cache.update { cache in
+        // Non-throwing API: the move always runs, even if cancelled while queued.
+        await cache.updateWithoutCancellationCheck { cache in
             SendableBox(cache.detach())
         }.consume()
     }
@@ -2831,7 +2835,8 @@ public final class ChatSession {
     /// - Returns: the copy, or `nil` when the session kept no checkpoint after the instructions,
     ///   as before its first response to a user message
     public nonisolated(nonsending) func preambleCache() async -> sending PromptCacheSnapshot? {
-        await cache.read { cache in
+        // Non-throwing API: the copy always runs, even if cancelled while queued.
+        await cache.readWithoutCancellationCheck { cache in
             SendableBox(cache.preamble())
         }.consume()
     }
@@ -2879,7 +2884,9 @@ public final class ChatSession {
     /// Use this after cancelling a stream consumer to await inference and GPU cleanup.
     nonisolated(nonsending) public func synchronize() async {
         await steeringRequests.synchronize()
-        await cache.read { _ in }
+        // Wait for exclusive access even if cancelled: that is the point
+        // of this method, and it cannot throw.
+        await cache.readWithoutCancellationCheck { _ in }
     }
 
     /// Return the legacy runtime-only view of the configured KV-cache strategy.
@@ -2903,7 +2910,9 @@ public final class ChatSession {
     func withCache<R: Sendable>(_ body: @Sendable ([KVCache]?) async throws -> R) async rethrows
         -> R?
     {
-        try await cache.read { cache in
+        // Test support with a rethrows contract: preserve it by not
+        // observing cancellation while waiting for access.
+        try await cache.readWithoutCancellationCheck { cache in
             switch cache {
             case .kvcache(let stored):
                 return try await body(stored.main.cache)
@@ -2915,7 +2924,7 @@ public final class ChatSession {
 
     /// Return model-wide cache progress for test support.
     func cacheProgress() async -> (main: Int, draft: Int?)? {
-        await cache.read { cache in
+        await cache.readWithoutCancellationCheck { cache in
             guard case .kvcache(let stored) = cache else { return nil }
             return (
                 main: stored.main.processedTokenCount,
