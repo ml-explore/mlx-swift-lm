@@ -47,6 +47,107 @@ struct UserInputImageTests {
         #expect(image.label == nil)
     }
 
+    /// The RGBA bytes `image` renders to, row by row.
+    private func renderedPixels(_ image: UserInput.Image) throws -> [UInt8] {
+        let ciImage = try image.asCIImage()
+        let width = Int(ciImage.extent.width)
+        let height = Int(ciImage.extent.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        CIContext().render(
+            ciImage, toBitmap: &bytes, rowBytes: width * 4,
+            bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8,
+            colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        return bytes
+    }
+
+    private func expectPixels(
+        _ actual: [UInt8], _ expected: [UInt8], sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(actual.count == expected.count, sourceLocation: sourceLocation)
+        for (a, e) in zip(actual, expected) {
+            #expect(abs(Int(a) - Int(e)) <= 1, sourceLocation: sourceLocation)
+        }
+    }
+
+    // Pixels of a 2 x 2 image: red, green, blue, gray.
+    private let rgb: [[Float]] = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.5, 0.5, 0.5]]
+    private let rgbBytes: [UInt8] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 128, 128, 128, 255,
+    ]
+
+    @Test("A float array in 0 ... 1 keeps its colors")
+    func unitFloatArrayKeepsItsColors() throws {
+        let array = MLXArray(rgb.flatMap { $0 }, [2, 2, 3])
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(pixels, rgbBytes)
+    }
+
+    @Test("A float array in 0 ... 255 keeps its colors")
+    func byteRangeFloatArrayKeepsItsColors() throws {
+        let array = MLXArray(rgb.flatMap { $0 }, [2, 2, 3]) * 255
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(pixels, rgbBytes)
+    }
+
+    @Test("A channels-first float array keeps its colors")
+    func channelsFirstFloatArrayKeepsItsColors() throws {
+        let array = MLXArray(rgb.flatMap { $0 }, [2, 2, 3]).transposed(2, 0, 1)
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(pixels, rgbBytes)
+    }
+
+    @Test("A float array with an alpha channel keeps its colors")
+    func floatArrayWithAlphaKeepsItsColors() throws {
+        let rgba: [Float] = rgb.flatMap { $0 + [Float(1)] }
+        let pixels = try renderedPixels(.array(MLXArray(rgba, [2, 2, 4]).materialized()))
+        expectPixels(pixels, rgbBytes)
+    }
+
+    @Test("A uint8 array keeps its colors")
+    func uint8ArrayKeepsItsColors() throws {
+        let array = MLXArray(
+            rgbBytes.enumerated().filter { $0.offset % 4 != 3 }.map { $0.element }, [2, 2, 3])
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(pixels, rgbBytes)
+    }
+
+    // Pixels of a 2 x 2 image that fit in every integer type: red, green, blue, gray.
+    private let integerRGB: [Int32] = [127, 0, 0, 0, 127, 0, 0, 0, 127, 64, 64, 64]
+    private let integerBytes: [UInt8] = [
+        127, 0, 0, 255, 0, 127, 0, 255, 0, 0, 127, 255, 64, 64, 64, 255,
+    ]
+
+    @Test(
+        "An integer array keeps its colors",
+        arguments: [DType.int8, .int16, .int32, .int64, .uint16, .uint32])
+    func integerArrayKeepsItsColors(dtype: DType) throws {
+        let array = MLXArray(integerRGB, [2, 2, 3]).asType(dtype)
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(pixels, integerBytes)
+    }
+
+    @Test(
+        "An integer array with a maximum of 1 is scaled to full bytes",
+        arguments: [DType.int8, .int16, .int32])
+    func unitIntegerArrayIsScaled(dtype: DType) throws {
+        let unit: [Int32] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1]
+        let array = MLXArray(unit, [2, 2, 3]).asType(dtype)
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(
+            pixels, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+    }
+
+    @Test(
+        "A negative integer is clipped to 0",
+        arguments: [DType.int8, .int16, .int32])
+    func negativeIntegerIsClipped(dtype: DType) throws {
+        let values: [Int32] = [-128, 0, 100, -1, 50, -2, 3, 4, -5, 6, 7, 8]
+        let array = MLXArray(values, [2, 2, 3]).asType(dtype)
+        let pixels = try renderedPixels(.array(array.materialized()))
+        expectPixels(
+            pixels, [0, 0, 100, 255, 0, 50, 0, 255, 3, 4, 0, 255, 6, 7, 8, 255])
+    }
+
     @Test("A factory can be passed where a function of one argument is expected")
     func factoryWorksAsAFunctionValue() {
         let urls = [URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")]
