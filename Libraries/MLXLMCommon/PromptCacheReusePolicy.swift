@@ -122,8 +122,8 @@ struct PromptCacheTurn: Sendable {
     var usesSpeculativeDecoding: Bool = false
 
     /// The model can split a prepared input into a media-carrying suffix, so an
-    /// append-only media turn, or a rewind whose prompt carries media, has a way
-    /// to reuse the cached prefix. The session
+    /// append-only media turn, or a rewind or restore whose prompt carries media,
+    /// has a way to reuse the cached prefix. The session
     /// reports the capability here rather than the policy inspecting the model,
     /// which keeps the decision table free of MLX and session types.
     ///
@@ -372,8 +372,9 @@ struct RestoreCheckpointRule: PromptCacheReuseRule {
             // follow it only when it is rebuilt from the prompt.
             !turn.usesSpeculativeDecoding
                 || cache.speculativeReuseCapability == .rebuildableFromPrompt,
-            !turn.carriesNewMedia,
-            !turn.carriesPreparedMedia,
+            // As for a rewind, a turn with media resumes only through the model's split.
+            !turn.carriesNewMedia || turn.canSplitPreparedMedia,
+            !turn.carriesPreparedMedia || turn.canSplitPreparedMedia,
             !turn.carriesAttentionMask,
             turn.promptTokens.starts(with: cache.cachedTokens.prefix(checkpointLength))
         else {

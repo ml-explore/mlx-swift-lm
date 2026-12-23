@@ -1395,7 +1395,8 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// - Parameters:
     ///   - checkpointPositions: ascending positions in `input` where prefill stops to
-    ///     record ``prefillCheckpoints``. The input must then be text only.
+    ///     record ``prefillCheckpoints``. The input must carry no mask. A position that
+    ///     media follow records nothing.
     ///   - checkpointsBeforeRemainder: also record a checkpoint where the model's prefill
     ///     leaves the tokens the first step evaluates. The prefill already stops there, so
     ///     its chunks stay the same.
@@ -1455,10 +1456,10 @@ public struct TokenIterator: TokenIteratorProtocol {
     private mutating func prefillToCheckpoints(
         _ input: LMInput, at positions: [Int], prefill: PrefillParameters
     ) throws -> (LMInput, PrefillParameters) {
-        precondition(
-            input.image == nil && input.video == nil && input.audio == nil
-                && input.text.mask == nil,
-            "a prefill checkpoint splits text-only input")
+        precondition(input.text.mask == nil, "a prefill checkpoint splits unmasked input")
+        // The media go with the first piece, so a stop must follow all of them.
+        let positions = positions.drop { !model.allMedia(of: input, precede: $0) }
+        guard !positions.isEmpty else { return (input, prefill) }
         let total = input.text.cacheSequenceLength
         precondition(
             positions.allSatisfy { (0 ..< total).contains($0) },
@@ -1470,9 +1471,13 @@ public struct TokenIterator: TokenIteratorProtocol {
         var start = 0
         for position in positions {
             if position > start {
+                let piece =
+                    start == 0
+                    ? input.prefix(position)
+                    : LMInput(text: input.text[.ellipsis, start ..< position])
                 state = try model.prefill(
-                    LMInput(text: input.text[.ellipsis, start ..< position]), into: cacheStorage,
-                    state: state, parameters: prefill.pass(after: start, of: total))
+                    piece, into: cacheStorage, state: state,
+                    parameters: prefill.pass(after: start, of: total))
             }
             try recordPrefillCheckpoint()
             start = position

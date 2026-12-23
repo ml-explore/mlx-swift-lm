@@ -84,6 +84,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
         let recurrentState: Bool
         let chunksPrefill: Bool
         private(set) var forwards: [(tokens: [Int], stateBefore: Int, carriedBefore: Int)] = []
+        private(set) var encodedImages = 0
 
         init(_ base: any LanguageModel, recurrentState: Bool = true, chunksPrefill: Bool = false) {
             self.base = base
@@ -97,6 +98,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
         func prepare(
             _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
         ) throws -> PrepareResult {
+            encodedImages += input.image?.pixels.size ?? 0
             let total = input.text.tokens.size
             guard chunksPrefill, total > prefill.resolvedStepSize() else {
                 return .tokens(input.text)
@@ -149,6 +151,66 @@ final class ChatSessionCheckpointTests: XCTestCase {
         mutating func didSample(token: MLXArray) { emitted += 1 }
     }
 
+    /// Prepares one pixel per image and an `<image>` placeholder before the text of each message
+    /// that has one.
+    private struct ImageInputProcessor: UserInputProcessor {
+        struct Placeholders: MessageGenerator {
+            func generate(message: Chat.Message) -> Message {
+                var dictionary = DefaultMessageGenerator().generate(message: message)
+                dictionary["content"] =
+                    String(repeating: "<image>", count: message.images.count) + message.content
+                return dictionary
+            }
+        }
+
+        let base: TestInputProcessor
+
+        func prepare(input: UserInput) throws -> LMInput {
+            let text = try base.prepare(input: input).text
+            guard !input.images.isEmpty else { return LMInput(text: text) }
+            return LMInput(text: text, image: .init(pixels: MLXArray.zeros([input.images.count])))
+        }
+    }
+
+    /// Splits a prompt as a Qwen VL model does: the suffix keeps the images whose placeholders
+    /// it holds.
+    private final class ImageSplittingModel: Module, LanguageModel, PreparedInputSplitting {
+        let base: RecurrentStateModel
+        let placeholder: Int
+
+        init(_ base: RecurrentStateModel, placeholder: Int) {
+            self.base = base
+            self.placeholder = placeholder
+            super.init()
+        }
+
+        func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+            -> LMInput?
+        {
+            let suffix = input.text.tokens[prefixTokenCount...]
+            let images = suffix.asArray(Int.self).count { $0 == placeholder }
+            return LMInput(
+                text: .init(tokens: suffix),
+                image: images == 0 ? nil : .init(pixels: MLXArray.zeros([images])))
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            try base.prepare(input, cache: cache, state: state, prefill: prefill)
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            base(input, cache: cache, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try base.newCache(parameters: parameters)
+        }
+    }
+
     private var tokenizer = ScriptedTokenizer(
         corpus: [], template: ReasoningDroppingTemplate())
     private let firstQuestion = String(repeating: "word ", count: 40)
@@ -158,7 +220,7 @@ final class ChatSessionCheckpointTests: XCTestCase {
         additionalContext: [String: any Sendable]? = nil,
         prefill: PrefillParameters = .init(), kvCache: KVCacheConfiguration? = nil,
         headDim: Int = 16, slidingWindowPattern: Int = 2, recurrentState: Bool = true,
-        chunksPrefill: Bool = false
+        chunksPrefill: Bool = false, images: Bool = false, splitsImages: Bool = true
     ) throws -> (ChatSession, RecurrentStateModel) {
         let eos = try XCTUnwrap(tokenizer.eosTokenId)
         let configuration = ModelConfiguration(
@@ -175,13 +237,20 @@ final class ChatSessionCheckpointTests: XCTestCase {
         let model = RecurrentStateModel(
             base, recurrentState: recurrentState, chunksPrefill: chunksPrefill)
         let replyTokens = tokenizer.encode(text: reply, addSpecialTokens: false) + [eos]
+        let messages: any MessageGenerator =
+            images ? ImageInputProcessor.Placeholders() : DefaultMessageGenerator()
+        let text = TestInputProcessor(
+            tokenizer: tokenizer, configuration: configuration, messageGenerator: messages,
+            vocabularySize: tokenizer.vocabulary.size)
+        let processor: any UserInputProcessor = images ? ImageInputProcessor(base: text) : text
+        let served: any LanguageModel =
+            images && splitsImages
+            ? ImageSplittingModel(
+                model, placeholder: try XCTUnwrap(tokenizer.convertTokenToId("<image>")))
+            : model
         let session = ChatSession(
             ModelContext(
-                configuration: configuration, model: model,
-                processor: TestInputProcessor(
-                    tokenizer: tokenizer, configuration: configuration,
-                    messageGenerator: DefaultMessageGenerator(),
-                    vocabularySize: tokenizer.vocabulary.size),
+                configuration: configuration, model: served, processor: processor,
                 tokenizer: tokenizer),
             instructions: instructions,
             generateParameters: GenerateParameters(
@@ -194,14 +263,13 @@ final class ChatSessionCheckpointTests: XCTestCase {
         return (session, model)
     }
 
-    private func respond(_ session: ChatSession, to prompt: String, role: Chat.Message.Role = .user)
-        async throws -> (
-            text: String, info: GenerateCompletionInfo
-        )
-    {
+    private func respond(
+        _ session: ChatSession, to prompt: String, role: Chat.Message.Role = .user,
+        images: [UserInput.Image] = []
+    ) async throws -> (text: String, info: GenerateCompletionInfo) {
         var text = ""
         var info: GenerateCompletionInfo?
-        for try await item in session.streamDetails(to: prompt, role: role) {
+        for try await item in session.streamDetails(to: prompt, role: role, images: images) {
             text += item.chunk ?? ""
             info = item.info ?? info
         }
@@ -593,6 +661,51 @@ final class ChatSessionCheckpointTests: XCTestCase {
         model.clearForwards()
         let third = try await respond(session, to: "answer")
         XCTAssertEqual(third.info.cachedPromptTokenCount, secondPrompt.count - 1)
+    }
+
+    private func makeImageSession(splitsImages: Bool = true) throws -> (
+        ChatSession, RecurrentStateModel
+    ) {
+        tokenizer = ScriptedTokenizer(
+            corpus: [], template: ReasoningDroppingTemplate(), specials: ["<image>"])
+        return try makeSession(
+            reply: "<think>\nreason\n</think>\n\nanswer", images: true, splitsImages: splitsImages)
+    }
+
+    private let image = UserInput.Image.array(MLXArray([Float(0)]).materialized())
+
+    func testDroppedReasoningAfterAnImageResumesWithoutEncodingItAgain() async throws {
+        let (session, model) = try makeImageSession()
+        let first = try await respond(session, to: firstQuestion, images: [image])
+        let firstPrompt = try render([("user", "<image>" + firstQuestion)])
+        XCTAssertEqual(model.encodedImages, 1)
+
+        model.clearForwards()
+        let second = try await respond(session, to: "word")
+        let secondPrompt = try render([
+            ("user", "<image>" + firstQuestion), ("assistant", first.text), ("user", "word"),
+        ])
+        XCTAssertEqual(second.info.cachedPromptTokenCount, firstPrompt.count - 1)
+        assertResumes(model, from: firstPrompt.count - 1, of: secondPrompt)
+        XCTAssertEqual(model.encodedImages, 1)
+
+        // An image after the checkpoint reaches the model through its split.
+        model.clearForwards()
+        _ = try await respond(session, to: "word", images: [image])
+        let thirdPrompt = try render([
+            ("user", "<image>" + firstQuestion), ("assistant", first.text), ("user", "word"),
+            ("assistant", second.text), ("user", "<image>word"),
+        ])
+        assertResumes(model, from: secondPrompt.count - 1, of: thirdPrompt)
+        XCTAssertEqual(model.encodedImages, 2)
+    }
+
+    func testAnImagePromptTheModelCannotSplitTakesNoCheckpoint() async throws {
+        let (session, model) = try makeImageSession(splitsImages: false)
+        _ = try await respond(session, to: firstQuestion, images: [image])
+        let second = try await respond(session, to: "word")
+        XCTAssertEqual(second.info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(model.encodedImages, 2)
     }
 
     func testPromptLookupResumesFromTheCheckpoint() async throws {

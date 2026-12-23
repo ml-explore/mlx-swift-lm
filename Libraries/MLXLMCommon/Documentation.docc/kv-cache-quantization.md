@@ -187,12 +187,15 @@ only the selected window when it crosses the ring boundary.
 ``KVCache/maxTrimCount``. Recurrent layers do not acquire rewind support from this
 option.
 
-For text-only conversations, the default balanced prefill also keeps a checkpoint
-before the assistant reply, including any reasoning block supplied by the template.
+The default balanced prefill also keeps a checkpoint before the assistant reply,
+including any reasoning block supplied by the template.
 If a later template drops that reply's reasoning, the session first tries an exact
 trim, then the saved checkpoint, then a full rebuild. Reuse requires an exact token
 prefix match; it preserves the computation for that prefix rather than changing the
 model's reasoning or attention window.
+A prompt with media keeps the checkpoint too when the model conforms to
+``PreparedInputSplitting`` and all the media come before the checkpoint. The next
+turn then resumes after them and does not encode them again.
 Append-only turns keep the existing checkpoint without splitting prefill again.
 
 A reply to tool results keeps a second checkpoint, taken again at every tool step. A
@@ -213,8 +216,9 @@ is therefore bounded by window, recurrent-state, and raw-tile sizes, plus token-
 metadata, rather than a second copy of the full attention history.
 
 Explicit `.unchunked` and `.remainder` prefill schedules keep their original forwards
-and do not create these checkpoints. Media, attention masks, draft caches, and unknown
-cache implementations retain the conservative rebuild path when exact reuse is unavailable.
+and do not create these checkpoints. Media the model cannot split, attention masks, draft
+caches, and unknown cache implementations retain the conservative rebuild path when
+exact reuse is unavailable.
 
 For raw caches, use ``canTrimPromptCache(_:numTokens:)`` or
 ``trimPromptCache(_:numTokens:)``. The latter returns zero without modifying any

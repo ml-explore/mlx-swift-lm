@@ -1810,9 +1810,7 @@ public final class ChatSession {
                         var cachedPromptTokenCount = 0
                         // Read off the prepared input, not `input`: the latter may be narrowed to
                         // a token-only suffix below, which would hide media the model still sees.
-                        let carriesPreparedMedia =
-                            preparedInput.image != nil || preparedInput.video != nil
-                            || preparedInput.audio != nil
+                        let carriesPreparedMedia = preparedInput.carriesMedia
                         if var currentConversation = conversation {
                             let promptTokenIds = preparedInput.text.tokens.asArray(Int.self)
                             if reasoningPrimedInside {
@@ -1905,17 +1903,18 @@ public final class ChatSession {
                             // Splitting a prepared input can fail before anything is
                             // applied: only the model can carve a media-carrying suffix,
                             // and it declines any boundary it cannot prove equivalent to
-                            // a cold prefill. An append-media turn and a rewind whose
-                            // prompt carries media both feed through it, so a cache is
-                            // only trimmed behind a boundary that held.
+                            // a cold prefill. An append-media turn and a rewind or restore
+                            // whose prompt carries media all feed through it, so a cache
+                            // only goes back behind a boundary that held.
                             var mediaSuffixInput: LMInput?
                             let splitBoundary: Int? =
                                 switch decision {
                                 case .appendMediaSuffix(let suffixStart, _):
                                     suffixStart
-                                case .trimToCommonPrefix(let commonPrefixLength, _),
-                                    .trimToCommonPrefixMainOnly(let commonPrefixLength, _):
-                                    carriesPreparedMedia ? commonPrefixLength : nil
+                                case .trimToCommonPrefix(let prefixLength, _),
+                                    .trimToCommonPrefixMainOnly(let prefixLength, _),
+                                    .restoreCheckpoint(let prefixLength):
+                                    carriesPreparedMedia ? prefixLength : nil
                                 default:
                                     nil
                                 }
@@ -2105,7 +2104,6 @@ public final class ChatSession {
                             // `preambleCache()`: its checkpoint holds only where to trim.
                             let canCheckpointPreamble =
                                 generateParameters.prefill.chunking == .balanced
-                                && !containsNewMedia && !carriesPreparedMedia
                                 && draftKVCache == nil && input.text.mask == nil
                                 && supportsCheckpoint
                             let canCheckpoint = canCheckpointPreamble && needsCheckpoint
