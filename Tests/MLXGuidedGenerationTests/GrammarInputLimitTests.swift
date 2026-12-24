@@ -118,6 +118,22 @@ struct GrammarInputLimitTests {
         }
     }
 
+    /// A structural tag takes a regular expression directly, without a schema around it.
+    @Test
+    func repetitionBoundThatWrapsInATagThrows() throws {
+        let tokenizer = try makeTokenizer()
+        func tag(_ pattern: String) -> String {
+            """
+            {"type":"structural_tag","format":{"type":"tag","begin":"<call>",\
+            "content":{"type":"regex","pattern":"\(pattern)"},"end":"</call>"}}
+            """
+        }
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag("a{4294967297}"))
+        }
+        _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag("a{2,3}"))
+    }
+
     @Test
     func repetitionBoundBeyondInt32Throws() throws {
         let tokenizer = try makeTokenizer()

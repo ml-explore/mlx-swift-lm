@@ -402,14 +402,21 @@ void RejectLookaroundPatterns(const picojson::value &root) {
 }
 
 // Applies RejectLookaroundPatterns to every `json_schema` of a structural
-// tag.
+// tag, and the same checks to the pattern of every `regex` format.
 void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (tag.is<picojson::array>()) {
         for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
         return;
     }
     if (!tag.is<picojson::object>()) return;
-    for (const auto &[key, member] : tag.get<picojson::object>()) {
+    const auto &object = tag.get<picojson::object>();
+    const auto type = object.find("type");
+    const auto pattern = object.find("pattern");
+    if (type != object.end() && pattern != object.end() && type->second.is<std::string>()
+        && type->second.get<std::string>() == "regex" && pattern->second.is<std::string>()) {
+        ThrowIfLookaround(pattern->second.get<std::string>(), "pattern");
+    }
+    for (const auto &[key, member] : object) {
         if (key == "json_schema") {
             RejectLookaroundPatterns(member);
         } else {
