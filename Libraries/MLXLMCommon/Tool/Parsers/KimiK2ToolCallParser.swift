@@ -10,7 +10,14 @@ public struct KimiK2ToolCallParser: ToolCallParser, Sendable {
 
     public init() {}
 
+    private static let callBegin = "<|tool_call_begin|>"
+    private static let callEnd = "<|tool_call_end|>"
+
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
+        parseCalls(content: content, tools: tools).first
+    }
+
+    public func parseCalls(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         // Strip outer tags if present
         var text = content
         if let start = startTag {
@@ -20,10 +27,45 @@ public struct KimiK2ToolCallParser: ToolCallParser, Sendable {
             text = text.replacingOccurrences(of: end, with: "")
         }
 
-        // Strip inner tags
-        text = text.replacingOccurrences(of: "<|tool_call_begin|>", with: "")
-        text = text.replacingOccurrences(of: "<|tool_call_end|>", with: "")
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The section lists each call between its own begin and end markers.
+        var calls: [ToolCall] = []
+        var foundCall = false
+        var searchRange = text.startIndex ..< text.endIndex
+        while let begin = text.range(of: Self.callBegin, range: searchRange),
+            let end = text.range(of: Self.callEnd, range: begin.upperBound ..< text.endIndex)
+        {
+            foundCall = true
+            // One call that cannot be read rejects the section, as in the reference,
+            // instead of running the others without it.
+            guard let call = parseSingle(String(text[begin.upperBound ..< end.lowerBound])) else {
+                return []
+            }
+            calls.append(call)
+            searchRange = end.upperBound ..< text.endIndex
+        }
+        if foundCall {
+            // A later call without its end marker was cut off, so the section is unreadable too.
+            return text.range(of: Self.callBegin, range: searchRange) == nil ? calls : []
+        }
+
+        // A call without its own markers is the whole text.
+        text = text.replacingOccurrences(of: Self.callBegin, with: "")
+        text = text.replacingOccurrences(of: Self.callEnd, with: "")
+        return parseSingle(text).map { [$0] } ?? []
+    }
+
+    public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        guard let startTag else { return parseCalls(content: toolCallBuffer, tools: tools) }
+        return
+            toolCallBuffer
+            .components(separatedBy: startTag)
+            .filter { !$0.isEmpty }
+            .flatMap { parseCalls(content: $0, tools: tools) }
+    }
+
+    /// Parses one call: `functions.name:0<|tool_call_argument_begin|>{JSON}`.
+    private func parseSingle(_ call: String) -> ToolCall? {
+        let text = call.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Pattern: (.+):\d+\s*<|tool_call_argument_begin|>
         // Find the function name (before :N<|tool_call_argument_begin|>)
