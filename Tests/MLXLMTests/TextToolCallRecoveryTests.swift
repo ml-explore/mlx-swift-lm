@@ -393,6 +393,64 @@ struct TextToolCallRecoveryTests {
         #expect(processor.toolCalls.isEmpty)
     }
 
+    private static let weatherCall =
+        #"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>"#
+
+    private func process(_ text: String) -> [[ToolCallProcessor.Output]] {
+        [[text], text.map(String.init)].map { chunks in
+            let processor = ToolCallProcessor(format: .json, tools: Self.tools)
+            let outputs = chunks.flatMap { processor.processChunkOutputs($0) }
+            return outputs + processor.processEOSOutputs()
+        }
+    }
+
+    @Test(
+        "A backtick with no closing run does not reach past its paragraph",
+        arguments: [
+            "The ` character is special.\n\n",
+            "Run `ls -la to see it.\n\n",
+            "Type \\` to get one.\n\n",
+            "Two `` of them.\n\n",
+            "The ` character.\n\nMore text.\n\n",
+            "The ` character.\n\n```\ncode\n```\n\n",
+        ])
+    func unpairedBacktickEndsWithItsParagraph(prose: String) {
+        for outputs in process(prose + Self.weatherCall) {
+            let calls = outputs.filter { if case .toolCall = $0 { true } else { false } }
+            #expect(calls.count == 1)
+            #expect(responseText(outputs) == prose)
+        }
+    }
+
+    @Test(
+        "A call stays inert when a code span or what follows it quotes it",
+        arguments: [
+            ("`", "`"),
+            ("Use `\n", "\n` to call it."),
+            ("The ` character:\n", ""),
+            ("The ` character.\n\n```\n\n", "\n```"),
+            ("The ` character.\n\n<think>\n\n", "\n</think>"),
+            ("Run `x\n<tool_call>\n<function=write>\n<parameter=content>\n\n", ""),
+            ("Example:\r\n```\r\na\r\n\r\n", "\r\n```"),
+            ("The ` character.\r\n\r\n~~~\r\n", "\r\n~~~"),
+            ("`x\u{2028}\u{2028}", "`"),
+        ])
+    func quotedCallStaysInert(before: String, after: String) {
+        let text = before + Self.weatherCall + after
+        for outputs in process(text) {
+            #expect(!outputs.contains { if case .toolCall = $0 { true } else { false } })
+            #expect(responseText(outputs) == text)
+        }
+    }
+
+    @Test("A three backtick span keeps its empty lines")
+    func threeBacktickSpanKeepsItsEmptyLines() {
+        for outputs in process("(```\nls\n\necho\n```)\n\n" + Self.weatherCall) {
+            let calls = outputs.filter { if case .toolCall = $0 { true } else { false } }
+            #expect(calls.count == 1)
+        }
+    }
+
     @Test("Native markers inside JSON arrays and strings are inert")
     func jsonDataCannotDispatchNativeCall() {
         let processor = ToolCallProcessor(format: .mistral, tools: Self.tools)
