@@ -397,6 +397,30 @@ final class ChatSessionCheckpointTests: XCTestCase {
             model.forwards.first?.stateBefore, untouchedModel.forwards.first?.stateBefore)
     }
 
+    func testACacheThatTrimsToAnyPrefixKeepsItsPreambleWithoutACopy() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(
+            reply: "answer", instructions: instructions, slidingWindowPattern: 1,
+            recurrentState: false)
+        _ = try await respond(session, to: firstQuestion)
+        let status = try await session.cacheStatus()
+        let copied = await session.preambleCache()
+
+        let next = await session.fork(history: [])
+        await next.clear()
+        try await next.attachCache(try XCTUnwrap(copied))
+        model.clearForwards()
+        let reply = try await respond(next, to: "reason")
+
+        let prompt = try render([("system", instructions), ("user", "reason")])
+        let preamble = zip(try render([("system", instructions), ("user", "")]), prompt)
+            .prefix { $0 == $1 }.count
+        XCTAssertEqual(status.checkpoint?.memory, 0)
+        XCTAssertEqual(copied?.tokens, Array(prompt.prefix(preamble)))
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
+    }
+
     func testThereIsNoPreambleCacheBeforeTheFirstResponse() async throws {
         let (session, _) = try makeSession(
             reply: "answer", instructions: String(repeating: "word ", count: 30))
