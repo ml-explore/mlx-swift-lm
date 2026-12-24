@@ -734,7 +734,7 @@ private class SigLipVisionModel: Module {
         _ x: MLXArray,
         outputHiddenStates: Bool = false
     ) -> (MLXArray, MLXArray, [MLXArray]?) {
-        let x = embeddings(x)
+        let x = embeddings(x).asType(embeddings.patchEmbedding.weight.dtype)
 
         let (encoderOutput, encoderStates) = encoder(
             x,
