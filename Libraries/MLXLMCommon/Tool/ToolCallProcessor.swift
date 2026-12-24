@@ -650,10 +650,11 @@ public class ToolCallProcessor {
             }
 
             let callText = String(remaining[startRange.lowerBound ... callEnd])
-            if let call = parser.parse(content: callText, tools: tools) {
-                appendToolCall(call, rawText: callText)
-            } else {
+            let calls = parser.parseCalls(content: callText, tools: tools)
+            if calls.isEmpty {
                 appendRejectedToolCall(classifyCompletePayload(callText), rawText: callText)
+            } else {
+                appendToolCalls(calls, rawText: callText)
             }
             remaining = String(remaining[remaining.index(after: callEnd)...])
         }
