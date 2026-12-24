@@ -65,6 +65,8 @@ Currently supported model types are:
 - GLM4
 - GLM4MOE
 - AceReason
+- Mistral 5 Nano 95B-A7B (text-only export with `model_type: nemochonk`).
+  Use `VLMModelFactory` for the published packed oQ3e and oQ4e checkpoints, including text prompts.
 - NemotronH
 
 See [llm-tool](../../Tools/llm-tool)

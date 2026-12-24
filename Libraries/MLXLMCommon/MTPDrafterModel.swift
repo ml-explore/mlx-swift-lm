@@ -203,6 +203,7 @@ extension MTPChunkedPromptPrefillModel {
 /// MTP iterator and passed only to the drafter.
 public struct MTPDrafterState {
     public var cache: [KVCache]
+    package var promptPrefill = PrefillParameters()
 
     /// Absolute next position in a drafter-owned autoregressive cache.
     public var nextPosition: Int
@@ -408,6 +409,8 @@ public struct MTPDrafterContext {
     public var model: any MTPDrafterModel
 
     public init(configuration: ModelConfiguration, model: any MTPDrafterModel) {
+        // MLX modules default to training mode, like the model in ``ModelContext``.
+        model.train(false)
         self.configuration = configuration
         self.model = model
     }

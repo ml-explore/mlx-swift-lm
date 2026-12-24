@@ -164,6 +164,12 @@ public struct LMInput {
             Text(tokens: tokens[indices, stream: stream], mask: mask)
         }
 
+        /// True for an absent mask or a mask that keeps every token.
+        package var masksNothing: Bool {
+            guard let mask else { return true }
+            return mask.size == tokens.size && (mask .== 1).all().item(Bool.self)
+        }
+
         /// Per-batch sequence lengths derived from the optional attention mask.
         public var sequenceLengths: [Int]? {
             if let mask {
