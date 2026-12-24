@@ -394,20 +394,20 @@ final class ThinkingBudgetTests: XCTestCase {
 
     // MARK: - Pipelining
     //
-    // `TokenIterator` hands the processor a token that has not been evaluated
-    // yet, then calls `asyncEval`. Reading that token back would stall the GPU
-    // for every subsequent graph build, so the processor must keep it in flight
-    // whenever no budget decision can depend on it.
+    // `TokenIterator` hands the processor a token and only then calls
+    // `asyncEval`. Reading that token, or the one still being computed before
+    // it, leaves the GPU idle while the next step is encoded, so the processor
+    // must hold both whenever no budget decision can depend on them.
 
-    func testKeepsNewestSampledTokenInFlightAwayFromTheBudget() throws {
+    func testKeepsTheLastTwoSampledTokensUnreadAwayFromTheBudget() throws {
         var processor = try makeProcessor(budget: 64)
         processor.prompt(tokens("assistant\n<think>\n"))
 
-        for _ in 0 ..< 20 {
+        for step in 1 ... 20 {
             XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
             XCTAssertEqual(
-                processor.deferredTokenCount, 1,
-                "the freshest sampled token must not be read back mid-generation")
+                processor.deferredTokenCount, min(step, 2),
+                "a token that may still be in flight must not be read back")
         }
     }
 
@@ -418,6 +418,9 @@ final class ThinkingBudgetTests: XCTestCase {
         for token in tokenizer.encode(text: "done</think>", addSpecialTokens: false) {
             XCTAssertEqual(sample(&processor, modelToken: token), token)
         }
+
+        // The close is read two tokens late.
+        XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
 
         // The answer is usually far longer than the reasoning span, so a stall
         // per token here would dominate. Nothing is retained and nothing is read.

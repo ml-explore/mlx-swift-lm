@@ -157,12 +157,12 @@ public struct ThinkingBudgetConfiguration: Sendable, Equatable {
 /// ### Pipelining
 ///
 /// `TokenIterator` samples a token, hands it to the processor, and only then
-/// calls `asyncEval`, so that the *previous* token is what gets read back on
-/// the CPU. Reading the newest token instead would block on the in-flight
-/// forward pass and collapse that one-step lookahead — the same hazard
-/// `TokenRing` avoids for the penalty processors. This processor therefore
-/// keeps the freshest sampled token in flight and only drains it when a budget
-/// decision is actually within reach. See ``didSample(token:)``.
+/// calls `asyncEval`. Reading the newest token at that point would force its
+/// evaluation, and reading the one before it would wait for the step that is
+/// still running and leave the GPU idle while the next one is encoded. This
+/// processor therefore keeps the last two sampled tokens unread and only drains
+/// them when a budget decision is actually within reach. See
+/// ``didSample(token:)``.
 public struct ThinkingBudgetProcessor: LogitProcessor {
     /// Once the budget token has supplied the first byte, a valid UTF-8 scalar
     /// needs at most three more one-byte fallback tokens.
@@ -181,8 +181,8 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
 
     /// Sampled tokens whose IDs have not been read back from the GPU yet.
     ///
-    /// Everything except the last element was async-evaluated during an earlier
-    /// step, so reading it costs nothing.
+    /// Elements before the last two have already been returned by the iterator,
+    /// so reading them costs nothing.
     private var deferredTokens: [MLXArray] = []
 
     /// Whether the processor stood down because a sampled token did not match
@@ -197,8 +197,8 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     /// builds of client apps.
     public private(set) var didStandDown = false
 
-    /// Sampled tokens still in flight on the GPU. Pins the pipelining contract
-    /// in tests; see ``didSample(token:)``.
+    /// Sampled tokens not read back yet. Pins the pipelining contract in tests;
+    /// see ``didSample(token:)``.
     var deferredTokenCount: Int { deferredTokens.count }
 
     private enum State {
@@ -274,21 +274,20 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
 
     /// Records a sampled token, deferring the CPU←GPU read when it is safe.
     ///
-    /// The newest `MLXArray` has not been evaluated yet: `item(_:)` on it blocks
-    /// until the current forward pass finishes, which idles the GPU for every
-    /// subsequent graph build. Holding it back for one step makes boundary
-    /// detection lag by one token — unobservable while no decision can be taken
-    /// inside the lag window. Once the budget comes within
-    /// `ThinkingBudgetPlan.exactTrackingWindow` tokens the processor drains
-    /// completely, accepting one stall per token, and stays exact through the
-    /// forced transition. After the reasoning span closes it stops reading
-    /// tokens altogether.
+    /// `TokenIterator` calls this before it schedules the new token, so the
+    /// previous one is still being computed and the one before that is complete.
+    /// Holding back two makes boundary detection lag by two tokens, which is
+    /// unobservable while no decision can be taken inside the lag window. Once the
+    /// budget comes within `ThinkingBudgetPlan.exactTrackingWindow` tokens the
+    /// processor drains completely, accepting one stall per token, and stays exact
+    /// through the forced transition. After the reasoning span closes it stops
+    /// reading tokens altogether.
     public mutating func didSample(token: MLXArray) {
         if case .finished = state { return }
 
         deferredTokens.append(token)
 
-        while deferredTokens.count > (needsExactTracking ? 0 : 1) {
+        while deferredTokens.count > (needsExactTracking ? 0 : 2) {
             consume(deferredTokens.removeFirst().item(Int.self))
             if case .finished = state {
                 // Nothing will ever be observed again, so release whatever is
