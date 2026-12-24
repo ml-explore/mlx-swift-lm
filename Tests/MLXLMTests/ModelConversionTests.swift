@@ -6,6 +6,7 @@ import MLXNN
 import XCTest
 
 @testable import MLXLMCommon
+@testable import MLXVLM
 
 final class ModelConversionTests: XCTestCase {
 
@@ -370,21 +371,114 @@ final class ModelConversionTests: XCTestCase {
         XCTAssertEqual(quantization["mode"] as? String, "affine")
     }
 
-    func testValidateSourceConfigurationRejectsQuantizedConfig() throws {
+    func testSourceQuantizationReadsTheConfiguredQuantization() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        try """
-        {
-          "model_type": "llama",
-          "quantization_config": { "bits": 4, "group_size": 64 }
-        }
-        """.data(using: .utf8)!.write(to: directory.appendingPathComponent("config.json"))
+        try write(#"{"model_type": "llama"}"#, to: directory.appendingPathComponent("config.json"))
+        XCTAssertNil(try sourceQuantizationForModelConversion(in: directory))
 
-        XCTAssertThrowsError(try validateSourceConfigurationForModelConversion(in: directory)) {
-            error in
-            XCTAssertEqual(error as? ModelConversionError, .sourceAlreadyQuantized(directory))
+        try write(
+            """
+            {
+              "model_type": "llama",
+              "quantization": { "bits": 8, "group_size": 32, "lm_head": false }
+            }
+            """, to: directory.appendingPathComponent("config.json"))
+        let quantization = try XCTUnwrap(sourceQuantizationForModelConversion(in: directory))
+        XCTAssertEqual(quantization.quantization(layer: "layers.0.q_proj")?.bits, 8)
+        XCTAssertEqual(quantization.quantization(layer: "layers.0.q_proj")?.groupSize, 32)
+        XCTAssertNil(quantization.quantization(layer: "lm_head"))
+    }
+
+    func testDequantizedCheckpointRestoresFullPrecisionWeights() {
+        let original = MLXRandom.uniform(low: -1, high: 1, [8, 64])
+        let (weight, scales, biases) = MLX.quantized(original, groupSize: 64, bits: 8)
+        let norm = MLXArray.ones([64])
+        let checkpoint = ModelCheckpoint(
+            weights: [
+                "linear.weight": weight, "linear.scales": scales, "linear.biases": biases!,
+                "norm.weight": norm,
+            ],
+            perLayerQuantization: .init(
+                quantization: .init(groupSize: 64, bits: 8), perLayerQuantization: [:]))
+
+        let restored = dequantizedForModelConversion(checkpoint)
+
+        XCTAssertNil(restored.perLayerQuantization)
+        XCTAssertEqual(Set(restored.weights.keys), ["linear.weight", "norm.weight"])
+        XCTAssertEqual(restored.weights["linear.weight"]?.shape, [8, 64])
+        XCTAssertLessThan(
+            MLX.abs(restored.weights["linear.weight"]! - original).max().item(Float.self), 0.01)
+        XCTAssertTrue(MLX.arrayEqual(restored.weights["norm.weight"]!, norm).item(Bool.self))
+    }
+
+    func testConversionRequantizesAnEightBitModelToFourBits() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try write(#"{"model_type": "stub"}"#, to: source.appendingPathComponent("config.json"))
+        let float = StubConversionModel(inputWidth: 64)
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: float.parameters().flattened()),
+            url: source.appendingPathComponent("model.safetensors"))
+
+        let eightBit = try convert(
+            modelDirectory: source, model: StubConversionModel(inputWidth: 64),
+            to: root.appendingPathComponent("8bit"), options: .init(bits: 8, groupSize: 64))
+        let fourBit = try convert(
+            modelDirectory: eightBit.outputDirectory, model: StubConversionModel(inputWidth: 64),
+            to: root.appendingPathComponent("4bit"), options: .init(bits: 4, groupSize: 64))
+
+        let quantization = try XCTUnwrap(
+            sourceQuantizationForModelConversion(in: fourBit.outputDirectory))
+        XCTAssertEqual(quantization.quantization(layer: "linear")?.bits, 4)
+        let loaded = StubConversionModel(inputWidth: 64)
+        try loadWeights(
+            modelDirectory: fourBit.outputDirectory, model: loaded,
+            perLayerQuantization: quantization)
+        let linear = try XCTUnwrap(loaded.linear as? QuantizedLinear)
+        XCTAssertEqual(linear.bits, 4)
+        let restored = dequantized(
+            linear.weight, scales: linear.scales, biases: linear.biases, groupSize: 64, bits: 4)
+        XCTAssertLessThan(MLX.abs(restored - float.linear.weight).max().item(Float.self), 0.02)
+    }
+
+    func testConversionGivesTheModelWeightsToTheSaveAndWritesTheSameShards() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try write(#"{"model_type": "stub"}"#, to: source.appendingPathComponent("config.json"))
+        try save(
+            arrays: Dictionary(
+                uniqueKeysWithValues: StubConversionModel(inputWidth: 64).parameters().flattened()),
+            url: source.appendingPathComponent("model.safetensors"))
+
+        func weights(sharding maxShardSize: Int64, into name: String) throws -> (
+            [String: MLXArray], files: Int, model: StubConversionModel
+        ) {
+            let model = StubConversionModel(inputWidth: 64)
+            let result = try convert(
+                modelDirectory: source, model: model, to: root.appendingPathComponent(name),
+                options: .init(bits: 4, groupSize: 64, maxShardSize: maxShardSize))
+            let arrays = try result.weightsURLs.reduce(into: [String: MLXArray]()) {
+                $0.merge(try loadArrays(url: $1)) { _, new in new }
+            }
+            return (arrays, result.weightsURLs.count, model)
         }
+        let whole = try weights(sharding: 1 << 30, into: "whole")
+        let sharded = try weights(sharding: 1, into: "sharded")
+
+        XCTAssertEqual(whole.files, 1)
+        XCTAssertTrue(whole.0.values.allSatisfy { $0.size > 0 })
+        XCTAssertEqual(sharded.files, whole.0.count)
+        XCTAssertEqual(Set(sharded.0.keys), Set(whole.0.keys))
+        for (key, array) in whole.0 {
+            XCTAssertTrue(MLX.arrayEqual(try XCTUnwrap(sharded.0[key]), array).item(Bool.self), key)
+        }
+        XCTAssertTrue(sharded.model.parameters().flattened().allSatisfy { $0.1.size == 0 })
     }
 
     func testSaveModelConversionIndexWritesMetadataAndWeightMap() throws {
@@ -651,15 +745,44 @@ final class ModelConversionTests: XCTestCase {
 
     /// Minimal model exposing one Linear and one Embedding for conversion-path tests.
     private final class StubConversionModel: Module, BaseLanguageModel {
-        let linear: Linear
-        let embedding: Embedding
+        @ModuleInfo var linear: Linear
+        @ModuleInfo var embedding: Embedding
 
         init(inputWidth: Int) {
-            self.linear = Linear(inputWidth, 8, bias: true)
-            self.embedding = Embedding(embeddingCount: 4, dimensions: inputWidth)
+            self._linear.wrappedValue = Linear(inputWidth, 8, bias: true)
+            self._embedding.wrappedValue = Embedding(embeddingCount: 4, dimensions: inputWidth)
         }
 
         func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { weights }
+    }
+
+    private final class StubVisionLanguageModel: Module, BaseLanguageModel {
+        final class Tower: Module {
+            @ModuleInfo var linear = Linear(64, 8)
+            @ModuleInfo var embedding = Embedding(embeddingCount: 4, dimensions: 64)
+        }
+
+        @ModuleInfo(key: "language_model") var languageModel = Tower()
+        @ModuleInfo(key: "vision_tower") var visionTower = Tower()
+
+        func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { weights }
+    }
+
+    func testVisionLanguageConversionQuantizesOnlyTheLanguageModel() throws {
+        let model = StubVisionLanguageModel()
+        let predicate = try XCTUnwrap(VLMModelFactory.languageModelPredicate(for: model))
+
+        let decisions = Dictionary(
+            uniqueKeysWithValues: model.leafModules().flattened().map {
+                ($0.0, predicate($0.0, $0.1))
+            })
+
+        XCTAssertEqual(decisions["language_model.linear"], .quantize())
+        XCTAssertEqual(decisions["language_model.embedding"], .quantize())
+        XCTAssertEqual(decisions["vision_tower.linear"], .skip)
+        XCTAssertEqual(decisions["vision_tower.embedding"], .skip)
+        XCTAssertNil(
+            VLMModelFactory.languageModelPredicate(for: StubConversionModel(inputWidth: 64)))
     }
 
     /// Regression: q4Zero must resolve its own geometry. Falling through to the affine mode
