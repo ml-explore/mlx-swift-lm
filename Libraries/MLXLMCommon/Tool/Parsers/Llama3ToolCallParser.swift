@@ -42,7 +42,8 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
             return ToolCall(function: function, id: llamaFunc.id)
         }
 
-        // Fallback to Pythonic format
+        // Fallback to Pythonic format. A brace opens JSON or code, never a call list.
+        guard !jsonStr.hasPrefix("{") else { return nil }
         let pythonicParser = PythonicToolCallParser()
         return pythonicParser.parse(content: jsonStr, tools: tools)
     }
@@ -82,6 +83,8 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
             )
             return [ToolCall(function: function, id: llamaFunc.id)]
         }
+
+        guard !jsonStr.hasPrefix("{") else { return [] }
 
         // Try Pythonic list like [func1(args), func2(args)] or single func1(args)
         let pythonicParser = PythonicToolCallParser()

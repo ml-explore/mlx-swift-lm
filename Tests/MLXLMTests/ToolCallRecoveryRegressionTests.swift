@@ -106,6 +106,28 @@ struct ToolCallRecoveryRegressionTests {
         }
     }
 
+    @Test("Code in a Llama 3 reply is text, whole or cut off before its last brace")
+    func llama3Code() {
+        let code = """
+            func sync(_ items: [Item]) {
+                // Don't block the caller.
+                for item in items {
+                    // It's fine to skip one.
+                    upload(item)
+                }
+                finish(items)
+            }
+            """
+        for text in [code, String(code.dropLast())] {
+            let processor = ToolCallProcessor(format: .llama3)
+            let visible =
+                text.compactMap { processor.processChunk(String($0)) }.joined()
+                + (processor.processEOS(returnBufferedText: true) ?? "")
+            #expect(visible == text)
+            #expect(processor.toolCalls.isEmpty)
+        }
+    }
+
     @Test("EOS clears prose context before a new generation")
     func reuseAfterEOS() throws {
         let processor = ToolCallProcessor(format: .lfm2, tools: tools)
