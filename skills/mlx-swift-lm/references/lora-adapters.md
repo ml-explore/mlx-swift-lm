@@ -27,7 +27,7 @@ mlx-swift-lm supports LoRA (Low-Rank Adaptation) and DoRA (Weight-Decomposed Low
 
 ```swift
 public struct LoRAConfiguration: Sendable, Codable {
-    public let numLayers: Int           // Number of layers to adapt
+    public let numLayers: Int           // Last layers to adapt (0 or less = all)
     public let fineTuneType: FineTuneType  // .lora or .dora
     public let loraParameters: LoRAParameters
 
