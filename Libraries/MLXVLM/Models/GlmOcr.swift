@@ -766,6 +766,8 @@ private enum Vision {
 
 /// GlmOcr VLM `UserInputProcessor`.
 public struct GlmOcrProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: GlmOcrProcessorConfiguration
     private let tokenizer: any Tokenizer
 

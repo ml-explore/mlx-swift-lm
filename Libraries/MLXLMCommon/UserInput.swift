@@ -648,11 +648,78 @@ public struct UserInput: Sendable {
     }
 }
 
+extension UserInput {
+    /// Media a processor can prepare in one prompt, including its chat history.
+    ///
+    /// These limits describe the processor. A model, template, or context window
+    /// can impose additional restrictions.
+    public struct MediaCapabilities: Sendable, Equatable {
+        /// How many items of one media type the processor can prepare per prompt.
+        public enum Limit: Sendable, Equatable {
+            case unsupported
+            /// At most one item, such as a single video with many frames.
+            case single
+            /// More than one item, subject to the processor's own limits.
+            case multiple
+        }
+
+        public enum Modality: Hashable, Sendable {
+            case image
+            case video
+            case audio
+        }
+
+        public let images: Limit
+        public let videos: Limit
+        public let audio: Limit
+        private let supportedCombinations: Set<Set<Modality>>
+
+        /// List each allowed mix explicitly. A three-way mix does not imply any pair.
+        /// The individual limits determine support for each modality on its own.
+        public init(
+            images: Limit = .unsupported, videos: Limit = .unsupported,
+            audio: Limit = .unsupported, supportedCombinations: Set<Set<Modality>> = []
+        ) {
+            self.images = images
+            self.videos = videos
+            self.audio = audio
+            self.supportedCombinations = supportedCombinations
+        }
+
+        /// Whether these media types can appear together in one prompt.
+        /// An empty set represents text only. Check the individual limits for item counts.
+        public func supports(_ modalities: Set<Modality>) -> Bool {
+            guard modalities.allSatisfy({ limit(for: $0) != .unsupported }) else { return false }
+            return modalities.count < 2 || supportedCombinations.contains(modalities)
+        }
+
+        private func limit(for modality: Modality) -> Limit {
+            switch modality {
+            case .image: images
+            case .video: videos
+            case .audio: audio
+            }
+        }
+
+        /// Multiple images and videos, separately or together, without audio.
+        public static let imagesAndVideos = Self(
+            images: .multiple, videos: .multiple, supportedCombinations: [[.image, .video]])
+    }
+}
+
 /// Protocol for a type that can convert ``UserInput`` to ``LMInput``.
 ///
 /// See also ``ModelContext``.
 public protocol UserInputProcessor: Sendable {
+    /// Media accepted by this processor without preparing a sample prompt.
+    var mediaCapabilities: UserInput.MediaCapabilities { get }
+
     func prepare(input: UserInput) async throws -> LMInput
+}
+
+extension UserInputProcessor {
+    /// Processors that do not declare media support advertise text only.
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init() }
 }
 
 /// Applies a configured message generator before delegating input processing.
@@ -665,6 +732,8 @@ public protocol UserInputProcessor: Sendable {
 ///   VLM configuration therefore loses media conditioning: Qwen-family processors throw on
 ///   the placeholder-count mismatch, others silently ignore the attached media.
 public struct MessageGeneratorUserInputProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { processor.mediaCapabilities }
+
     private let processor: any UserInputProcessor
     private let messageGenerator: any MessageGenerator
     private let tokenizer: (any Tokenizer)?

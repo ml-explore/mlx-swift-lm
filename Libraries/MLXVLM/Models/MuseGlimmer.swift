@@ -1419,6 +1419,8 @@ func museSmartResize(height: Int, width: Int, factor: Int, maxTokens: Int) -> (I
 }
 
 public struct MuseGlimmerProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: MuseGlimmerProcessorConfiguration
     private let tokenizer: any Tokenizer
 

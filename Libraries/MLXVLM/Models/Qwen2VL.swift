@@ -806,6 +806,8 @@ private enum Vision {
 ///
 /// This is meant to be used with ``Qwen2VL`` and is typically created by ``VLMModelFactory``.
 public struct Qwen2VLProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .imagesAndVideos }
+
     private let config: Qwen2VLProcessorConfiguration
     private let tokenizer: any Tokenizer
 

@@ -240,6 +240,8 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
 
 extension Qwen3VLEmbedding {
     private final class Processor: UserInputProcessor, @unchecked Sendable {
+        var mediaCapabilities: UserInput.MediaCapabilities { .imagesAndVideos }
+
         let directory: URL
         let tokenizer: any Tokenizer
         private let lock = NSLock()

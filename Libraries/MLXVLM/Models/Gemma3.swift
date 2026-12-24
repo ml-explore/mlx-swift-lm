@@ -1087,6 +1087,8 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
 }
 
 public struct Gemma3Processor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .multiple) }
+
     private let config: Gemma3ProcessorConfiguration
     private let tokenizer: any Tokenizer
 

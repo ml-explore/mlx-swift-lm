@@ -437,6 +437,7 @@ private enum Vision {
 ///
 /// This is meant to be used with ``PaliGemma`` and is typically created by ``VLMModelFactory``.
 public struct PaliGemmaProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .init(images: .single) }
 
     private let config: PaliGemmaProcessorConfiguration
     private let tokenizer: any Tokenizer

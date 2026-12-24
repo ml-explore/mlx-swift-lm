@@ -140,6 +140,10 @@ public struct SmolVLM2MessageGenerator: MessageGenerator {
 }
 
 public struct SmolVLMProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities {
+        .init(images: .single, videos: .single)
+    }
+
     private let config: SmolVLMProcessorConfiguration
     private let tokenizer: any Tokenizer
 

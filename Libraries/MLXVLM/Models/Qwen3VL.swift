@@ -18,6 +18,7 @@ private let ropeDeltasKey = LMOutput.Key<MLXArray>("qwen35vl.ropeDeltas")
 // MARK: - Processor
 
 public struct Qwen3VLProcessor: UserInputProcessor {
+    public var mediaCapabilities: UserInput.MediaCapabilities { .imagesAndVideos }
 
     private let config: Qwen3VLProcessorConfiguration
     private let tokenizer: any Tokenizer
