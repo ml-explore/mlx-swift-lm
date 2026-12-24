@@ -364,11 +364,14 @@ public class ToolCallProcessor {
                 // response data. Routing it through the native parser would
                 // reopen the trust boundary and allow calls hidden in
                 // reasoning, code, or JSON strings to execute.
+                visible = combine(visible, releaseHeldText())
                 recordResponse(text)
                 visible = combine(visible, text)
             case .toolCall(let call, let rawText):
+                visible = combine(visible, releaseHeldText())
                 acceptedCandidates.append(appendToolCall(call, rawText: rawText))
             case .rejected(let rawText, let reason, let toolName):
+                visible = combine(visible, releaseHeldText())
                 appendRejectedToolCall(
                     reason: reason,
                     rawText: rawText,
@@ -378,6 +381,32 @@ public class ToolCallProcessor {
         }
         collectRecoveryEvents(acceptedCandidates: acceptedCandidates)
         return visible
+    }
+
+    /// Text held back as the possible start of a call. Only the lexer's `.text`
+    /// can continue it, so anything the lexer sets apart ends it. It is settled
+    /// right there, to stay in source order, with the verdict end of stream
+    /// would give it: a broken call is rejected and anything else is text.
+    private func releaseHeldText() -> String? {
+        // A tagged frame past its start tag is a call, not text.
+        let holdsText =
+            state == .potentialToolCall || state == .collectingJSONToolCall
+            || (state == .collectingToolCall && isInlineFormat)
+        guard holdsText, !toolCallBuffer.isEmpty else { return nil }
+
+        let held = toolCallBuffer
+        let intent = residualRejection(
+            held, state: state, explicitInlineMarker: hasExplicitInlineMarker)
+        toolCallBuffer = ""
+        state = .normal
+        hasExplicitInlineMarker = false
+
+        if let intent {
+            appendRejectedToolCall(intent, rawText: held)
+            return nil
+        }
+        recordResponse(sanitizingProtocol: held)
+        return held
     }
 
     /// Moves provenance for executable promotions into the public log.
