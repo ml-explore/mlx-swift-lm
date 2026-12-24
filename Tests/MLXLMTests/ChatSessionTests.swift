@@ -3023,6 +3023,36 @@ public class ChatSessionTests: XCTestCase {
             secondRenderedLength - firstProgress.main)
     }
 
+    /// A draft that is never asked for tokens must not cost the main model its cached prompt.
+    func testZeroDraftTokensReuseTheMainCacheAcrossTurns() async throws {
+        let (renderedLengths, continuation) = AsyncStream<Int>.makeStream()
+        var lengthIterator = renderedLengths.makeAsyncIterator()
+        let tokenizer = PrefixPreservingTokenizer(renderedLengthContinuation: continuation)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer,
+            configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        let session = ChatSession(
+            model(processor: processor),
+            speculativeDecoding: SpeculativeDecodingConfig(
+                draftModel: ModelContainer(context: model()),
+                numDraftTokens: 0),
+            generateParameters: GenerateParameters(maxTokens: 3, temperature: 0))
+
+        _ = try await collectGeneration(session.streamDetails(to: "first"))
+        _ = await lengthIterator.next()
+        let optionalProgress = await session.cacheProgress()
+        let progress = try XCTUnwrap(optionalProgress)
+        XCTAssertGreaterThan(progress.main, 0)
+
+        let second = try await collectGeneration(session.streamDetails(to: "second"))
+        let renderedLengthValue = await lengthIterator.next()
+        let renderedLength = try XCTUnwrap(renderedLengthValue)
+
+        XCTAssertNil(second.info.speculativeDecodingFallbackReason)
+        XCTAssertEqual(second.info.promptTokenCount, renderedLength - progress.main)
+    }
+
     func testSpeculativeDecodingMemoryPolicyFailThrows() async throws {
         let draft = ModelContainer(context: model())
         let session = ChatSession(

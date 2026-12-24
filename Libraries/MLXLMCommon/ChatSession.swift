@@ -1782,7 +1782,10 @@ public final class ChatSession {
                                 !mtpDrafter.requiresGreedySampling
                                 || generateParameters.temperature == 0
                         } else {
-                            speculationIsEligibleForParameters = speculativeDecoding != nil
+                            // Without draft tokens a draft cache would stay behind the main one
+                            // and make every turn prefill the whole conversation again.
+                            speculationIsEligibleForParameters =
+                                (speculativeDecoding?.numDraftTokens ?? 0) > 0
                         }
                         if let mtpDrafter, speculationIsEligibleForParameters {
                             try mtpDrafter.validateCompatibility(with: model)
@@ -2281,7 +2284,7 @@ public final class ChatSession {
                         } else if !speculationIsEligibleForParameters
                             || requiresMainOnlyContinuation
                         {
-                            if speculativeDecoding != nil {
+                            if let speculativeDecoding, speculativeDecoding.numDraftTokens > 0 {
                                 if !speculationIsEligibleForParameters {
                                     speculativeDecodingFallbackReason = .unsupportedSampling
                                 } else if carriesPreparedMedia {
