@@ -127,6 +127,11 @@ struct UnsupportedPatternError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Thrown for a schema that nests deeper than `kMaxSchemaDepth`.
+struct UnsupportedSchemaError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // Thrown for a grammar with a `Regex(...)` the pattern checks refuse, or with a
 // repetition count xgrammar narrows to an int. Like a grammar that does not
 // parse, it maps to the calling function's default error.
@@ -144,6 +149,7 @@ const ExceptionMapping kExceptionMappings[] = {
     {&typeid(xgrammar::InvalidStructuralTagError), XG_ERR_INVALID_STRUCTURAL_TAG},
     {&typeid(xgrammar::InvalidJSONError), XG_ERR_INVALID_JSON},
     {&typeid(UnsupportedPatternError), XG_ERR_INVALID_JSON_SCHEMA},
+    {&typeid(UnsupportedSchemaError), XG_ERR_INVALID_JSON_SCHEMA},
     // Not an input error, whatever the calling function's error domain.
     {&typeid(CompileThreadError), XG_ERR_INTERNAL},
 };
@@ -451,7 +457,45 @@ void RejectLookaroundPatterns(const picojson::value &root) {
     }
 }
 
-// Applies RejectLookaroundPatterns to every `json_schema` of a structural
+// The most levels of objects and arrays a JSON schema may nest. xgrammar's
+// compile time grows with the cube of the depth, to about 7 seconds at 400
+// levels and 53 at 800 in a debug build on an M4 Max, long before its
+// recursion limit of 10,000.
+constexpr size_t kMaxSchemaDepth = 256;
+
+// Throws UnsupportedSchemaError when `schema` nests objects and arrays deeper
+// than `kMaxSchemaDepth`.
+void RejectDeepSchema(const picojson::value &schema) {
+    std::vector<std::pair<const picojson::value *, size_t>> pending{{&schema, 1}};
+    while (!pending.empty()) {
+        const auto [value, depth] = pending.back();
+        pending.pop_back();
+        const bool is_array = value->is<picojson::array>();
+        if (!is_array && !value->is<picojson::object>()) continue;
+        if (depth > kMaxSchemaDepth) {
+            throw UnsupportedSchemaError(
+                "The schema nests deeper than " + std::to_string(kMaxSchemaDepth) + " levels"
+            );
+        }
+        if (is_array) {
+            for (const auto &item : value->get<picojson::array>()) {
+                pending.emplace_back(&item, depth + 1);
+            }
+        } else {
+            for (const auto &member : value->get<picojson::object>()) {
+                pending.emplace_back(&member.second, depth + 1);
+            }
+        }
+    }
+}
+
+// What a JSON schema must pass before xgrammar compiles it.
+void CheckSchema(const picojson::value &schema) {
+    RejectDeepSchema(schema);
+    RejectLookaroundPatterns(schema);
+}
+
+// Applies CheckSchema to every `json_schema` of a structural
 // tag, the same checks to the pattern of every `regex` format, and
 // RejectUnsupportedGrammar to every EBNF `grammar` format.
 void RejectLookaroundPatternsInTag(const picojson::value &tag) {
@@ -479,7 +523,7 @@ void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     }
     for (const auto &[key, member] : object) {
         if (key == "json_schema") {
-            RejectLookaroundPatterns(member);
+            CheckSchema(member);
         } else {
             RejectLookaroundPatternsInTag(member);
         }
@@ -509,9 +553,7 @@ XGStatus CompileSchemaInto(
         *out_wrapper = new XGWrapper{
             OnCompileStack([&] {
                 std::string schema(schema_json);
-                CheckParsedJSON(schema, [](const picojson::value &value) {
-                    RejectLookaroundPatterns(value);
-                });
+                CheckParsedJSON(schema, [](const picojson::value &value) { CheckSchema(value); });
                 return factory(schema);
             })
         };

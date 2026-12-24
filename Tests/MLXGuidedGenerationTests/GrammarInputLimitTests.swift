@@ -184,4 +184,25 @@ struct GrammarInputLimitTests {
         }
         _ = try GrammarConstraint(tokenizer: tokenizer, grammar: #"root ::= "a"{2,3}"#)
     }
+
+    /// Under xgrammar's own limit of 10,000 levels a schema still compiles, in time that grows
+    /// with the cube of the depth: 800 levels of arrays took 53 seconds.
+    @Test
+    func schemaNestedPastTheDepthLimitThrows() throws {
+        let tokenizer = try makeTokenizer()
+        func arrays(_ depth: Int) -> String {
+            String(repeating: #"{"type":"array","items":"#, count: depth) + #"{"type":"integer"}"#
+                + String(repeating: "}", count: depth)
+        }
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: arrays(300))
+        }
+        let tag = """
+            {"type":"structural_tag","format":{"type":"json_schema","json_schema":\(arrays(300))}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+        _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: arrays(64))
+    }
 }

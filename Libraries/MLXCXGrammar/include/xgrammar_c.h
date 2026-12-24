@@ -186,7 +186,9 @@ void xg_grammar_compiler_free(XGGrammarCompiler *compiler);
  * max_whitespace unset). On schema failure the thread-local error
  * buffer is populated and a discriminated status (typically
  * `XG_ERR_INVALID_JSON_SCHEMA`) is returned; `*out_compiled` is left
- * untouched.
+ * untouched. A schema that nests objects and arrays deeper than 256
+ * levels is refused with that status: xgrammar's compile time grows
+ * with the cube of the depth.
  */
 XGStatus xg_compile_json_schema(
     XGGrammarCompiler *compiler,
