@@ -306,7 +306,8 @@ public class YarnRoPE: Module, OffsetLayer, ArrayOffsetLayer {
         betaFast: Float = 32,
         betaSlow: Float = 1,
         mscale: Float = 1,
-        mscaleAllDim: Float = 0
+        mscaleAllDim: Float = 0,
+        truncate: Bool = true
     ) {
         precondition(dimensions % 2 == 0, "Dimensions must be even")
 
@@ -319,10 +320,14 @@ public class YarnRoPE: Module, OffsetLayer, ArrayOffsetLayer {
                 / (2 * log(base))
         }
 
-        func yarnFindCorrectionRange() -> (low: Int, high: Int) {
-            let low = Int(floor(yarnFindCorrectionDim(numRotations: betaFast)))
-            let high = Int(ceil(yarnFindCorrectionDim(numRotations: betaSlow)))
-            return (max(low, 0), min(high, dimensions - 1))
+        // With `truncate` the ends of the transition range widen to whole indices.
+        func yarnFindCorrectionRange() -> (low: Float, high: Float) {
+            var low = yarnFindCorrectionDim(numRotations: betaFast)
+            var high = yarnFindCorrectionDim(numRotations: betaSlow)
+            if truncate {
+                (low, high) = (floor(low), ceil(high))
+            }
+            return (max(low, 0), min(high, Float(dimensions - 1)))
         }
 
         func yarnGetMscale(scale: Float, mscale: Float) -> Float {
@@ -359,7 +364,7 @@ public class YarnRoPE: Module, OffsetLayer, ArrayOffsetLayer {
 
         let (low, high) = yarnFindCorrectionRange()
         let freqMask =
-            1.0 - yarnLinearRampMask(minVal: Float(low), maxVal: Float(high), dim: dimensions / 2)
+            1.0 - yarnLinearRampMask(minVal: low, maxVal: high, dim: dimensions / 2)
 
         self._freqs = (freqInter * freqExtra) / (freqInter * freqMask + freqExtra * (1 - freqMask))
     }
@@ -488,6 +493,7 @@ public func initializeRope(
         let betaSlow = scalingConfig?["beta_slow"]?.asFloat() ?? 1.0
         let mscale = scalingConfig?["mscale"]?.asFloat() ?? 1.0
         let mscaleAllDim = scalingConfig?["mscale_all_dim"]?.asFloat() ?? 0.0
+        let truncate = scalingConfig?["truncate"] != .bool(false)
 
         return YarnRoPE(
             dimensions: dims,
@@ -499,7 +505,8 @@ public func initializeRope(
             betaFast: betaFast,
             betaSlow: betaSlow,
             mscale: mscale,
-            mscaleAllDim: mscaleAllDim
+            mscaleAllDim: mscaleAllDim,
+            truncate: truncate
         )
     } else if ropeType == "longrope" {
         guard let config = scalingConfig else {
