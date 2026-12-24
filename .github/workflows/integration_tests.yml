@@ -46,6 +46,9 @@ jobs:
         run: xcodebuild -showComponent MetalToolchain
 
       - name: Run IntegrationTesting tests (Xcode, macOS)
+        # See Libraries/IntegrationTestHelpers/README.md for the smoke check and
+        # other flags. Uncomment the next line to run the full coherence suite.
+        # env: { TEST_RUNNER_MLX_RUN_FULL_COHERENCE: "1" }
         shell: sh
         run: |
           xcodebuild -version

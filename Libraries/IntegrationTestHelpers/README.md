@@ -23,7 +23,9 @@ xcodebuild test \
   -only-testing:IntegrationTestingTests/ModelLoadingSuite/ToolCallIntegrationTests/qwen35FormatAutoDetection\(\)
 ```
 
-These tests do not run in CI.
+The [integration workflow](../../.github/workflows/integration_tests.yml) runs nightly
+and on manual dispatch. See [opt-in flags](#opt-in-with-xcodebuild) for tests the
+default job skips.
 
 The reranker integration tests download BGE v2 M3, Qwen3 Reranker 0.6B, and Jina
 Reranker v3 checkpoints. To run only those reference checks:
@@ -70,3 +72,46 @@ model.
 `Tests/MLXLMTests` also has gated suites that compare these models with their references
 more tightly, from local checkpoints and fixture files; see
 [Tests/MLXLMTests/README.md](../../Tests/MLXLMTests/README.md).
+
+## Opt in with xcodebuild
+
+On macOS, prefix shell variables with `TEST_RUNNER_` so `xcodebuild` forwards them to
+the test process. Xcode strips the prefix. In the integration workflow, put the
+prefixed name in the test step's `env` with the value `"1"`. Selecting a test with
+`-only-testing` alone does not enable it.
+
+| Suite or test | Shell assignment |
+| --- | --- |
+| `CoherenceFullIntegrationTests` | `TEST_RUNNER_MLX_RUN_FULL_COHERENCE=1` |
+| `VisionIntegrationTests` | `TEST_RUNNER_MLX_RUN_VLM_INTEGRATION=1` |
+| `MTPIteratorEndToEndDiagnosticTests.testMTPE4BPairProducesAcceptedDrafts` | `TEST_RUNNER_TEST_E4B_PAIR=1` |
+| `MTPIteratorEndToEndDiagnosticTests.testMTPE2BPairProducesAcceptedDrafts` | `TEST_RUNNER_TEST_E2B_PAIR=1` |
+| `ColdHubClientFetchTests` | `TEST_RUNNER_MLX_RUN_COLD_FETCH=1` |
+| `RequiredPropertyStressTests` | `TEST_RUNNER_MLX_RUN_REQUIRED_PROPERTY_STRESS=1` |
+| `DecisionModelIntegrationTests` | `TEST_RUNNER_MLX_RUN_DECISION_INTEGRATION=1` |
+| `LFM3TokenizerIntegrationTests` | `TEST_RUNNER_MLX_RUN_LFM3_TOKENIZER=1` |
+
+Omit the two MTP flags to disable them. Those tests check for the presence of the
+variable, so even `0` enables them.
+
+### Check that the flag reaches the test runner
+
+This smoke check uses the LFM3 tokenizer with swift-transformers 1.4.0 or later.
+It downloads only tokenizer metadata. A skipped test can still give `xcodebuild`
+a successful exit status. The last command prints `1` if the test passed and
+exits with a nonzero status if it was skipped.
+
+```bash
+result="$(mktemp -d)/Tokenizer.xcresult"
+TEST_RUNNER_MLX_RUN_LFM3_TOKENIZER=1 xcodebuild test \
+  -project IntegrationTesting/IntegrationTesting.xcodeproj \
+  -scheme IntegrationTesting \
+  -destination 'platform=macOS' \
+  -parallel-testing-enabled NO \
+  -skipPackagePluginValidation \
+  -resultBundlePath "$result" \
+  -only-testing:'IntegrationTestingTests/LFM3TokenizerIntegrationTests/tokenIDsMatchHuggingFace()' &&
+  xcrun xcresulttool get test-results summary --path "$result" |
+  plutil -extract passedTests raw - |
+  grep -x 1
+```
