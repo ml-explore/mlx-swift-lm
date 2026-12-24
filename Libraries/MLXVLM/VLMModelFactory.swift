@@ -487,6 +487,8 @@ public final class VLMModelFactory: GenericModelFactory {
 
         var mutableConfiguration = configuration
         mutableConfiguration.eosTokenIds = eosTokenIds
+        mutableConfiguration.extraEOSTokens.formUnion(
+            turnEndTokens(forModelType: baseConfig.modelType))
         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
         if mutableConfiguration.generationConfig == nil {
             mutableConfiguration.generationConfig = generationConfig
