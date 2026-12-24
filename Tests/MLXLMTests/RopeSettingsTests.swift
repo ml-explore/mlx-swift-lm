@@ -147,6 +147,17 @@ struct RopeSettingsTests {
         #expect(qwen.ropeTheta == 30_000)
     }
 
+    @Test func anEmptyRopeScalingAddsNoScaling() throws {
+        let alone = try configuration(LlamaConfiguration.self, #""rope_scaling": {}"#)
+        #expect(alone.ropeScaling == nil)
+
+        let rope = #""rope_scaling": {}, "# + defaultParameters
+        let llama = try configuration(LlamaConfiguration.self, rope)
+        #expect(llama.ropeScaling == nil)
+        #expect(llama.ropeTheta == 500_000)
+        #expect(try configuration(Qwen2Configuration.self, rope).ropeScaling == nil)
+    }
+
     @Test func theFullAttentionEntryIsReadWhenParametersDifferByLayerType() throws {
         let qwen = try configuration(
             Qwen3Configuration.self,

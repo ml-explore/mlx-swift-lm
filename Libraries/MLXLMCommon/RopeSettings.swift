@@ -8,7 +8,7 @@
 /// precedence over `rope_parameters`, and a value inside the entry over the top level one.
 package struct RopeSettings: Decodable {
     package let theta: Float?
-    /// `nil` when `rope_parameters` asks for no scaling.
+    /// `nil` when the configuration asks for no scaling.
     package let scaling: [String: StringOrNumber]?
     package let partialRotaryFactor: Float?
 
@@ -30,11 +30,13 @@ package struct RopeSettings: Decodable {
 
     package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let scaling = try container.decodeIfPresent([String: Value].self, forKey: .scaling)?
+        var scaling = try container.decodeIfPresent([String: Value].self, forKey: .scaling)?
             .compactMapValues(\.value)
+        // Kept as an empty dictionary it would fail the checks for a missing `factor`.
+        if scaling?.isEmpty == true { scaling = nil }
 
         var parameters: [String: StringOrNumber]?
-        if scaling?.isEmpty ?? true {
+        if scaling == nil {
             // Keyed by layer type when the layers differ.
             if let byLayerType = try? container.decodeIfPresent(
                 [String: [String: Value]?].self, forKey: .parameters)
