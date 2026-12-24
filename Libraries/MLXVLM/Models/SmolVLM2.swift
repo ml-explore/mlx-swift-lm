@@ -199,29 +199,21 @@ public struct SmolVLMProcessor: UserInputProcessor {
         return textSplitFrames
     }
 
-    func getImagePromptString(
+    /// Idefics3 and SmolVLM share the same row markers and final whole-image marker.
+    static func getImagePromptString(
         rows: Int, cols: Int, seqLen: Int, fakeToken: String, imageToken: String,
         globalImageToken: String
     ) -> String {
-        /// Prompt with expanded image tokens for when the image is split into patches.
-        /// This applies to image processing, not video (I think).
-        /// This just transliterates this: https://github.com/huggingface/transformers/blob/6a1ab634b6886b6560b0502e7a305c8cd881732e/src/transformers/models/idefics3/processing_idefics3.py#L44
+        let tokens = String(repeating: imageToken, count: seqLen)
         var textSplitImages = ""
         for h in 0 ..< rows {
             for w in 0 ..< cols {
-                textSplitImages +=
-                    (fakeToken
-                        + "<row_\(h + 1)_col_\(w + 1)>"
-                        + String(repeating: imageToken, count: seqLen))
+                textSplitImages += fakeToken + "<row_\(h + 1)_col_\(w + 1)>" + tokens
             }
             textSplitImages += "\n"
         }
-        textSplitImages +=
-            ("\n"
-                + fakeToken
-                + globalImageToken
-                + String(repeating: imageToken, count: seqLen)
-                + fakeToken)
+        if rows > 0 { textSplitImages += "\n" }
+        textSplitImages += fakeToken + globalImageToken + tokens + fakeToken
         return textSplitImages
     }
 
@@ -268,6 +260,13 @@ public struct SmolVLMProcessor: UserInputProcessor {
         let processingSize = aspectRatioSize(
             for: originalImage.extent.size, longestEdge: effectiveLongestEdge,
             multiple: fixedImageSize)
+        return Self.tiles(
+            from: originalImage, processingSize: processingSize, fixedImageSize: fixedImageSize)
+    }
+
+    static func tiles(from originalImage: CIImage, processingSize: CGSize, fixedImageSize: CGFloat)
+        -> (tiles: [CIImage], rows: Int, cols: Int)
+    {
         let image = MediaProcessing.resampleLanczos(originalImage, to: processingSize)
 
         var tiles: [CIImage] = []
@@ -344,7 +343,7 @@ public struct SmolVLMProcessor: UserInputProcessor {
             // Here we provide the compact version.
             let pixels = concatenated(pixelsForImages, axis: 0).transposed(0, 2, 3, 1)
 
-            let imagePromptString = getImagePromptString(
+            let imagePromptString = Self.getImagePromptString(
                 rows: imageRows,
                 cols: imageCols,
                 seqLen: imageSequenceLength,

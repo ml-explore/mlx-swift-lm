@@ -669,6 +669,67 @@ struct GraniteDoclingTests {
                 .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)))
     }
 
+    @Test(
+        "Granite Docling 258M uses Idefics3 tile settings and one image token run per crop",
+        arguments: [
+            (width: 12, height: 16, split: true, crops: 5),
+            (width: 26, height: 50, split: true, crops: 3),
+            (width: 12, height: 16, split: false, crops: 1),
+        ])
+    func idefics3Page(width: Int, height: Int, split: Bool, crops: Int) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(
+            component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The checkpoint stores the tile size and the token count in separate files.
+        let settings = """
+            {"processor_class":"Idefics3Processor","image_mean":[0.5,0.5,0.5],
+             "image_std":[0.5,0.5,0.5],"size":{"longest_edge":32},
+             "max_image_size":{"longest_edge":16},"do_image_splitting":\(split)}
+            """
+        try Data(settings.utf8).write(
+            to: directory.appending(component: "preprocessor_config.json"))
+        try Data(#"{"processor_class":"Idefics3Processor","image_seq_len":4}"#.utf8)
+            .write(to: directory.appending(component: "processor_config.json"))
+        let resolved = try await resolveProcessorConfiguration(
+            from: directory,
+            context: VLMProcessorLoadingContext(
+                modelId: "test", modelType: "idefics3", configurationData: Data("{}".utf8)),
+            registry: .shared)
+        let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: resolved.data, processorType: resolved.processorType,
+            tokenizer: StubTokenizer())
+        let image = page(width: CGFloat(width), height: CGFloat(height))
+        let input = try await processor.prepare(
+            input: UserInput(chat: [.user("Convert this page.", images: [image])]))
+        #expect(input.image?.pixels.shape == [crops, 16, 16, 3])
+        let tokens = input.text.tokens.asArray(Int.self)
+        // The template's prefix and suffix surround the tile rows, then the global view.
+        let tile = [10, 13, 9, 9, 9, 9]
+        let row = crops == 5 ? tile + tile + [12] : tile + [12]
+        let grid = split ? row + row + [12] : []
+        #expect(tokens == [1] + grid + [10, 11, 9, 9, 9, 9, 10, 2])
+    }
+
+    @Test(
+        "Idefics3 rejects a missing or ambiguous image placeholder",
+        arguments: [[1, 2], [1, 9, 9, 2]])
+    func idefics3InvalidTemplate(tokens: [Int]) throws {
+        let config = try JSONDecoder().decode(
+            Idefics3ProcessorConfiguration.self,
+            from: Data(
+                """
+                {"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+                 "size":{"longest_edge":16},"image_seq_len":4}
+                """.utf8))
+        let processor = Idefics3Processor(config, tokenizer: StubTokenizer(promptTokens: tokens))
+        #expect(throws: VLMError.self) {
+            try processor.prepare(
+                input: UserInput(
+                    chat: [.user("Convert this page.", images: [page(width: 16, height: 16)])]))
+        }
+    }
+
     @Test("The tiles hold their own part of the page, and the global tile holds all of it")
     func preprocessTiles() throws {
         let processor = GraniteDoclingProcessor(
