@@ -208,6 +208,61 @@ final class HadamardQuantizedTests: XCTestCase {
         assertClose(layer.asLinear(x), expectedLogits)
     }
 
+    /// The kernel runs only on the GPU, so inference on the CPU rotates with ops.
+    func testInferenceRotatesOnTheCPU() {
+        let (count, dimensions, groupSize, bits) = (16, 64, 32, 4)
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(dimensions)
+        let (weight, scales, biases) = quantized(
+            Self.values([8, dimensions]), groupSize: groupSize, bits: bits)
+        let linear = HadamardQuantizedLinear(
+            weight: weight, scales: scales, biases: biases, signs: signs,
+            groupSize: groupSize, bits: bits, rotation: rotation)
+        let embedding = HadamardQuantizedEmbedding(
+            replacing: Embedding(weight: Self.values([count, dimensions])), groupSize: groupSize,
+            bits: bits, rotation: rotation)
+        embedding.update(parameters: ModuleParameters.unflattened(["signs": signs]))
+        linear.train(false)
+        embedding.train(false)
+        let ids = MLXArray([3, 5, 1])
+        let x = Self.values([3, dimensions], phase: 1)
+
+        func outputs() -> [MLXArray] {
+            let values = [linear(x), embedding(ids), embedding.asLinear(x)]
+            eval(values)
+            return values
+        }
+        let gpu = outputs()
+        let cpu = Device.withDefaultDevice(.cpu) { outputs() }
+        for (actual, expected) in zip(cpu, gpu) {
+            assertClose(actual, expected, rtol: 1e-3, atol: 1e-3)
+        }
+    }
+
+    /// The ops path returns an empty input as the kernel does; `hadamardTransform` would trap.
+    func testEmptyInputRotatesToAnEmptyResultOnEveryPath() {
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(64)
+        for shape in [[0, 64], [2, 0, 64]] {
+            let x = MLXArray.zeros(shape, dtype: .float16)
+            func rotated(useKernel: Bool) -> [MLXArray] {
+                let values = [
+                    rotation.forward(x, signs: signs, useKernel: useKernel),
+                    rotation.inverse(x, signs: signs, useKernel: useKernel),
+                ]
+                eval(values)
+                return values
+            }
+            let results =
+                rotated(useKernel: true) + rotated(useKernel: false)
+                + Device.withDefaultDevice(.cpu) { rotated(useKernel: true) }
+            for result in results {
+                XCTAssertEqual(result.shape, shape)
+                XCTAssertEqual(result.dtype, .float16)
+            }
+        }
+    }
+
     // MARK: - Substitution
 
     private final class TinyMLP: Module {

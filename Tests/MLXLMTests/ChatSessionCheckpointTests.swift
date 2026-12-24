@@ -327,6 +327,56 @@ final class ChatSessionCheckpointTests: XCTestCase {
         assertResumes(model, from: preamble, of: prompt)
     }
 
+    func testAConversationFromThePreambleCacheResumesItsNextTurnLikeAColdOne() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let reply = "<think>\nreason\n</think>\n\nanswer"
+        let (cold, _) = try makeSession(reply: reply, instructions: instructions)
+        let (session, model) = try makeSession(reply: reply, instructions: instructions)
+        _ = try await respond(session, to: firstQuestion)
+        let next = await session.fork(history: [])
+        await next.clear()
+        let copied = await session.preambleCache()
+        try await next.attachCache(try XCTUnwrap(copied))
+
+        let first = try await respond(next, to: "reason")
+        _ = try await respond(cold, to: "reason")
+        model.clearForwards()
+        let second = try await respond(next, to: "word")
+        let expected = try await respond(cold, to: "word")
+
+        let firstPrompt = try render([("system", instructions), ("user", "reason")])
+        let secondPrompt = try render([
+            ("system", instructions), ("user", "reason"), ("assistant", first.text),
+            ("user", "word"),
+        ])
+        XCTAssertEqual(second.info.cachedPromptTokenCount, firstPrompt.count - 1)
+        XCTAssertEqual(second.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount)
+        assertResumes(model, from: firstPrompt.count - 1, of: secondPrompt)
+    }
+
+    func testAConversationFromThePreambleCacheKeepsThePreambleForAFork() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(reply: "answer", instructions: instructions)
+        _ = try await respond(session, to: firstQuestion)
+        let copied = await session.preambleCache()
+        let tokens = copied?.tokens
+        let next = await session.fork(history: [])
+        await next.clear()
+        try await next.attachCache(try XCTUnwrap(copied))
+        _ = try await respond(next, to: "reason")
+
+        let again = await next.preambleCache()
+        let fork = await next.fork(history: [])
+        model.clearForwards()
+        let reply = try await respond(fork, to: "answer")
+
+        let prompt = try render([("system", instructions), ("user", "answer")])
+        let preamble = try XCTUnwrap(tokens).count
+        XCTAssertEqual(again?.tokens, tokens)
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
+    }
+
     func testTakingThePreambleCacheKeepsTheSessionCache() async throws {
         let instructions = String(repeating: "word ", count: 30)
         let (untouched, untouchedModel) = try makeSession(
@@ -345,6 +395,30 @@ final class ChatSessionCheckpointTests: XCTestCase {
         XCTAssertEqual(reply.info.cachedPromptTokenCount, expected.info.cachedPromptTokenCount)
         XCTAssertEqual(
             model.forwards.first?.stateBefore, untouchedModel.forwards.first?.stateBefore)
+    }
+
+    func testACacheThatTrimsToAnyPrefixKeepsItsPreambleWithoutACopy() async throws {
+        let instructions = String(repeating: "word ", count: 30)
+        let (session, model) = try makeSession(
+            reply: "answer", instructions: instructions, slidingWindowPattern: 1,
+            recurrentState: false)
+        _ = try await respond(session, to: firstQuestion)
+        let status = try await session.cacheStatus()
+        let copied = await session.preambleCache()
+
+        let next = await session.fork(history: [])
+        await next.clear()
+        try await next.attachCache(try XCTUnwrap(copied))
+        model.clearForwards()
+        let reply = try await respond(next, to: "reason")
+
+        let prompt = try render([("system", instructions), ("user", "reason")])
+        let preamble = zip(try render([("system", instructions), ("user", "")]), prompt)
+            .prefix { $0 == $1 }.count
+        XCTAssertEqual(status.checkpoint?.memory, 0)
+        XCTAssertEqual(copied?.tokens, Array(prompt.prefix(preamble)))
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, preamble)
+        assertResumes(model, from: preamble, of: prompt)
     }
 
     func testThereIsNoPreambleCacheBeforeTheFirstResponse() async throws {
@@ -519,6 +593,22 @@ final class ChatSessionCheckpointTests: XCTestCase {
         model.clearForwards()
         let third = try await respond(session, to: "answer")
         XCTAssertEqual(third.info.cachedPromptTokenCount, secondPrompt.count - 1)
+    }
+
+    func testPromptLookupResumesFromTheCheckpoint() async throws {
+        let (session, model) = try makeSession(reply: "<think>\nreason\n</think>\n\nanswer")
+        session.generateParameters.promptLookup = .init()
+        let first = try await respond(session, to: firstQuestion)
+        let firstPrompt = try render([("user", firstQuestion)])
+
+        model.clearForwards()
+        let second = try await respond(session, to: "word")
+        let secondPrompt = try render([
+            ("user", firstQuestion), ("assistant", first.text), ("user", "word"),
+        ])
+
+        XCTAssertEqual(second.info.cachedPromptTokenCount, firstPrompt.count - 1)
+        assertResumes(model, from: firstPrompt.count - 1, of: secondPrompt)
     }
 
     func testDroppedPrefilledBlockResumesBeforeIt() async throws {

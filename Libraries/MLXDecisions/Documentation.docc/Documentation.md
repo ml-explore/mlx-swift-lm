@@ -8,7 +8,7 @@ A decision model reads a state and a set of named questions. It returns the prob
 each answer option without generating tokens. The state can be text, JSON, images, or audio,
 depending on the model.
 
-``DecisionModelFactory`` reads the checkpoint's `config.json` and picks the matching
+``DecisionModelFactory`` reads the checkpoint's configuration and picks the matching
 implementation, so the calling code is the same for every supported model. It returns a
 ``DecisionContainer``, which checks each request against the model's capabilities before the
 model runs. Callers also import MLXLMCommon, for `UserInput` media and the downloader and
@@ -43,14 +43,14 @@ let decider = try await DecisionModelFactory.shared.loadContainer(
 
 `decider.capabilities` lists the question kinds and media the loaded model accepts.
 
-d1-3B reads its vision tower with the first request that has images, so a text-only use never
-reads it. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads without its
+OneJev and d1-3B read their vision towers with the first request that has images, so a text-only use never
+reads them. With `.vision` in `ModelConfiguration.excludedComponents`, d1-3B loads without its
 vision tower. `capabilities` still lists images, and a request with images throws
 `OnDemandComponentError.unavailable(.vision)`.
 
 ## Checking A Checkpoint
 
-`supports(_:)` checks `config.json` and, for ModernBERT, `decision_config.json`.
+`supports(_:)` checks `config.json` and, for ModernBERT or Qwen3.5, `decision_config.json`.
 
 ```swift
 if try DecisionModelFactory.shared.supports(directory) {
@@ -59,10 +59,10 @@ if try DecisionModelFactory.shared.supports(directory) {
 }
 ```
 
-A checkpoint that is not a supported decision model returns `false`; a missing or malformed
-configuration throws. A `true` result does not promise that loading succeeds, because weights
-and the tokenizer are read later. `VLMModelFactory` also loads a d1-3B checkpoint, as a chat
-model, so ask this factory first when you sort model folders by kind.
+Missing or malformed `config.json` throws. A Qwen3.5 checkpoint returns `false` unless its
+decision marker identifies OneJev. A `true` result leaves weights and tokenizer checks for
+loading. Probe the decision factory first when sorting model folders because
+`VLMModelFactory` can also load OneJev and d1-3B as chat models.
 
 ## Asking Questions
 
@@ -92,8 +92,9 @@ Each question has a name, unique within the request. There are three kinds of qu
 
 - **Choice** picks one of at least two options. The option label is the answer. Labels must
   be unique and not empty. An option can also have a description.
-- **Score** rates on 2 to 10 levels for d1, or 2 to 255 for GLiDE, lowest first. The model
-  reads the level descriptions.
+- **Score** rates on 2 to 10 levels for d1, 2 to 255 for GLiDE, up to 256 for OneJev,
+  or at least 2 for GLiNER,
+  lowest first. The model reads the level descriptions.
 - **Bool** answers yes or no. `whenTrue` and `whenFalse` optionally say what each answer
   means.
 
@@ -101,6 +102,21 @@ d1-3B reads each option's description, or the label with `_` read as a space whe
 no description. d1-omni reads `label: description`, or the label alone. After audio, as in
 its training, d1-omni numbers the options and reads each description, or the label when
 there is none. It also ignores `whenTrue` and `whenFalse` after audio.
+
+GLiNER2.5 uses each question name as a classification task. It appends the instructions
+and any label descriptions to the task name. Use an empty instruction for a bare task.
+
+```swift
+let result = try await decider.predict(
+    state: "Mi piace molto!",
+    questions: ["sentiment": .choice("", options: ["positive", "negative"])])
+```
+
+It reads all questions together, so adding a question can change another answer.
+Each question has its own distribution over its labels. Bool uses `false` and `true`,
+and score uses the level descriptions in order. Only classification weights and the
+encoder are loaded. The tokenizer must support the checkpoint's Unigram vocabulary
+and added tokens.
 
 To build questions at run time, create a ``DecisionRequest`` from an array of named questions:
 
@@ -196,8 +212,8 @@ Answers come back in request order. `response["name"]` finds one by its question
 | Bool | `.bool(value)`: `true` when the probability of `true` is at least 0.5 | `[P(false), P(true)]` |
 
 `confidence` is the probability of the most probable option. Probabilities are not rounded.
-`response.inputTokens` counts input positions as the model's reference counts them. d1-3B
-counts the shared state and images once. d1-omni counts the image or audio prefix again for
+`response.inputTokens` counts input positions as the model's reference counts them. OneJev and d1-3B
+count the shared state and images once. d1-omni counts the image or audio prefix again for
 each question, although it reads a shared prefix once.
 
 ## Token Budget
@@ -222,7 +238,12 @@ MLX also keeps freed buffers in a cache, which counts toward the process's memor
 `Memory.cacheLimit` in iOS apps and in long-running macOS processes, as the example apps do
 with 20 MB.
 
-All three models batch questions by length. A batch starts with the longest question left,
+GLiNER2.5 treats the entire request as one sequence, even when it exceeds the batch
+budget. It splits the state into words and punctuation, lowercases them and keeps the
+first 4,096 pieces before subword encoding. The schema comes first and counts once
+toward `inputTokens`.
+
+The d1 models, GLiDE and OneJev batch questions by length. A batch starts with the longest question left,
 then takes the next longest ones while they fit the budget and are at least half as long as
 the first. So one long question does not pad many short ones. Answers still come back in
 request order. In float32 the batch a question runs in changes its probabilities only by
@@ -282,8 +303,9 @@ the reload. The buffers a request allocates while it runs are not part of `memor
 - `invalidImage`, `invalidAudio`: an image URL is not a file or `data:` URL, or an audio URL
   is not a file URL.
 
-The models throw these:
+The models can also report the following errors.
 
+- `inputTooLong` means the request exceeds OneJev’s position limits.
 - `imagesWithAudio`: d1-omni reads images or audio, not both.
 - `mediaTooLong`: the images leave too little room for the text.
 - `optionsDoNotFit`: the options of a question do not fit in the context.
@@ -305,14 +327,18 @@ decision model.
 | [LiquidAI/d1-3B](https://huggingface.co/LiquidAI/d1-3B) | `model_type` `lfm2_vl` with an `auto_map.AutoModel` that ends in `D1Model` | text, JSON, images | bfloat16 |
 | [LiquidAI/d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | `model_type` `d1_omni` | text, JSON, images or audio | float32 |
 | [fastino/GLiDE-0.4B](https://huggingface.co/fastino/GLiDE-0.4B) | `modernbert` with GLiDE encoder metadata | text, JSON | bfloat16 |
+| [OmniJev/OneJev1.6-0.8B](https://huggingface.co/OmniJev/OneJev1.6-0.8B) | `qwen3_5` with `format_id` set to `onejev-slot-v2` in `decision_config.json` | text, JSON, images | bfloat16 |
+| [fastino/GLiNER2.5-multi-Decide](https://huggingface.co/fastino/GLiNER2.5-multi-Decide) | `gliner2` boundary classifier with mDeBERTa-v3-base | text, JSON | float32 |
 
-All three models answer choice, score, and bool questions.
+All five models answer choice, score, and bool questions.
 
 GLiDE needs `decision_config.json`, `readout.safetensors` and the root encoder tokenizer.
 It renders one prompt per question using the checkpoint's option codes. A prompt over
 7,999 tokens keeps the first 1,024 and last 6,973 content tokens between CLS and SEP.
 GLiDE supports up to 255 options per question.
 Its yes/no question type maps to `.bool`, with probabilities in false, true order.
+
+Keep the OneJev marker file beside `config.json` when copying a checkpoint.
 
 LiquidAI publishes MLX conversions:
 `LiquidAI/d1-3B-MLX-4bit`, `LiquidAI/d1-3B-MLX-8bit` and `LiquidAI/d1-3B-MLX-fp16`, and
@@ -325,6 +351,31 @@ download.
 
 d1-3B is an LFM2.5-VL fine-tune. `VLMModelFactory` loads it as an LFM2-VL model, so it also
 works for chat.
+
+## OneJev
+
+Use `OmniJev/OneJev1.6-0.8B` with the same factory and questions shown above.
+OneJev reads the label and optional description of each choice. It shares the state and
+images across questions and scores just the answer labels at each question’s final token.
+The checkpoint uses up to 256 labels per question. The combined state and longest question
+can use 32,768 positions, with 65,536 positions across the request.
+
+OneJev keeps the fixed system prompt’s attention and recurrent states after first use.
+The cache contains no request text or images. It adds about 23 MB to `memory().model`.
+The model reuses it when the prompt starts with the same token IDs and the token budget
+fits the header. Splitting a forward pass at that boundary can change probabilities
+slightly through rounding.
+
+With automatic embedding storage, OneJev uses file backing for its 509 MB token table.
+Only the input and answer rows need to be read. `memory().backed` counts the mapped
+table and `memory().paged` reports its current resident pages. Keep the checkpoint in
+place while the container is alive. Set `ModelConfiguration.embeddingStorage` to
+`.resident` to keep the full table in memory.
+
+Images precede the state by default. To place them inline, include `<image:1>`,
+`<image:2>` and so on in the state, once each in order. The processor uses the Qwen
+default limit of 1,280 vision tokens per image to bound attention memory. Large images
+can therefore give different results from Flide. Video input is unavailable in this API.
 
 ## Precision
 
