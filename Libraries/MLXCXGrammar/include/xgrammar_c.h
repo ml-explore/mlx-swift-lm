@@ -232,6 +232,10 @@ void xg_compiled_grammar_free(XGCompiledGrammar *compiled);
  * buffer retrieved via `xg_last_error_message`, which surfaces on the
  * Swift side as `XGError.constraintCompilationFailed`.
  *
+ * A `Regex(...)` in the grammar is held to the checks of a schema
+ * `pattern`, and a repetition count past INT32_MAX is refused; both
+ * return `XG_ERR_INTERNAL` like a parse error.
+ *
  * On success, `*out_compiled` is set to a freshly allocated handle
  * and `XG_OK` is returned. On failure, `*out_compiled` is left
  * untouched.

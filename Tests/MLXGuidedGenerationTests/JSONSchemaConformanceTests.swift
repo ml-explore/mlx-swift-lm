@@ -107,6 +107,29 @@ struct JSONSchemaConformanceTests {
         }
     }
 
+    /// A grammar's `Regex(...)` is compiled like a schema pattern, and the assertion dropped.
+    @Test func lookaroundInAGrammarRegexIsRejected() throws {
+        let tokenizer = try makeTokenizer()
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(
+                tokenizer: tokenizer, grammar: #"root ::= Regex("(?!bad)[a-z]+")"#)
+        }
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar",\
+            "grammar":"root ::= Regex(\\"(?!bad)[a-z]+\\")"}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+
+        let plain = try GrammarConstraint(
+            tokenizer: tokenizer, grammar: #"root ::= Regex("[a-z]+")"#)
+        for byte in "ok".utf8 {
+            _ = try plain.commitToken(Int32(byte))
+        }
+        #expect(try plain.computeMask().mask[0] & 1 == 1)
+    }
+
     @Test(arguments: [#"\\(?=x"#, #"[(?=]x"#, #"(?<name>a)x"#, #"(?:a)x"#])
     func groupsThatAreNotLookaroundStillCompile(pattern: String) throws {
         let schema = #"{"type":"string","pattern":""# + pattern + #""}"#

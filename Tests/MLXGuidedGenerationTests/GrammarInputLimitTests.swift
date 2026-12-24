@@ -143,4 +143,45 @@ struct GrammarInputLimitTests {
                 jsonSchema: #"{"type":"string","pattern":"a{16222222,2222222226}"}"#)
         }
     }
+
+    /// A grammar takes a regular expression in `Regex(...)`. 16,000 groups in one overflowed
+    /// the compile thread's stack.
+    @Test
+    func deeplyNestedRegexInAGrammarThrows() throws {
+        let tokenizer = try makeTokenizer()
+        let depth = 20_000
+        let pattern =
+            String(repeating: "(", count: depth) + "a" + String(repeating: ")", count: depth)
+        let grammar = #"root ::= Regex("\#(pattern)")"#
+
+        let error = compileOnSecondaryThread {
+            _ = try GrammarConstraint(tokenizer: tokenizer, grammar: grammar)
+        }
+        #expect(error is GrammarError)
+
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar",\
+            "grammar":"root ::= Regex(\\"\(pattern)\\")"}}
+            """
+        let tagError = compileOnSecondaryThread {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+        #expect(tagError is GrammarError)
+    }
+
+    /// A count of 2^32 + 1 was narrowed to 1, so the grammar matched a single "a".
+    @Test(arguments: ["{4294967297}", "{4294967296}", "{1,4294967297}", "{2147483648,}"])
+    func repetitionCountThatWrapsInAGrammarThrows(count: String) throws {
+        let tokenizer = try makeTokenizer()
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, grammar: #"root ::= "a""# + count)
+        }
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar","grammar":"root ::= [a-z]\(count)"}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+        _ = try GrammarConstraint(tokenizer: tokenizer, grammar: #"root ::= "a"{2,3}"#)
+    }
 }

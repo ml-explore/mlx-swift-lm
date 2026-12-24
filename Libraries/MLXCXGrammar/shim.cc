@@ -23,6 +23,8 @@
 #include <xgrammar/matcher.h>
 #include <xgrammar/tokenizer_info.h>
 
+#include <grammar_impl.h>
+#include <grammar_parser.h>
 #include <picojson.h>
 #include <support/json_parse.h>
 
@@ -31,6 +33,7 @@
 #include <pthread/qos.h>
 #endif
 
+#include <any>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -121,6 +124,13 @@ struct CompileThreadError : std::runtime_error {
 // (mlc-ai/xgrammar#1001); a repetition bound past INT32_MAX wraps; and its
 // regex converter recurses once per nested group with no depth limit.
 struct UnsupportedPatternError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Thrown for a grammar with a `Regex(...)` the pattern checks refuse, or with a
+// repetition count xgrammar narrows to an int. Like a grammar that does not
+// parse, it maps to the calling function's default error.
+struct UnsupportedGrammarError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
@@ -287,18 +297,58 @@ bool HasUnsupportedSize(const std::string &pattern) {
     return false;
 }
 
-void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+// Why the checks above refuse `pattern`, or nothing when they accept it.
+std::optional<std::string> UnsupportedPatternReason(
+    const std::string &pattern, const char *keyword
+) {
     if (HasLookaround(pattern)) {
-        throw UnsupportedPatternError(
-            std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
-            + pattern
-        );
+        return std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
+            + pattern;
     }
     if (HasUnsupportedSize(pattern)) {
-        throw UnsupportedPatternError(
-            std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
-            + " levels or a repetition bound past INT32_MAX in " + keyword
-        );
+        return std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
+            + " levels or a repetition bound past INT32_MAX in " + keyword;
+    }
+    return std::nullopt;
+}
+
+void ThrowIfLookaround(const std::string &pattern, const char *keyword) {
+    if (const auto reason = UnsupportedPatternReason(pattern, keyword)) {
+        throw UnsupportedPatternError(*reason);
+    }
+}
+
+// Throws UnsupportedGrammarError for an EBNF grammar with a `Regex(...)` the
+// pattern checks refuse: xgrammar compiles it like a schema `pattern`. Also
+// throws for a repetition count past INT32_MAX, which the parser narrows to an
+// int, so `"a"{4294967297}` would match one "a". Leaves a grammar that does
+// not parse to xgrammar, which reports it.
+void RejectUnsupportedGrammar(const std::string &ebnf, const std::string &root_rule_name) {
+    std::vector<xgrammar::EBNFLexer::Token> tokens;
+    std::optional<xgrammar::Grammar> parsed;
+    try {
+        tokens = xgrammar::EBNFLexer().Tokenize(ebnf);
+        parsed = xgrammar::ParseEBNF(ebnf, root_rule_name);
+    } catch (const std::exception &) {
+        return;
+    }
+    for (const auto &token : tokens) {
+        if (token.type != xgrammar::EBNFLexer::TokenType::IntegerLiteral) continue;
+        const auto *count = std::any_cast<int64_t>(&token.value);
+        if (count != nullptr && *count > static_cast<int64_t>(INT32_MAX)) {
+            throw UnsupportedGrammarError(
+                "A repetition count past INT32_MAX in a grammar: " + token.lexeme
+            );
+        }
+    }
+    const xgrammar::Grammar &grammar = *parsed;
+    for (int32_t id = 0; id < grammar->NumGrammarExprs(); ++id) {
+        const auto expression = grammar->GetGrammarExpr(id);
+        if (expression.type != xgrammar::Grammar::Impl::GrammarExprType::kRegex) continue;
+        const std::string pattern = grammar->GetRegexString(expression);
+        if (const auto reason = UnsupportedPatternReason(pattern, "Regex")) {
+            throw UnsupportedGrammarError(*reason);
+        }
     }
 }
 
@@ -402,7 +452,8 @@ void RejectLookaroundPatterns(const picojson::value &root) {
 }
 
 // Applies RejectLookaroundPatterns to every `json_schema` of a structural
-// tag, and the same checks to the pattern of every `regex` format.
+// tag, the same checks to the pattern of every `regex` format, and
+// RejectUnsupportedGrammar to every EBNF `grammar` format.
 void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (tag.is<picojson::array>()) {
         for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
@@ -411,10 +462,20 @@ void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (!tag.is<picojson::object>()) return;
     const auto &object = tag.get<picojson::object>();
     const auto type = object.find("type");
+    const std::string format = type != object.end() && type->second.is<std::string>()
+        ? type->second.get<std::string>()
+        : "";
     const auto pattern = object.find("pattern");
-    if (type != object.end() && pattern != object.end() && type->second.is<std::string>()
-        && type->second.get<std::string>() == "regex" && pattern->second.is<std::string>()) {
+    if (format == "regex" && pattern != object.end() && pattern->second.is<std::string>()) {
         ThrowIfLookaround(pattern->second.get<std::string>(), "pattern");
+    }
+    const auto grammar = object.find("grammar");
+    const auto syntax = object.find("syntax");
+    const bool is_lark = syntax != object.end() && syntax->second.is<std::string>()
+        && syntax->second.get<std::string>() == "lark";
+    if (format == "grammar" && !is_lark && grammar != object.end()
+        && grammar->second.is<std::string>()) {
+        RejectUnsupportedGrammar(grammar->second.get<std::string>(), "root");
     }
     for (const auto &[key, member] : object) {
         if (key == "json_schema") {
@@ -660,6 +721,7 @@ XGStatus xg_compile_grammar_from_ebnf(
             ? std::string(root_rule_name)
             : std::string("root");
         *out_compiled = new XGCompiledGrammar{OnCompileStack([&] {
+            RejectUnsupportedGrammar(ebnf, root);
             return compiler->inner.CompileGrammar(xgrammar::Grammar::FromEBNF(ebnf, root));
         })};
         return XG_OK;
