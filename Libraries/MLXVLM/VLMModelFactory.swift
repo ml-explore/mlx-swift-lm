@@ -609,6 +609,12 @@ func resolveProcessorConfiguration(
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
     }
+    // Idefics3 checkpoints can store the token count separately from the image settings.
+    if processorType == "Idefics3Processor", configuration.filename == "preprocessor_config.json" {
+        let data = try Idefics3ProcessorConfiguration.resolvedConfiguration(
+            configuration.data, directory: modelDirectory)
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
     // LFM2-VL image settings can span both files.
     if processorType == "Lfm2VlProcessor",
         let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)

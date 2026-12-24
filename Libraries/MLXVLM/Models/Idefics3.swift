@@ -863,6 +863,8 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
     public let imageMean: [CGFloat]
     public let imageStd: [CGFloat]
     public let size: Size
+    public let maxImageSize: Size?
+    public let doImageSplitting: Bool?
     public let imageSequenceLength: Int?
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
@@ -876,7 +878,23 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
         case imageMean = "image_mean"
         case imageStd = "image_std"
         case size
+        case maxImageSize = "max_image_size"
+        case doImageSplitting = "do_image_splitting"
         case imageSequenceLength = "image_seq_len"
+    }
+
+    static func resolvedConfiguration(_ data: Data, directory: URL) throws -> Data {
+        let url = directory.appending(component: "processor_config.json")
+        guard FileManager.default.fileExists(atPath: url.path),
+            var settings = try JSONSerialization.jsonObject(with: data, options: .json5Allowed)
+                as? [String: Any],
+            settings["image_seq_len"] == nil,
+            let processor = try JSONSerialization.jsonObject(
+                with: Data(contentsOf: url), options: .json5Allowed) as? [String: Any],
+            let length = processor["image_seq_len"]
+        else { return data }
+        settings["image_seq_len"] = length
+        return try JSONSerialization.data(withJSONObject: settings)
     }
 }
 
@@ -885,11 +903,6 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
 public struct Idefics3Processor: UserInputProcessor {
     private let config: Idefics3ProcessorConfiguration
     private let tokenizer: any Tokenizer
-    private let fixedImageSize = 384
-
-    // From the Python code and default config, we know image_token_id is usually 49153.
-    // Hardcode this since we can't pass it in or rely on it from the processor config.
-    private let imageTokenId = 49153
 
     public init(
         _ config: Idefics3ProcessorConfiguration,
@@ -911,65 +924,75 @@ public struct Idefics3Processor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) throws -> LMInput {
-        let prompt = prompt(from: input)
-        if input.images.isEmpty {
-            // No image scenario
-            let tokens = tokenizer.encode(text: prompt)
-            let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            return LMInput(text: .init(tokens: tokensArray), image: nil)
-        } else {
-            // Single image scenario
-            guard input.images.count == 1 else {
-                throw VLMError.singleImageAllowed
-            }
-
-            // Encode only the text part of the prompt, without <image>
-            var promptTokens = tokenizer.encode(text: prompt)
-
-            let imageTokenIndex = promptTokens.count / 2
-            promptTokens.insert(imageTokenId, at: imageTokenIndex)
-
-            let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-
-            var image = try input.images[0].asCIImage()
-            image = MediaProcessing.inSRGBToneCurveSpace(image)
-            let targetSize = CGSize(
-                width: fixedImageSize,
-                height: fixedImageSize
-            )
-            image = MediaProcessing.apply(image, processing: input.processing)
-            image = MediaProcessing.resampleBicubic(image, to: targetSize)
-            image = MediaProcessing.normalize(
-                image,
-                mean: config.imageMeanTuple,
-                std: config.imageStdTuple
-            )
-            var pixels = MediaProcessing.asMLXArray(image)
-
-            if pixels.ndim == 2 {
-                pixels = pixels.expandedDimensions(axis: -1)
-            }
-
-            if pixels.ndim == 3 {
-                pixels = pixels.expandedDimensions(axis: 0)
-            }
-
-            // If shape is (B,C,H,W), transpose to (B,H,W,C)
-            if pixels
-                .dim(1) == 3
-                && pixels
-                    .dim(2) == fixedImageSize
-                && pixels
-                    .dim(3) == fixedImageSize
-            {
-                pixels = pixels.transposed(0, 2, 3, 1)
-            }
-
-            return LMInput(
-                text: .init(tokens: promptArray),
-                image: .init(pixels: pixels)
-            )
+        guard !input.images.isEmpty else {
+            let tokens = tokenizer.encode(text: prompt(from: input))
+            return LMInput(tokens: MLXArray(tokens).expandedDimensions(axis: 0))
         }
+        guard input.images.count == 1 else { throw VLMError.singleImageAllowed }
+
+        let messages = SmolVLM2MessageGenerator().generate(
+            from: input.removingSpecialTokenLabels(using: tokenizer))
+        var tokens = try tokenizer.applyChatTemplate(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+        guard let imageID = tokenizer.singleTokenID(for: "<image>"),
+            let index = tokens.firstIndex(of: imageID), index == tokens.lastIndex(of: imageID)
+        else {
+            throw VLMError.processing("Idefics3 needs exactly one image placeholder in the prompt.")
+        }
+
+        guard let length = config.imageSequenceLength, length > 0 else {
+            throw VLMError.processing("Idefics3 needs a positive image_seq_len.")
+        }
+        guard config.imageMean.count == 3, config.imageStd.count == 3 else {
+            throw VLMError.processing("Idefics3 needs three channel means and standard deviations.")
+        }
+        let image = MediaProcessing.apply(
+            try input.images[0].asCIImage(), processing: input.processing)
+        let crops = try crops(from: image.toSRGB())
+        let markers = SmolVLMProcessor.getImagePromptString(
+            rows: crops.rows, cols: crops.cols, seqLen: length,
+            fakeToken: "<fake_token_around_image>",
+            imageToken: "<image>", globalImageToken: "<global-img>")
+        tokens.replaceSubrange(
+            index ... index, with: tokenizer.encode(text: markers, addSpecialTokens: false))
+
+        // Lanczos can overshoot the input range at high-contrast document edges.
+        let pixels = crops.tiles.map {
+            $0.applyingFilter("CIColorClamp")
+                .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple).asMLXArray()
+        }
+        return LMInput(
+            text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)),
+            image: .init(pixels: concatenated(pixels, axis: 0).transposed(0, 2, 3, 1)))
+    }
+
+    private func crops(from image: CIImage) throws -> (tiles: [CIImage], rows: Int, cols: Int) {
+        let edge = CGFloat((config.maxImageSize ?? config.size).longestEdge)
+        let size = image.extent.size
+        guard edge > 0, config.size.longestEdge > 0,
+            !image.extent.isInfinite, !image.extent.isEmpty
+        else {
+            throw VLMError.processing("Idefics3 needs a finite image and positive image sizes.")
+        }
+
+        let global = image.resampled(to: CGSize(width: edge, height: edge), method: .lanczos)
+        let longest = CGFloat(min(config.size.longestEdge, 4096))
+        guard config.doImageSplitting != false, longest > edge else { return ([global], 0, 0) }
+
+        // Match Idefics3ImageProcessor: truncate the shorter side, round it up to an
+        // even pixel count, then expand the canvas to whole tiles.
+        let landscape = size.width >= size.height
+        let ratio = min(size.width, size.height) / max(size.width, size.height)
+        let shorter = max(1, ceil(floor(longest * ratio) / 2) * 2)
+        let longSide = ceil(longest / edge) * edge
+        let shortSide = max(edge, ceil(floor(longSide * shorter / longest) / edge) * edge)
+        let grid =
+            landscape
+            ? CGSize(width: longSide, height: shortSide)
+            : CGSize(width: shortSide, height: longSide)
+        let (tiles, rows, cols) = SmolVLMProcessor.tiles(
+            from: image, processingSize: grid, fixedImageSize: edge)
+        return (tiles + [global], rows, cols)
     }
 }
 
