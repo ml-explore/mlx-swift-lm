@@ -89,10 +89,10 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
 
     /// Parses a call without arguments: the chat template writes just the name
     /// between the tags. A bare name outside the tags stays text. The text must be one
-    /// word naming a declared tool.
+    /// word naming a declared tool, and without declared tools it must not be JSON or code.
     private func parseBareName(_ text: String, tools: [[String: any Sendable]]?) -> ToolCall? {
         guard !text.isEmpty,
-            !text.contains(where: { $0.isWhitespace || $0 == "<" || $0 == ">" }),
+            !text.contains(where: { $0.isWhitespace || "<>{}[]()\"'".contains($0) }),
             isDeclaredTool(text, tools: tools)
         else { return nil }
         return ToolCall(function: .init(name: text, arguments: [:]))

@@ -51,6 +51,16 @@ struct GLM4NoArgumentToolCallTests {
         #expect(processor.toolCalls.isEmpty)
     }
 
+    @Test(
+        "JSON or code between the tags is not a name",
+        arguments: [#"{"name":"get_time","arguments":{}}"#, "get_time()", #""get_time""#])
+    func syntaxIsNotAName(text: String) {
+        let processor = run("<tool_call>\(text)</tool_call>", tools: nil)
+
+        #expect(processor.toolCalls.isEmpty)
+        #expect(processor.rejectedToolCalls.count == 1)
+    }
+
     @Test("free text between the tags is not a call")
     func freeText() {
         let processor = run("<tool_call>I will check the time</tool_call>", tools: nil)
