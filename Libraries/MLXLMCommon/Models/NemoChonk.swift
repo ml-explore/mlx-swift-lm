@@ -623,13 +623,23 @@ private final class NemoAttention: Module {
                     values: takeAlong(v, rows, axis: 2), scale: scale, mask: .none)
             }
             y = t == 1 ? attendRow(0) : concatenated([attendRow(0), attendRow(1)], axis: 2)
-        } else if t == 1, n > topK, let quantized = kv as? any QuantizedKVCacheProtocol {
+        } else if t <= 2, n > topK, let quantized = kv as? any QuantizedKVCacheProtocol {
             let keys = indexer.keys(x, cache: indexCache)
             let (cachedKeys, cachedValues) = quantized.updateQuantized(keys: k, values: v)
-            y = nemoSelectedQuantizedDecode(
-                queries: q, keys: cachedKeys, values: cachedValues,
-                indices: indexer(x, keys: keys[0..., 0..., ..<n]), scale: scale,
-                groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+            // Each row sees only its own prefix, as in the plain cache branch above.
+            func attendRow(_ i: Int) -> MLXArray {
+                let row = i ..< (i + 1)
+                let length = offset + i + 1
+                let indices =
+                    length <= topK
+                    ? MLXArray(0 ..< length).reshaped(1, 1, 1, length)
+                    : indexer(x[0..., row], keys: keys[0..., 0..., ..<length])
+                return nemoSelectedQuantizedDecode(
+                    queries: q[0..., 0..., row], keys: cachedKeys, values: cachedValues,
+                    indices: indices, scale: scale, groupSize: quantized.groupSize,
+                    bits: quantized.bits, mode: quantized.mode)
+            }
+            y = t == 1 ? attendRow(0) : concatenated([attendRow(0), attendRow(1)], axis: 2)
         } else if n <= topK {
             // Every causal key fits. Save index keys for later decode without scoring them.
             if indexCache != nil { _ = indexer.keys(x, cache: indexCache) }

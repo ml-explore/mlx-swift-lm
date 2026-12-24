@@ -584,6 +584,26 @@ struct NemoChonkTests {
         #expect(list[1].offset == 10)
     }
 
+    @Test(
+        "A verification pair over a quantized cache matches two single-token steps",
+        arguments: [3, 6])
+    func quantizedVerificationPair(prefix: Int) throws {
+        let model = try Self.makeModel()
+        var cache = try model.newCache(parameters: nil)
+        eval(model(Self.tokens[0..., ..<prefix], cache: cache))
+        maybeQuantizeKVCache(cache: &cache, kvBits: 8, kvGroupSize: 32)
+        let list = try #require(cache[1] as? CacheList)
+        try #require(list[0] is QuantizedKVCache)
+        let other = cache.map { $0.copy() }
+        let pair = model(Self.tokens[0..., prefix ..< (prefix + 2)], cache: cache)
+        let steps = (prefix ..< (prefix + 2)).map {
+            model(Self.tokens[0..., $0 ..< ($0 + 1)], cache: other)
+        }
+        #expect(arrayEqual(pair, concatenated(steps, axis: 1)).item(Bool.self))
+        #expect(list[0].offset == prefix + 2)
+        #expect(list[1].offset == prefix + 2)
+    }
+
     @Test("Selected decode over a quantized cache reads only the selected rows", arguments: [4, 8])
     func selectedQuantizedDecode(bits: Int) throws {
         let n = 48
