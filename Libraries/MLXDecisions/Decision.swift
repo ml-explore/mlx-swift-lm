@@ -379,6 +379,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
     case imagesWithAudio
     /// The media take too many of the model's positions.
     case mediaTooLong(positions: Int, maximum: Int)
+    /// The state and questions exceed the checkpoint's input limit.
+    case inputTooLong(positions: Int, maximum: Int)
     /// The options of a question do not fit in the model's context.
     case optionsDoNotFit(name: String)
     /// The tokenizer has no distinct single-token code left for every option.
@@ -423,6 +425,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
             "A state is required unless images or audio are given"
         case .imagesWithAudio:
             "A request carries images or audio, not both"
+        case .inputTooLong(let positions, let maximum):
+            "The request needs \(positions) positions, exceeding the limit of \(maximum)"
         case .mediaTooLong(let positions, let maximum):
             "The media take \(positions) of the \(maximum) positions; send fewer images"
         case .optionsDoNotFit(let name):

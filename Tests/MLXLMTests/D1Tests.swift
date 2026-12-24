@@ -754,7 +754,7 @@ struct D1Tests {
                 tokens: MLXArray((0 ..< 7).map { Int32($0) }).reshaped(1, 7), embeddings: nil,
                 cache: cache)
             eval(cache)
-            let tiled = D1.tile(cache, count: 3)
+            let tiled = DecisionBatch.tile(cache, count: 3)
             let conv = try #require(tiled[0] as? MambaCache)
             let attention = try #require(tiled[1] as? KVCacheSimple)
             #expect(conv[0]?.shape == [3, 2, 16])

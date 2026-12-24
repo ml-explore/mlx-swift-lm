@@ -175,9 +175,12 @@ package enum CausalRerankerScorePolicy: Sendable, Equatable {
 }
 
 private func resolveClassifierToken(_ token: String, tokenizer: any Tokenizer) throws -> Int {
-    if let id = tokenizer.convertTokenToId(token) { return id }
+    // Some tokenizers map a missing token to the unknown token instead of returning nil.
+    if let id = tokenizer.convertTokenToId(token), id != tokenizer.unknownTokenId { return id }
     let ids = tokenizer.encode(text: token, addSpecialTokens: false)
-    guard let id = ids.first else { throw RerankerError.missingClassifierToken(token) }
+    guard let id = ids.first, id != tokenizer.unknownTokenId else {
+        throw RerankerError.missingClassifierToken(token)
+    }
     guard ids.count == 1 else { throw RerankerError.classifierTokenIsNotSingleToken(token, ids) }
     return id
 }
