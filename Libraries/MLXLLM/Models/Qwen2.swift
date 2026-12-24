@@ -286,15 +286,12 @@ public struct Qwen2Configuration: Codable, Sendable {
         self.vocabularySize = try container.decode(
             Int.self, forKey: Qwen2Configuration.CodingKeys.vocabularySize)
         self.kvHeads = try container.decode(Int.self, forKey: Qwen2Configuration.CodingKeys.kvHeads)
-        self.ropeTheta =
-            try container.decodeIfPresent(
-                Float.self, forKey: Qwen2Configuration.CodingKeys.ropeTheta)
-            ?? 1_000_000
+        let rope = try RopeSettings(from: decoder)
+        self.ropeTheta = rope.theta ?? 1_000_000
         self.ropeTraditional =
             try container.decodeIfPresent(
                 Bool.self, forKey: Qwen2Configuration.CodingKeys.ropeTraditional) ?? false
-        self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: Qwen2Configuration.CodingKeys.ropeScaling)
+        self.ropeScaling = rope.scaling
         self.maxPositionEmbeddings =
             try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 32768
         self.tieWordEmbeddings =

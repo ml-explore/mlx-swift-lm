@@ -272,9 +272,9 @@ public struct GraniteConfiguration: Codable, Sendable {
         self.kvHeads = try container.decode(Int.self, forKey: .kvHeads)
         self.attentionBias = try container.decode(Bool.self, forKey: .attentionBias)
         self.mlpBias = try container.decode(Bool.self, forKey: .mlpBias)
-        self.ropeTheta = try container.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10000000.0
-        self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: .ropeScaling)
+        let rope = try RopeSettings(from: decoder)
+        self.ropeTheta = rope.theta ?? 10000000.0
+        self.ropeScaling = rope.scaling
         self.tieWordEmbeddings = try container.decode(Bool.self, forKey: .tieWordEmbeddings)
     }
 }

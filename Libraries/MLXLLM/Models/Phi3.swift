@@ -246,6 +246,18 @@ struct RopeScalingWithFactorArrays: Codable {
     }
 }
 
+extension RopeScalingWithFactorArrays {
+    init(_ entry: [String: StringOrNumber]) {
+        longFactor = entry["long_factor"]?.asFloats()
+        shortFactor = entry["short_factor"]?.asFloats()
+        factor = entry["factor"]?.asFloat()
+        type =
+            if case .string(let name) = entry["rope_type"] ?? entry["type"] { name } else { nil }
+        longMScale = entry["long_mscale"]?.asFloat()
+        shortMScale = entry["short_mscale"]?.asFloat()
+    }
+}
+
 public struct Phi3Configuration: Codable, Sendable {
     var hiddenSize: Int
     var hiddenLayers: Int
@@ -296,17 +308,13 @@ public struct Phi3Configuration: Codable, Sendable {
         vocabularySize = try container.decode(
             Int.self, forKey: Phi3Configuration.CodingKeys.vocabularySize)
         kvHeads = try container.decode(Int.self, forKey: Phi3Configuration.CodingKeys.kvHeads)
-        ropeTheta =
-            try container.decodeIfPresent(
-                Float.self, forKey: Phi3Configuration.CodingKeys.ropeTheta) ?? 10_000
+        let rope = try RopeSettings(from: decoder)
+        ropeTheta = rope.theta ?? 10_000
         ropeTraditional =
             try container.decodeIfPresent(
                 Bool.self, forKey: Phi3Configuration.CodingKeys.ropeTraditional) ?? false
-        ropeScaling = try container.decodeIfPresent(
-            RopeScalingWithFactorArrays.self, forKey: .ropeScaling)
-        partialRotaryFactor =
-            try container.decodeIfPresent(
-                Float.self, forKey: .partialRotaryFactor) ?? 1.0
+        ropeScaling = rope.scaling.map(RopeScalingWithFactorArrays.init)
+        partialRotaryFactor = rope.partialRotaryFactor ?? 1.0
         maxPositionEmbeddings = try container.decode(Int.self, forKey: .maxPositionEmbeddings)
         originalMaxPositionEmbeddings = try container.decode(
             Int.self, forKey: .originalMaxPositionEmbeddings)
