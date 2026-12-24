@@ -2643,11 +2643,15 @@ public class CacheList: BaseKVCache {
                 throw KVCacheError(message: "CacheList: invalid metaStateCount for child")
             }
             metaIdx += 3
+            guard metaCount <= metaState.count - metaIdx, stateCount <= state.count - stateIdx
+            else {
+                throw KVCacheError(message: "CacheList: a child count exceeds the stored state")
+            }
 
-            let childMeta = Array(metaState[metaIdx ..< min(metaIdx + metaCount, metaState.count)])
+            let childMeta = Array(metaState[metaIdx ..< metaIdx + metaCount])
             metaIdx += metaCount
 
-            let childState = Array(state[stateIdx ..< min(stateIdx + stateCount, state.count)])
+            let childState = Array(state[stateIdx ..< stateIdx + stateCount])
             stateIdx += stateCount
 
             let child = try restoreCacheFromMetaState(

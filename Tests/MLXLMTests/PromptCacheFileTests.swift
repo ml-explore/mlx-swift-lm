@@ -57,6 +57,11 @@ struct PromptCacheFileTests {
         ["2.0": "ArraysCache", "0.0.0": "-1", "0.0.1": "0"],
         ["2.0": "CacheList", "0.0.0": "-1"],
         ["2.0": "CacheList", "0.0.0": "1", "0.0.1": "KVCache", "0.0.2": "-1", "0.0.3": "0"],
+        [
+            "2.0": "CacheList", "0.0.0": "2",
+            "0.0.1": "ArraysCache", "0.0.2": "5", "0.0.3": "2", "0.0.4": "1", "0.0.5": "0",
+            "0.0.6": "ArraysCache", "0.0.7": "1", "0.0.8": "2", "0.0.9": "1", "0.0.10": "0",
+        ],
     ])
     func slotCountsAndIndicesOutOfRangeAreRefused(metadata: [String: String]) throws {
         let folder = try makeFolder()
