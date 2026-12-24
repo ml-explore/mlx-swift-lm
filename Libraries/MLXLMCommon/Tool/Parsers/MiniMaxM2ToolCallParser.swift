@@ -25,20 +25,41 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // One block lists every call as <invoke name=...>...</invoke>
-        var calls: [ToolCall] = []
-        var searchRange = text.startIndex ..< text.endIndex
-        while let invokeStart = text.range(of: "<invoke name=", range: searchRange),
-            let invokeEnd = text.range(
-                of: "</invoke>", range: invokeStart.upperBound ..< text.endIndex)
-        {
-            let invokeContent = String(text[invokeStart.upperBound ..< invokeEnd.lowerBound])
-            if let call = parseInvoke(invokeContent, tools: tools) {
-                calls.append(call)
-            }
-            searchRange = invokeEnd.upperBound ..< text.endIndex
+        return invokeContents(in: text).compactMap { parseInvoke($0, tools: tools) }
+    }
+
+    /// The text between `<invoke name=` and `</invoke>` of every call in a block.
+    ///
+    /// A value can quote the protocol, as when a file about tool calls is written, so tags inside
+    /// a parameter are skipped. When a quoted `</parameter>` ends a value early, a closing tag is
+    /// left over outside the calls. Such a block, and one cut off inside a call, yields nothing.
+    private func invokeContents(in text: String) -> [String] {
+        func hasClosingTag(_ text: Substring) -> Bool {
+            text.contains("</invoke>") || text.contains("</parameter>")
         }
-        return calls
+
+        var contents: [String] = []
+        var rest = text[...]
+        while let start = rest.range(of: "<invoke name=") {
+            guard !hasClosingTag(rest[..<start.lowerBound]) else { return [] }
+            var position = start.upperBound
+            while true {
+                guard let end = rest.range(of: "</invoke>", range: position ..< rest.endIndex)
+                else { return [] }
+                if let parameter = rest.range(
+                    of: "<parameter name=", range: position ..< end.lowerBound),
+                    let parameterEnd = rest.range(
+                        of: "</parameter>", range: parameter.upperBound ..< rest.endIndex)
+                {
+                    position = parameterEnd.upperBound
+                } else {
+                    contents.append(String(rest[start.upperBound ..< end.lowerBound]))
+                    rest = rest[end.upperBound...]
+                    break
+                }
+            }
+        }
+        return hasClosingTag(rest) ? [] : contents
     }
 
     public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {

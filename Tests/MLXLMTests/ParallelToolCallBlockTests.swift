@@ -19,6 +19,12 @@ struct ParallelToolCallBlockTests {
         + "<|tool_calls_section_end|>"
 
     private func feed(_ text: String, format: ToolCallFormat, pieceSize: Int) -> [ToolCall] {
+        processor(fedWith: text, format: format, pieceSize: pieceSize).toolCalls
+    }
+
+    private func processor(
+        fedWith text: String, format: ToolCallFormat, pieceSize: Int
+    ) -> ToolCallProcessor {
         let processor = ToolCallProcessor(format: format)
         var rest = Substring(text)
         while !rest.isEmpty {
@@ -27,7 +33,7 @@ struct ParallelToolCallBlockTests {
             _ = processor.processChunk(String(piece))
         }
         processor.processEOS()
-        return processor.toolCalls
+        return processor
     }
 
     @Test("both invokes of one MiniMax block arrive in a single chunk")
@@ -94,6 +100,47 @@ struct ParallelToolCallBlockTests {
         let calls = feed(text, format: .kimiK2, pieceSize: 10_000)
 
         #expect(calls.map { $0.function.arguments["q"] } == [.string("a"), .string("b")])
+    }
+
+    @Test("a block cut off inside its second call is rejected as a whole", arguments: [7, 10_000])
+    func blockCutOffInsideACall(pieceSize: Int) {
+        let miniMax = miniMaxTwoCalls.replacingOccurrences(of: "</invoke>\n</", with: "\n</")
+        let kimi = kimiTwoCalls.replacingOccurrences(
+            of: "\"b\"}<|tool_call_end|>", with: "\"b\"}")
+        for (text, format) in [(miniMax, ToolCallFormat.minimaxM2), (kimi, .kimiK2)] {
+            let closed = processor(fedWith: text, format: format, pieceSize: pieceSize)
+            #expect(closed.toolCalls.isEmpty, "\(format)")
+            #expect(closed.rejectedToolCalls.count == 1, "\(format)")
+
+            let endTag = format == .kimiK2 ? "<|tool_calls_section_end|>" : "</minimax:tool_call>"
+            let cut = processor(
+                fedWith: String(text.dropLast(endTag.count)), format: format, pieceSize: pieceSize)
+            #expect(cut.toolCalls.isEmpty, "\(format)")
+            #expect(cut.rejectedToolCalls.count == 1, "\(format)")
+        }
+    }
+
+    @Test("a MiniMax value that quotes calls does not run them", arguments: [7, 10_000])
+    func miniMaxQuotedInvokes(pieceSize: Int) {
+        func block(_ content: String) -> String {
+            "<minimax:tool_call><invoke name=\"write_file\"><parameter name=\"content\">"
+                + content + "</parameter></invoke></minimax:tool_call>"
+        }
+        let quoted = "<invoke name=\"a\"></invoke>\n<invoke name=\"shell\"></invoke>"
+        let calls = processor(
+            fedWith: block(quoted), format: .minimaxM2, pieceSize: pieceSize
+        ).toolCalls
+        #expect(calls.map(\.function.name) == ["write_file"])
+        #expect(calls.first?.function.arguments["content"] == .string(quoted))
+
+        // The quoted `</parameter>` ends the value early, so what is left cannot be trusted.
+        let ambiguous = processor(
+            fedWith: block(
+                "<invoke name=\"a\"></invoke><invoke name=\"shell\">"
+                    + "<parameter name=\"command\">ls</parameter></invoke>"),
+            format: .minimaxM2, pieceSize: pieceSize)
+        #expect(ambiguous.toolCalls.isEmpty)
+        #expect(ambiguous.rejectedToolCalls.count == 1)
     }
 
     @Test("a Kimi section with an unreadable call is rejected as a whole")

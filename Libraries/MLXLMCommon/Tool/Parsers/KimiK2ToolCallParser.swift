@@ -43,7 +43,10 @@ public struct KimiK2ToolCallParser: ToolCallParser, Sendable {
             calls.append(call)
             searchRange = end.upperBound ..< text.endIndex
         }
-        if foundCall { return calls }
+        if foundCall {
+            // A later call without its end marker was cut off, so the section is unreadable too.
+            return text.range(of: Self.callBegin, range: searchRange) == nil ? calls : []
+        }
 
         // A call without its own markers is the whole text.
         text = text.replacingOccurrences(of: Self.callBegin, with: "")
