@@ -36,6 +36,12 @@ public protocol ToolCallParser: Sendable {
     /// - Returns: A `ToolCall` if parsing succeeds, `nil` otherwise
     func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall?
 
+    /// Parse every call in one complete tagged block.
+    ///
+    /// Formats that can list several calls in a single block override this.
+    /// The default returns the one call `parse` finds.
+    func parseCalls(content: String, tools: [[String: any Sendable]]?) -> [ToolCall]
+
     /// Parse remaining buffered content at end-of-sequence.
     ///
     /// Called when generation ends to extract any tool calls still in the buffer.
@@ -47,6 +53,10 @@ public protocol ToolCallParser: Sendable {
 extension ToolCallParser {
     public var supportsBareJSON: Bool { false }
     public var supportsMarkerlessNamedJSON: Bool { false }
+
+    public func parseCalls(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        parse(content: content, tools: tools).map { [$0] } ?? []
+    }
 
     public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         if let startTag {

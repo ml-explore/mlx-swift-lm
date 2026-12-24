@@ -650,10 +650,11 @@ public class ToolCallProcessor {
             }
 
             let callText = String(remaining[startRange.lowerBound ... callEnd])
-            if let call = parser.parse(content: callText, tools: tools) {
-                appendToolCall(call, rawText: callText)
-            } else {
+            let calls = parser.parseCalls(content: callText, tools: tools)
+            if calls.isEmpty {
                 appendRejectedToolCall(classifyCompletePayload(callText), rawText: callText)
+            } else {
+                appendToolCalls(calls, rawText: callText)
             }
             remaining = String(remaining[remaining.index(after: callEnd)...])
         }
@@ -796,12 +797,15 @@ public class ToolCallProcessor {
                 let bufferedToolCall = String(toolCallBuffer[..<frameEnd])
                 let trailingToken = String(toolCallBuffer[frameEnd...])
 
-                // Parse the tool call using the parser.
-                if let toolCall = parser.parse(content: bufferedToolCall, tools: tools) {
+                // Parse the tool calls using the parser.
+                let toolCalls = parser.parseCalls(content: bufferedToolCall, tools: tools)
+                if !toolCalls.isEmpty {
                     if !leadingTokenWasRecorded {
                         recordResponse(leadingToken ?? "")
                     }
-                    appendToolCall(toolCall, rawText: bufferedToolCall)
+                    for toolCall in toolCalls {
+                        appendToolCall(toolCall, rawText: bufferedToolCall)
+                    }
                     state = .normal
                     toolCallBuffer = ""
 
