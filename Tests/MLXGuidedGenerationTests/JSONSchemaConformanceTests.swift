@@ -130,6 +130,23 @@ struct JSONSchemaConformanceTests {
         #expect(try plain.computeMask().mask[0] & 1 == 1)
     }
 
+    /// A Lark grammar carries schemas and regular expressions the checks cannot reach: the
+    /// lookahead of this schema was dropped, so the grammar accepted "bad".
+    @Test func larkGrammarFormatIsRefused() throws {
+        let tag = """
+            {"type":"structural_tag","format":{"type":"grammar","syntax":"lark",\
+            "grammar":"start: %json {\\"type\\":\\"string\\",\\"pattern\\":\\"^(?!bad$)[a-z]+$\\"}"}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: tag)
+        }
+        let ebnf = """
+            {"type":"structural_tag","format":{"type":"grammar","syntax":"ebnf",\
+            "grammar":"root ::= [a-z]+"}}
+            """
+        _ = try GrammarConstraint(tokenizer: try makeTokenizer(), structuralTag: ebnf)
+    }
+
     @Test(arguments: [#"\\(?=x"#, #"[(?=]x"#, #"(?<name>a)x"#, #"(?:a)x"#])
     func groupsThatAreNotLookaroundStillCompile(pattern: String) throws {
         let schema = #"{"type":"string","pattern":""# + pattern + #""}"#

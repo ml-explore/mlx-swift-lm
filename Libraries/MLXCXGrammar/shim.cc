@@ -509,7 +509,8 @@ void CheckSchema(const picojson::value &schema) {
 
 // Applies CheckSchema to every `json_schema` of a structural
 // tag, the same checks to the pattern of every `regex` format, and
-// RejectUnsupportedGrammar to every EBNF `grammar` format.
+// RejectUnsupportedGrammar to every EBNF `grammar` format. Refuses a `grammar`
+// format in the Lark syntax.
 void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     if (tag.is<picojson::array>()) {
         for (const auto &item : tag.get<picojson::array>()) RejectLookaroundPatternsInTag(item);
@@ -529,8 +530,13 @@ void RejectLookaroundPatternsInTag(const picojson::value &tag) {
     const auto syntax = object.find("syntax");
     const bool is_lark = syntax != object.end() && syntax->second.is<std::string>()
         && syntax->second.get<std::string>() == "lark";
-    if (format == "grammar" && !is_lark && grammar != object.end()
-        && grammar->second.is<std::string>()) {
+    if (format == "grammar" && is_lark) {
+        // A Lark grammar embeds schemas in `%json` and regular expressions in
+        // `/.../`, and xgrammar exposes neither to check them: a lookahead in
+        // such a schema is dropped, and `/a{4294967297}/` matches one "a".
+        throw UnsupportedGrammarError("The Lark syntax of a grammar format is not supported");
+    }
+    if (format == "grammar" && grammar != object.end() && grammar->second.is<std::string>()) {
         RejectUnsupportedGrammar(grammar->second.get<std::string>(), "root");
     }
     for (const auto &[key, member] : object) {

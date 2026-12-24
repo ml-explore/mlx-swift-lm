@@ -276,6 +276,10 @@ XGStatus xg_compile_grammar_from_ebnf(
  * parser's message is captured into the thread-local buffer retrieved
  * via `xg_last_error_message`.
  *
+ * A `grammar` format in the Lark syntax is refused with
+ * `XG_ERR_INTERNAL`: its `%json` schemas and regular expressions would
+ * reach xgrammar without the checks the other formats get.
+ *
  * On success, `*out_compiled` is set to a freshly allocated handle
  * and `XG_OK` is returned. On failure, `*out_compiled` is left
  * untouched.
