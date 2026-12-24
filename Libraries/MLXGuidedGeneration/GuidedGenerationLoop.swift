@@ -194,6 +194,34 @@ public enum GuidedGenerationLoop {
         let clock = ContinuousClock()
         let startInstant = clock.now
         var accumulatedText = ""
+        var inString = false
+        var escaped = false
+
+        // Track quotes across sampled and fast-forwarded text, including split escapes.
+        func appendText(_ text: String) {
+            accumulatedText += text
+            guard closingBias != nil else { return }
+            for scalar in text.unicodeScalars {
+                if escaped {
+                    escaped = false
+                } else if scalar == "\\" && inString {
+                    escaped = true
+                } else if scalar == "\"" {
+                    inString.toggle()
+                }
+            }
+        }
+
+        // Inside a string, digits and closing brackets are content. Only a quote can close it.
+        lazy var stringClosingBias = closingBias.map { bias in
+            let result = MLXArray.zeros(like: bias)
+            if let quote = context.tokenizer.singleTokenID(for: "\""),
+                (0 ..< bias.size).contains(quote)
+            {
+                result[quote] = bias[quote]
+            }
+            return result
+        }
 
         // Logit dimension is constant across the generation; capture once so the
         // grammar-mask array can be built outside applyMaskAndSample.
@@ -268,7 +296,7 @@ public enum GuidedGenerationLoop {
             // the grammar has accepted the output.
             var activeBias: MLXArray? = nil
             if mask.needsApply {
-                if let bias = closingBias {
+                if !escaped, let bias = inString ? stringClosingBias : closingBias {
                     if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
                         // Hard zone: force closing tokens, suppress everything else.
                         var hardBias = which(bias .> 0, Float32(0.0), Float32(-10000.0))
@@ -277,8 +305,8 @@ public enum GuidedGenerationLoop {
                         }
                         activeBias = hardBias
                     } else if tokenCount >= maxTokens - completionReserve {
-                        // Soft zone: nudge toward closing tokens, no EOS penalty.
-                        activeBias = bias
+                        // Let a string finish naturally when the hard reserve can close it later.
+                        activeBias = inString && hardReserve > 0 ? nil : bias
                     }
                     // Normal zone: no bias. Grammar mask + natural EOS handle
                     // termination. Intentionally leaves `activeBias == nil`.
@@ -342,7 +370,7 @@ public enum GuidedGenerationLoop {
             detokenizer.append(token: tokenId)
             processor?.didEmit(token: tokenId)
             if let text = detokenizer.next() {
-                accumulatedText += text
+                appendText(text)
                 if !emit(text) {
                     consumerStopped = true
                     break
@@ -398,7 +426,7 @@ public enum GuidedGenerationLoop {
                     detokenizer.append(token: Int(ffToken))
                     processor?.didEmit(token: Int(ffToken))
                     if let text = detokenizer.next() {
-                        accumulatedText += text
+                        appendText(text)
                         if !emit(text) {
                             consumerStopped = true
                             shouldStopAfterFF = true

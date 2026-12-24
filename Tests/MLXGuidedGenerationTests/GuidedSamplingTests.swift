@@ -105,6 +105,8 @@ struct GuidedSamplingTests {
     private func generate(
         grammar: String = #"root ::= "{\"key\":\"" ("A" | "B") "\"}""#,
         fastForward: Bool = true,
+        hardReserve: Int = 0,
+        closingBias: MLXArray? = nil,
         processor: (any LogitProcessor)? = nil,
         sampler: (any LogitSampler)? = nil
     ) throws -> String {
@@ -122,12 +124,38 @@ struct GuidedSamplingTests {
         _ = try GuidedGenerationLoop.run(
             input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), context: context,
             constraint: constraint, maxTokens: 64, vocabSize: 256,
+            hardReserve: hardReserve, closingBias: closingBias,
             logitProcessor: processor, logitSampler: sampler
         ) {
             output += $0
             return true
         }
         return output
+    }
+
+    @Test(arguments: [0, 64], [true, false])
+    func reserveClosesStringInsteadOfRepeatingDigits(hardReserve: Int, fastForward: Bool) throws {
+        try Stream.withNewDefaultStream(device: .cpu) {
+            // The model prefers a zero to the closing quote. Both are legal inside the string.
+            let output = try generate(
+                grammar: #"root ::= "{\"key\":\"A\\\"B" [0-9]* "\"}""#,
+                fastForward: fastForward,
+                hardReserve: hardReserve,
+                closingBias: ClosingTokenBias.compute(tokenizer: ByteTokenizer(), eosTokenId: 255),
+                processor: RecordingProcessor(history: History(), token: 48, shift: 1))
+            #expect(output == #"{"key":"A\"B"}"#)
+        }
+    }
+
+    @Test func softReserveLetsAStringFinishBeforeTheHardReserve() throws {
+        try Stream.withNewDefaultStream(device: .cpu) {
+            let output = try generate(
+                grammar: #"root ::= "{\"key\":\"5" "00"? "\"}""#,
+                hardReserve: 8,
+                closingBias: ClosingTokenBias.compute(tokenizer: ByteTokenizer(), eosTokenId: 255),
+                processor: RecordingProcessor(history: History(), token: 48, shift: 1))
+            #expect(output == #"{"key":"500"}"#)
+        }
     }
 
     @Test func greedyByDefault() throws {
