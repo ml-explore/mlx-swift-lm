@@ -296,6 +296,12 @@ public class ToolCallProcessor {
 
         let buffered = toolCallBuffer
         let terminalState = state
+        if processHeldToolCallFrames(buffered) {
+            toolCallBuffer = ""
+            state = .normal
+            hasExplicitInlineMarker = false
+            return nil
+        }
         var parsedCalls = parser.parseEOS(buffered, tools: tools)
         let usedRecovery = parsedCalls.isEmpty
         if parsedCalls.isEmpty {
@@ -322,6 +328,33 @@ public class ToolCallProcessor {
         hasExplicitInlineMarker = false
 
         return returnBufferedText && parsedCalls.isEmpty && !didReject ? buffered : nil
+    }
+
+    /// Handles each held `<tool_call>` piece on its own, so a frame that never
+    /// closes is rejected instead of dropped. Returns `false` when no piece parses.
+    private func processHeldToolCallFrames(_ buffered: String) -> Bool {
+        let startTag = ToolCallFrameScanner.startTag
+        guard usesStructuralToolCallFrame, state == .collectingToolCall,
+            buffered.hasPrefix(startTag)
+        else { return false }
+        // Split and parse each piece whole, as `parseEOS` does, so the same pieces become calls.
+        let frames = buffered.components(separatedBy: startTag).dropFirst()
+            .filter { !$0.allSatisfy(\.isWhitespace) }
+            .map { startTag + $0 }
+        let calls = frames.map { parser.parse(content: $0, tools: tools) }
+        guard calls.contains(where: { $0 != nil }) else { return false }
+        for (frame, call) in zip(frames, calls) {
+            if let call {
+                appendToolCall(call, rawText: frame)
+            } else {
+                appendRejectedToolCall(
+                    frame.contains(ToolCallFrameScanner.endTag)
+                        ? classifyCompletePayload(frame)
+                        : ToolCallIntent(reason: .incompleteOutput),
+                    rawText: frame)
+            }
+        }
+        return true
     }
 
     /// Finishes processing and removes residual output in source order.
