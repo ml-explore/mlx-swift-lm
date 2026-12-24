@@ -120,6 +120,8 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// Markers that open a tool-call attempt (the selected format's own and,
     /// when recovery is enabled, the explicit alternate dialects).
     private let callOpeningMarkers: [String]
+    /// What a code span could be hiding: calls, reasoning and fenced blocks.
+    private let spanMarkupOpeners: [String]
     private let potentialSignalPrefixes: Set<String>
     private let maximumPotentialSignalPrefixLength: Int
     private let potentialPrefixEndCharacters: Set<Character>
@@ -147,6 +149,9 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// EOS still open means there was no reasoning, only the call, and the
     /// buffered text is released as response text to the native parser.
     private var blankReasoningCallPending = false
+    /// Whether the current inline code span holds only prose. Such a span hid
+    /// nothing, so it ends with its paragraph when no closing run has arrived.
+    private var codeSpanIsProse = false
     private var previousSourceCharacter: Character?
     private var pendingCandidate: PendingCandidate?
 
@@ -223,6 +228,15 @@ struct TextToolCallRecoveryScanner: Sendable {
             default: nil
             }
         }
+
+        self.spanMarkupOpeners =
+            signals.compactMap { signal in
+                switch signal.kind {
+                case .nativeFrame, .nativeUntilEOS, .nativeInlineJSON, .explicit, .reasoning:
+                    signal.text
+                default: nil
+                }
+            } + ["```", "~~~"]
 
         // Prefix lookup replaces an O(tool count) suffix search on every text
         // fragment. Declared names are consulted only after `[ARGS]` is present.
@@ -354,14 +368,31 @@ struct TextToolCallRecoveryScanner: Sendable {
                 break scanLoop
 
             case .codeSpan(let count):
-                if let close = spanCloseEnd(in: buffer, count: count) {
+                let close = spanCloseEnd(in: buffer, count: count)
+                if codeSpanIsProse {
+                    // An inline span cannot cross an empty line, so past one the
+                    // opening backticks were ordinary text.
+                    let span = buffer[..<(close ?? buffer.endIndex)]
+                    let end = paragraphEnd(in: span)
+                    codeSpanIsProse = !holdsSpanMarkup(span[..<(end ?? span.endIndex)])
+                    if codeSpanIsProse, let end {
+                        appendProtectedText(String(buffer[..<end]), to: &output)
+                        buffer = String(buffer[end...])
+                        context = .response
+                        continue
+                    }
+                }
+                if let close {
                     appendProtectedText(String(buffer[..<close]), to: &output)
                     buffer = String(buffer[close...])
                     context = .response
                     continue
                 }
                 releaseProtectedAllButSuffix(
-                    trailingRunLength(in: buffer, character: "`"), &output)
+                    codeSpanIsProse
+                        ? proseSpanRetention(in: buffer)
+                        : trailingRunLength(in: buffer, character: "`"),
+                    &output)
                 break scanLoop
 
             case .jsonValue:
@@ -550,6 +581,8 @@ struct TextToolCallRecoveryScanner: Sendable {
                         isFence
                         ? .codeFence(character: "`", count: run.count)
                         : .codeSpan(count: run.count)
+                    // Three or more may be a fence that was not recognized as one.
+                    codeSpanIsProse = run.count < 3
 
                 case .codeTilde:
                     let run = tildeRun(in: buffer)
@@ -1119,6 +1152,31 @@ struct TextToolCallRecoveryScanner: Sendable {
             index = runEnd
         }
         return nil
+    }
+
+    /// The index past the first empty line in `text`. Only line feeds count,
+    /// because a fence after the line is recognized after `\n` alone.
+    private func paragraphEnd(in text: Substring) -> String.Index? {
+        var followsLineFeed = false
+        for index in text.indices {
+            let isLineFeed = text[index] == "\n"
+            if isLineFeed, followsLineFeed { return text.index(after: index) }
+            followsLineFeed = isLineFeed
+        }
+        return nil
+    }
+
+    private func holdsSpanMarkup(_ text: Substring) -> Bool {
+        spanMarkupOpeners.contains { text.contains($0) }
+    }
+
+    /// The suffix of a prose span that the next chunk can still change: a closing
+    /// run, a newline that may begin an empty line, or a part of a marker.
+    private func proseSpanRetention(in text: String) -> Int {
+        let newline = text.last?.isNewline == true ? 1 : 0
+        let marker =
+            spanMarkupOpeners.map { longestSuffix(in: text, matchingPrefixOf: $0) }.max() ?? 0
+        return max(trailingRunLength(in: text, character: "`"), newline, marker)
     }
 
     // MARK: - Candidate extents
