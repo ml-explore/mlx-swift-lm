@@ -308,8 +308,9 @@ std::optional<std::string> UnsupportedPatternReason(
     const std::string &pattern, const char *keyword
 ) {
     if (HasLookaround(pattern)) {
+        // A pattern can be megabytes long; its start is enough to find it.
         return std::string("Lookahead and lookbehind are not supported in ") + keyword + ": "
-            + pattern;
+            + pattern.substr(0, 80);
     }
     if (HasUnsupportedSize(pattern)) {
         return std::string("Groups nested past ") + std::to_string(kMaxPatternGroupDepth)
@@ -414,6 +415,16 @@ const picojson::value *ResolveLocalRef(const picojson::value &root, const std::s
     }
 }
 
+// Whether xgrammar reads the `pattern` of `schema`. `$ref`, `const` and `enum`
+// each take the whole schema before its type is looked at, and only a string
+// has a pattern.
+bool ReadsPattern(const picojson::object &schema) {
+    if (schema.count("$ref") || schema.count("const") || schema.count("enum")) return false;
+    const auto type = schema.find("type");
+    return type == schema.end() || !type->second.is<std::string>()
+        || type->second.get<std::string>() == "string";
+}
+
 // Throws UnsupportedPatternError for a lookaround in a `pattern` or a
 // `patternProperties` key that xgrammar compiles from `schema`. Follows the
 // keywords xgrammar compiles subschemas from and the local `$ref`s it
@@ -429,9 +440,10 @@ void RejectLookaroundPatterns(const picojson::value &root) {
         const picojson::value &schema = *pending.back();
         pending.pop_back();
         if (!schema.is<picojson::object>() || !visited.insert(&schema).second) continue;
+        const bool reads_pattern = ReadsPattern(schema.get<picojson::object>());
         for (const auto &[key, member] : schema.get<picojson::object>()) {
             if (key == "pattern" && member.is<std::string>()) {
-                ThrowIfLookaround(member.get<std::string>(), "pattern");
+                if (reads_pattern) ThrowIfLookaround(member.get<std::string>(), "pattern");
             } else if (key == "$ref" && member.is<std::string>()) {
                 if (const auto *target = ResolveLocalRef(root, member.get<std::string>())) {
                     walk(*target);
