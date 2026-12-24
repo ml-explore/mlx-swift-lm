@@ -230,7 +230,8 @@ class AttentionBlock: Module {
                 originalMaxPositionEmbeddings: ropeScaling["original_max_position_embeddings"]?
                     .asInt() ?? 4096,
                 betaFast: ropeScaling["beta_fast"]?.asFloat() ?? 32.0,
-                betaSlow: ropeScaling["beta_slow"]?.asFloat() ?? 1.0
+                betaSlow: ropeScaling["beta_slow"]?.asFloat() ?? 1.0,
+                truncate: ropeScaling["truncate"] != .bool(false)
             )
         } else {
             self.rope = YarnRoPE(
