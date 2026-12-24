@@ -57,9 +57,9 @@ package struct KVCachePlan: Sendable, Equatable {
             return
         }
 
-        if applyKVCacheConfigurationFast(
-            cache: &storage.cache, configuration: configuration)
-        {
+        if storage.convert({
+            applyKVCacheConfigurationFast(cache: &$0, configuration: configuration)
+        }) {
             storage.isApplicationTerminal = true
         }
     }
@@ -84,8 +84,9 @@ package struct KVCachePlan: Sendable, Equatable {
             return nil
         }
 
-        let application = try applyKVCacheConfigurationValidated(
-            cache: &storage.cache, configuration: configuration)
+        let application = try storage.convert {
+            try applyKVCacheConfigurationValidated(cache: &$0, configuration: configuration)
+        }
         if application.isTerminal {
             storage.isApplicationTerminal = true
         }
@@ -105,6 +106,36 @@ package struct KVCachePlan: Sendable, Equatable {
                 layers: report.layers,
                 processedTokenCount: storage.processedTokenCount)
         }
+    }
+}
+
+extension KVCacheStorage {
+    /// Runs a conversion on a copy of the entries and keeps the copy only if a leaf changed.
+    ///
+    /// Passing `cache` itself as `inout` runs its observer after every call, even when nothing
+    /// converted, and that drops the record ``rewindLastRound(_:)`` needs after a commit.
+    fileprivate func convert<Result>(
+        _ body: (inout [KVCache]) throws -> Result
+    ) rethrows -> Result {
+        func identities(_ cache: [KVCache]) -> [ObjectIdentifier] {
+            var identities = [ObjectIdentifier]()
+            identities.reserveCapacity(cache.count)
+            func append(_ entry: KVCache) {
+                identities.append(ObjectIdentifier(entry as AnyObject))
+                if let list = entry as? CacheList {
+                    list.children.forEach(append)
+                }
+            }
+            cache.forEach(append)
+            return identities
+        }
+        var converted = cache
+        let before = identities(converted)
+        let result = try body(&converted)
+        if identities(converted) != before {
+            cache = converted
+        }
+        return result
     }
 }
 

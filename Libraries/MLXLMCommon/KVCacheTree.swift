@@ -100,6 +100,11 @@ struct KVCacheLeaf {
                 .varianceNormalized where simple is DirectAttentionKVCache:
                 return false
             case .turboQuant(let turbo):
+                if !protectedPaths.contains(path), state.count >= 2,
+                    state[0].dim(3) != state[1].dim(3)
+                {
+                    return false
+                }
                 guard protectedPaths.contains(path) || turbo.keyPrecision == .affineEightBit
                 else { return true }
                 guard state.count >= 2 else { return true }
