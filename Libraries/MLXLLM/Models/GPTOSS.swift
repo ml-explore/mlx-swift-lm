@@ -63,9 +63,9 @@ public struct GPTOSSConfiguration: Codable, Sendable {
         self.attentionHeads = try container.decode(Int.self, forKey: .attentionHeads)
         self.kvHeads = try container.decode(Int.self, forKey: .kvHeads)
         self.slidingWindow = try container.decode(Int.self, forKey: .slidingWindow)
-        self.ropeTheta = try container.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 150000
-        self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: .ropeScaling)
+        let rope = try RopeSettings(from: decoder)
+        self.ropeTheta = rope.theta ?? 150000
+        self.ropeScaling = rope.scaling
         self.layerTypes = try container.decodeIfPresent([String].self, forKey: .layerTypes)
     }
 }

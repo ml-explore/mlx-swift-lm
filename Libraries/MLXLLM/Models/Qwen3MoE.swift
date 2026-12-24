@@ -378,14 +378,14 @@ public struct Qwen3MoEConfiguration: Codable, Sendable {
         self.vocabularySize = try container.decode(Int.self, forKey: .vocabularySize)
         self.kvHeads = try container.decode(Int.self, forKey: .kvHeads)
         self.headDim = try container.decode(Int.self, forKey: .headDim)
-        self.ropeTheta = try container.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 1_000_000
+        let rope = try RopeSettings(from: decoder)
+        self.ropeTheta = rope.theta ?? 1_000_000
         self.tieWordEmbeddings =
             try container.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         self.maxPositionEmbeddings =
             try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 32768
         self.normTopkProb = try container.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? false
-        self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: .ropeScaling)
+        self.ropeScaling = rope.scaling
     }
 }
 

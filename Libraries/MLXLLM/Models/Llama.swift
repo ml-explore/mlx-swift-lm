@@ -336,15 +336,15 @@ public struct LlamaConfiguration: Codable, Sendable {
         kvHeads = try container.decodeIfPresent(Int.self, forKey: .kvHeads) ?? attentionHeads
         maxPositionEmbeddings = try container.decodeIfPresent(
             Int.self, forKey: .maxPositionEmbeddings)
-        if let ropeTheta = try container.decodeIfPresent(Float.self, forKey: .ropeTheta) {
+        let rope = try RopeSettings(from: decoder)
+        if let ropeTheta = rope.theta {
             self.ropeTheta = ropeTheta
         }
         if let ropeTraditional = try container.decodeIfPresent(Bool.self, forKey: .ropeTraditional)
         {
             self.ropeTraditional = ropeTraditional
         }
-        ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: .ropeScaling)
+        ropeScaling = rope.scaling
         if let tieWordEmbeddings = try container.decodeIfPresent(
             Bool.self, forKey: .tieWordEmbeddings)
         {

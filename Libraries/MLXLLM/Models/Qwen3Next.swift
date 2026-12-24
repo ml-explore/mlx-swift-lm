@@ -936,9 +936,9 @@ public struct Qwen3NextConfiguration: Codable, Sendable {
         self.rmsNormEps = try container.decode(Float.self, forKey: .rmsNormEps)
         self.vocabularySize = try container.decode(Int.self, forKey: .vocabularySize)
         self.kvHeads = try container.decode(Int.self, forKey: .kvHeads)
-        self.ropeTheta = try container.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 1_000_000
-        self.partialRotaryFactor =
-            try container.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? 1.0
+        let rope = try RopeSettings(from: decoder)
+        self.ropeTheta = rope.theta ?? 1_000_000
+        self.partialRotaryFactor = rope.partialRotaryFactor ?? 1.0
         self.maxPositionEmbeddings =
             try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 32768
         self.normTopkProb = try container.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? false
@@ -947,8 +947,7 @@ public struct Qwen3NextConfiguration: Codable, Sendable {
         self.attentionBias =
             try container.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
         self.headDim = try container.decodeIfPresent(Int.self, forKey: .headDim)
-        self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: .ropeScaling)
+        self.ropeScaling = rope.scaling
         self.fullAttentionInterval =
             try container.decodeIfPresent(Int.self, forKey: .fullAttentionInterval) ?? 4
     }
