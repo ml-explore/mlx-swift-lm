@@ -763,9 +763,15 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
     }
 
     func testTemplateThatSkipsEmptyResultsPrefillsTheSameTokens() async throws {
+        // The same model, greedy: a sampled token that matches the next rendered token
+        // extends the reused prefix by one, so two sampled runs can differ.
+        let model = Self.makeModel()
+        let greedy = GenerateParameters(maxTokens: 48, temperature: 0)
         let plain = try await prefillRomeThenAnswer(
             Self.makeContext(
-                tokenizer: FixedTemplateTokenizer(), messageGenerator: DefaultMessageGenerator()))
+                tokenizer: FixedTemplateTokenizer(), messageGenerator: DefaultMessageGenerator(),
+                model: model),
+            parameters: greedy)
         let skipping = try await prefillRomeThenAnswer(
             Self.makeContext(
                 tokenizer: FixedTemplateTokenizer { messages in
@@ -773,7 +779,8 @@ public class ChatSessionToolRoundTripTests: XCTestCase {
                         $0["role"] as? String != "tool"
                             || ($0["content"] as? String)?.isEmpty == false
                     }
-                }, messageGenerator: DefaultMessageGenerator()))
+                }, messageGenerator: DefaultMessageGenerator(), model: model),
+            parameters: greedy)
         XCTAssertEqual(skipping.prefilled, plain.prefilled)
         XCTAssertEqual(skipping.info.cachedPromptTokenCount, plain.info.cachedPromptTokenCount)
     }

@@ -79,9 +79,15 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// taps recorded in their checkpoint configuration.
     var targetLayerIds: [Int]? { get }
 
+    /// The number of recent prompt positions the drafter attends, or `nil` for all.
+    /// A positive limit applies to both cold prefill and warm continuation.
+    /// Token IDs still cover the whole input so the drafter can recover absolute positions.
+    var targetContextLength: Int? { get }
+
     /// K-step drafting from a constant position.
     ///
-    /// Returns the proposed tokens as a `[B, blockSize - 1]` MLXArray. The
+    /// Returns the proposed tokens as a `[B, n]` MLXArray, `1 <= n <= blockSize - 1`: a
+    /// drafter may stop early when its later tokens are unlikely to be accepted. The
     /// drafter holds no transient round-state on the model instance — every
     /// per-round input is threaded as a method argument.
     ///
@@ -103,10 +109,9 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     ///     Passed as a Swift `Int` rather than an `MLXArray` to avoid the
     ///     `.item()` round-trip that would otherwise stall the GPU per
     ///     speculation round.
-    ///   - blockSize: Total tokens in the round (the drafter returns
-    ///     `blockSize - 1`; the bonus token is implicit).
+    ///   - blockSize: Maximum tokens in the round, including the implicit bonus token.
     ///   - sampler: `LogitSampler` to apply to each step's logits.
-    /// - Returns: `[B, blockSize - 1]` token array.
+    /// - Returns: `[B, n]` token array, `1 <= n <= blockSize - 1`.
     func draftBlock(
         target: any LanguageModel,
         lastToken: MLXArray,
@@ -124,11 +129,16 @@ extension MTPDrafterModel {
         (try? validateCompatibility(with: target)) != nil
     }
 
+    func supportsSampling(_ parameters: GenerateParameters) -> Bool {
+        !requiresGreedySampling || parameters.temperature == 0
+    }
+
     public var maximumBlockSize: Int? { nil }
     public var requiresSharedTargetKV: Bool { true }
     public var requiresPromptPrefill: Bool { false }
     public var requiresGreedySampling: Bool { false }
     public var targetLayerIds: [Int]? { nil }
+    public var targetContextLength: Int? { nil }
 }
 
 /// A drafter that ``MTPDrafterTypeRegistry`` creates from `config.json`.
@@ -148,6 +158,11 @@ public protocol MTPDrafterArchitecture: MTPDrafterModel {
     /// checkpoint of its model types.
     static var architecture: String? { get }
 
+    /// Whether the checkpoint with `configuration` is this drafter's. The default
+    /// reads ``architecture``. Override it when other drafters declare the same
+    /// architecture.
+    static func reads(_ configuration: Data) -> Bool
+
     /// Creates the drafter from the `config.json` of a `modelType` checkpoint.
     init(modelType: String, configuration: Data) throws
 }
@@ -157,8 +172,7 @@ extension MTPDrafterArchitecture {
 
     public static var architecture: String? { nil }
 
-    /// Whether the checkpoint with `configuration` is this drafter's.
-    static func reads(_ configuration: Data) -> Bool {
+    public static func reads(_ configuration: Data) -> Bool {
         guard let architecture else { return true }
         let checkpoint = try? JSONDecoder.json5().decode(
             CheckpointArchitectures.self, from: configuration)
@@ -242,6 +256,7 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState
 
     /// Prefill drafter-owned state from the target's prompt hidden states.
+    /// With a `targetContextLength`, `targetHidden` covers only the trailing window.
     func prepareDrafterState(
         target: any LanguageModel,
         promptTokens: MLXArray,
@@ -308,9 +323,9 @@ public protocol ResumableMTPDrafterModel: StatefulMTPDrafterModel {
     /// speculative round.
     ///
     /// `targetBoundaryHidden` is the hidden state of the final token already
-    /// represented by the warm target cache. `suffixTargetHidden` contains one
-    /// row per newly evaluated suffix token, and `firstBonus` is the token
-    /// sampled after that suffix.
+    /// represented by the warm target cache. `suffixTargetHidden` covers the new
+    /// suffix up to the trailing `targetContextLength` window. `firstBonus` is
+    /// the token sampled after that suffix.
     func resumeDrafterState(
         target: any LanguageModel,
         suffixTokens: MLXArray,
@@ -490,6 +505,11 @@ public let mtpEmitFlagKey = LMOutput.Key<Bool>("mtp.emitDrafterState")
 /// This is used by DFlash/DSpark-style drafters. An absent value preserves
 /// the target's ordinary MTP hidden-state behavior.
 public let mtpTargetLayerIdsKey = LMOutput.Key<[Int]>("mtp.targetLayerIds")
+
+/// The drafter's ``MTPDrafterModel/targetContextLength``, set with ``mtpTargetLayerIdsKey``.
+///
+/// A target that emits prompt hidden states may emit only the last this-many positions.
+public let mtpTargetContextLengthKey = LMOutput.Key<Int>("mtp.targetContextLength")
 
 /// Requests a recurrent-cache checkpoint after this many verification input
 /// tokens. Hybrid Qwen models use `1` for MTP-1 so a rejected draft restores
