@@ -2,7 +2,6 @@
 
 import CoreImage
 import Foundation
-import HuggingFace
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -16,7 +15,6 @@ import FoundationModels
 @testable import MLXFoundationModels
 #endif
 
-private let templateDownloader: any Downloader = #hubDownloader()
 private let templateTokenizerLoader: any TokenizerLoader = #huggingFaceTokenizerLoader()
 
 struct LabeledPromptFamily: Sendable, CustomStringConvertible {
@@ -90,7 +88,7 @@ extension ModelLoadingSuite.AttachmentLabelTemplateIntegrationTests {
     private func tokenizer(for family: LabeledPromptFamily) async throws -> any MLXLMCommon
         .Tokenizer
     {
-        let directory = try await templateDownloader.download(
+        let directory = try await testHubDownloader.download(
             id: family.modelID,
             revision: family.revision,
             matching: ["*.json", "*.jinja"],
@@ -174,7 +172,7 @@ extension ModelLoadingSuite.AttachmentLabelTemplateIntegrationTests {
     /// The label `IMG` renders as `[IMG]`, and `Mistral3VLMProcessor` splits the decoded
     /// prompt on that text.
     @Test func mistral3LabelDoesNotAddAnImageBlock() async throws {
-        let directory = try await templateDownloader.download(
+        let directory = try await testHubDownloader.download(
             id: "mlx-community/Ministral-3-3B-Instruct-2512-4bit",
             revision: "a962dcb09eee4169c890e544c9eb938f1113fdee",
             matching: ["*.json", "*.jinja"],
