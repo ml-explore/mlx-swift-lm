@@ -1063,6 +1063,8 @@ public enum DecisionIntegrationTests {
         id: "LiquidAI/d1-3B", revision: "051bcc464b01b9f92942b364d9586b0ef5912432")
     private static let d1OmniConfiguration = ModelConfiguration(
         id: "LiquidAI/d1-omni-600M", revision: "02b55d7076f15129e59ab3f94783f32c4b088674")
+    private static let glideConfiguration = ModelConfiguration(
+        id: "fastino/GLiDE-0.4B", revision: "16fb9d63cc34d1b4b5a1fb7cbf2d9d4a3dd5ad71")
 
     private static let ticket: DecisionState = "I was charged twice, please refund one."
     private static let urgency = DecisionQuestion.score(
@@ -1204,6 +1206,59 @@ public enum DecisionIntegrationTests {
         try checkAnswers(
             speech, label: "d1-omni audio", tolerance: 1e-4, inputTokens: 155,
             expected: ["speaking": [0.991_984_426_975_250_2]])
+    }
+
+    /// GLiDE-0.4B answers its model card's example like Fastino's own code, from the state
+    /// through the prompt and the encoder tokenizer to the probabilities.
+    ///
+    /// The reference is Fastino's `glide` package (`Glide.decide`) in float32, which scores the
+    /// three questions in one left-padded batch as this port does. The tolerance covers the
+    /// bfloat16 checkpoint.
+    public static func glide(
+        downloader: any Downloader,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let decider = try await DecisionModelFactory.shared.loadContainer(
+            from: downloader, using: tokenizerLoader, configuration: glideConfiguration,
+            progressHandler: logProgress(glideConfiguration.name))
+        try check(decider.capabilities.media.isEmpty, "GLiDE must read text only")
+
+        let response = try await decider.predict(
+            state: .json([
+                "ticket":
+                    "I was charged twice for order #4821 and the second charge is still pending.",
+                "customer_tier": "gold",
+            ]),
+            questions: [
+                "intent": .choice(
+                    "What does the customer want?",
+                    options: [
+                        DecisionOption("refund", description: "Get money back"),
+                        DecisionOption("cancel", description: "Cancel the order"),
+                        DecisionOption("track", description: "Track a delivery"),
+                        DecisionOption("other", description: "Something else"),
+                    ]),
+                "urgent": .bool("Should this ticket be escalated today?"),
+                "priority": .score(
+                    "What support priority should this ticket get?",
+                    levels: [
+                        "low: no impact on the customer",
+                        "medium: the customer is inconvenienced",
+                        "high: the customer has lost money or cannot use the service",
+                    ]),
+            ])
+        try checkAnswers(
+            response, label: "GLiDE-0.4B", tolerance: 0.02, inputTokens: 395,
+            expected: [
+                "intent": [
+                    0.783_705_100_531_342_8, 0.088_545_197_871_646_68, 0.043_436_260_133_653_48,
+                    0.084_313_441_463_357_13,
+                ],
+                "urgent": [0.592_038_817_056_948_9],
+                "priority": [
+                    0.032_587_678_847_928_556, 0.315_387_820_766_466_93, 0.652_024_500_385_604_4,
+                ],
+            ])
     }
 
     /// Check each answer's probabilities, P(true) for a bool, and that the most probable
