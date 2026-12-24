@@ -140,6 +140,33 @@ struct HarmonyFrameParserTests {
 
 // MARK: - Helpers
 
+/// Opt-in, since it compares timings:
+///   HARMONY_PARSER_BENCH=1 xcodebuild test -scheme mlx-swift-lm-Package \
+///     -destination 'platform=macOS' \
+///     -only-testing:MLXLMTests/HarmonyPayloadCostTests
+struct HarmonyPayloadCostTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["HARMONY_PARSER_BENCH"] == "1"))
+    func payloadTokensCostTheSameAtAnyFrameLength() throws {
+        let pieces = ["analysis", "x"] + harmonyControlTokens
+        let tokenizer = DeterministicTokenizer(tokens: pieces)
+        let x = try #require(tokenizer.convertTokenToId("x"))
+        func seconds(_ count: Int) throws -> Double {
+            var parser = try #require(HarmonyFrameParser(tokenizer: tokenizer))
+            for piece in ["<|channel|>", "analysis", "<|message|>"] {
+                _ = parser.push(try #require(tokenizer.convertTokenToId(piece)))
+            }
+            let start = Date()
+            for _ in 0 ..< count { _ = parser.push(x) }
+            return Date().timeIntervalSince(start)
+        }
+        _ = try seconds(1_000)
+        let short = try seconds(20_000)
+        let long = try seconds(80_000)
+        print("Harmony payload: 20k tokens \(short) s, 80k tokens \(long) s")
+        #expect(long / short < 8)
+    }
+}
+
 private func collectFrames(_ pieces: [String]) throws -> [HarmonyFrame] {
     let tokenizer = DeterministicTokenizer(tokens: pieces + harmonyControlTokens)
     var parser = try #require(HarmonyFrameParser(tokenizer: tokenizer))

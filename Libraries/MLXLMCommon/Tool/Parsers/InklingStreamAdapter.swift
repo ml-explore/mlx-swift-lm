@@ -146,6 +146,8 @@ private struct InklingFrameParser {
                     "Inkling \(description(of: kind)) frame was interrupted by <|message_model|>")
             }
             if kind == .toolJSON || kind == .toolText {
+                // The state still holds the payload; release it so the append does not copy.
+                state = .finished
                 tokens.append(token)
             }
             state = .payload(kind: kind, name: name, tokens: tokens)
