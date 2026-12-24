@@ -79,6 +79,8 @@ public struct LoRAConfiguration: Sendable, Codable {
         }
     }
 
+    /// How many of the model's last layers to adapt. Zero or less adapts every layer, as the
+    /// `num_layers` of -1 in mlx-lm adapters does.
     public let numLayers: Int
     public let fineTuneType: FineTuneType
     public let loraParameters: LoRAParameters
@@ -92,6 +94,8 @@ public struct LoRAConfiguration: Sendable, Codable {
         self.fineTuneType = fineTuneType
         self.loraParameters = loraParameters
     }
+
+    fileprivate var layerLimit: Int { numLayers > 0 ? numLayers : .max }
 
     enum CodingKeys: String, CodingKey {
         case numLayers = "num_layers"
@@ -145,7 +149,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
+        let layers = lora.loraLayers.suffix(configuration.layerLimit)
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
@@ -197,12 +201,12 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             throw ModelAdapterError.incompatibleModelType
         }
 
-        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
+        let layers = lora.loraLayers.suffix(configuration.layerLimit)
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         let adapters = try adapterReplacements(
             in: layers, keys: keys, configuration: configuration)
         let loadable = adapterParameters(
-            parameters, excluding: lora.loraLayers.dropLast(max(configuration.numLayers, 0)),
+            parameters, excluding: lora.loraLayers.dropLast(configuration.layerLimit),
             of: model)
         let replaced = originals(of: adapters)
         apply(adapters, to: model)
@@ -243,7 +247,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         }
 
         try load(into: model)
-        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
+        let layers = lora.loraLayers.suffix(configuration.layerLimit)
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.fused() },
@@ -261,7 +265,7 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             return  // Don't throw an error because nothing was likely applied before
         }
 
-        let layers = lora.loraLayers.suffix(max(configuration.numLayers, 0))
+        let layers = lora.loraLayers.suffix(configuration.layerLimit)
         let keys = configuration.loraParameters.keys ?? lora.loraDefaultKeys
         apply(
             replacements(in: layers, keys: keys) { (_, lora: LoRALayer) in lora.reverted() },

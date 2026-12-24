@@ -256,17 +256,48 @@ struct PEFTAdapterTests {
         }
     }
 
-    @Test
-    func aNegativeLayerLimitAdaptsNothing() throws {
+    @Test(arguments: [0, -1])
+    func aLayerLimitOfZeroOrLessAdaptsEveryLayer(numLayers: Int) throws {
         let directory = try adapterDirectory(config: config(), layers: [0, 1])
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = TwoLayerModel()
 
-        let adapter = try LoRAContainer.fromPEFT(directory: directory, numLayers: -1)
+        let adapter = try LoRAContainer.fromPEFT(directory: directory, numLayers: numLayers)
         try adapter.load(into: model)
 
-        #expect(!(model.model.layers[0].qProj is LoRALinear))
-        #expect(!(model.model.layers[1].qProj is LoRALinear))
+        #expect(model.model.layers.allSatisfy { $0.qProj is LoRALinear })
+        adapter.unload(from: model)
+        #expect(!model.model.layers.contains { $0.qProj is LoRALinear })
+    }
+
+    /// mlx-lm writes `"num_layers": -1` when every layer was trained.
+    @Test
+    func anMLXAdapterForAllLayersIsLoaded() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let json = """
+            {"fine_tune_type": "lora", "num_layers": -1,
+             "lora_parameters": {"rank": 4, "scale": 2.0, "dropout": 0.0}}
+            """
+        try Data(json.utf8).write(to: directory.appending(component: "adapter_config.json"))
+        var arrays: [String: MLXArray] = [:]
+        for layer in 0 ..< 2 {
+            arrays["model.layers.\(layer).q_proj.lora_a"] = MLXArray.ones([Self.width, 4])
+            arrays["model.layers.\(layer).q_proj.lora_b"] = MLXArray.ones([4, Self.width])
+        }
+        try save(arrays: arrays, url: directory.appending(component: "adapters.safetensors"))
+        let model = TwoLayerModel()
+
+        try LoRAContainer.from(directory: directory).load(into: model)
+
+        for layer in model.model.layers {
+            let adapted = try #require(layer.qProj as? LoRALinear)
+            let loraB = try #require(
+                adapted.parameters().flattened().first { $0.0 == "lora_b" }?.1)
+            #expect(arrayEqual(loraB, MLXArray.ones([4, Self.width])).item(Bool.self))
+        }
     }
 
     @Test

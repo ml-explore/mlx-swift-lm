@@ -132,7 +132,8 @@ extension LoRAContainer {
     ///   - numLayers: Apply the adapter to at most the last `numLayers`
     ///     entries of the model's `loraLayers`. Defaults to a large value so
     ///     the suffix slice covers every layer; pass a smaller value to
-    ///     restrict adapters to only the upper N transformer blocks.
+    ///     restrict adapters to only the upper N transformer blocks. Zero or
+    ///     less also covers every layer.
     /// - Returns: A ``LoRAContainer`` ready to be loaded into any
     ///   ``LoRAModel``-conforming model.
     /// - Throws: ``ModelAdapterError/unsupportedAdapterType(_:)`` if the
@@ -198,7 +199,7 @@ extension LoRAContainer {
             raw, targetModules: peft.targetModules, rank: peft.r)
 
         let configuration = LoRAConfiguration(
-            numLayers: max(numLayers, 0),
+            numLayers: numLayers,
             fineTuneType: .lora,
             loraParameters: LoRAConfiguration.LoRAParameters(
                 rank: peft.r, scale: peft.scale, dropout: peft.loraDropout, keys: keys))
