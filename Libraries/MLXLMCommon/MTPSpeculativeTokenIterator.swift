@@ -110,6 +110,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     let logProbabilityTopK: Int?
     let logProbabilitySource: LogProbabilitySource
 
+    /// Whether reported log probabilities read the logits before the processor.
+    private var reportsModelLogits: Bool {
+        logProbabilityTopK != nil && logProbabilitySource == .model
+    }
+
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
@@ -415,7 +420,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             let modelLogits = result.logits[0..., -1, 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let logits =
+                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -449,7 +456,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // or may not carry drafter state depending on whether the model
             // override threads it.
             let modelLogits = prefillResult.logits[0..., -1, 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let logits =
+                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -488,7 +497,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
                 let newModelLogits = primed.logits[0..., -1, 0...]
-                let newLogits = processor?.process(logits: newModelLogits) ?? newModelLogits
+                let newLogits =
+                    processor?.process(logits: newModelLogits, keepingInput: reportsModelLogits)
+                    ?? newModelLogits
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -756,7 +767,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             if replay, let processor {
                 logits = processDrafts(modelLogits, drafts: drafts, processor: processor)
             } else {
-                logits = processor?.process(logits: modelLogits) ?? modelLogits
+                logits =
+                    processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                    ?? modelLogits
             }
             let result = batchedGreedyMTPVerification(
                 logits: logits, draftTokens: drafts)
@@ -919,7 +932,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         // A stateless processor lets every row be decided with one readback.
         if processor == nil || processor is SuppressTokensProcessor {
-            let logits = processor?.process(logits: rows) ?? rows
+            let logits =
+                processor?.process(logits: rows, keepingInput: reportsModelLogits) ?? rows
             let target = distribution.logProbabilities(logits: logits)
             let decisions = speculativeSamplingDecisions(
                 target: target[..<numDraft], proposal: proposal, drafts: drafts,
@@ -1030,7 +1044,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             mainState = nil
         }
         let modelLogits = result.logits[0..., -1, 0...]
-        let logits = processor?.process(logits: modelLogits) ?? modelLogits
+        let logits =
+            processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+            ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         var settled = [token]

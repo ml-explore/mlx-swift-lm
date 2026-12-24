@@ -35,6 +35,12 @@ full reference, with the precision notes.
 | `LiquidAI/d1-omni-600M` (float32) | text, JSON, images or audio | 2.3 GB |
 | `LiquidAI/d1-omni-600M-MLX-8bit` | text, JSON, images or audio | 0.7 GB |
 | `fastino/GLiDE-0.4B` (bfloat16) | text, JSON | 0.79 GB |
+| `fastino/GLiNER2.5-multi-Decide` (float32) | text, JSON | 1.1 GB |
+
+GLiNER uses the question name as the task and appends the instructions and option
+descriptions. It scores all questions together, so they can influence one another.
+The batch budget cannot split this sequence. The tokenizer must support Unigram and
+added tokens.
 
 - On an iPhone, use `LiquidAI/d1-3B-MLX-4bit`: the bfloat16 d1-3B does not fit in an app's
   memory. d1-omni-600M runs in float32 or 8-bit.
@@ -94,7 +100,7 @@ if case .choice(let team) = response["team"]?.value {
 
 - Answers keep the order of the `questions:` literal. Names must be unique.
 - Choice needs at least 2 options with unique, non-empty labels. Score takes 2 to 10 levels
-  for d1, 2 to 255 for GLiDE, or up to 256 on OneJev, lowest first.
+  for d1, 2 to 255 for GLiDE, up to 256 for OneJev, or at least 2 for GLiNER, lowest first.
 - To build questions at run time, pass `DecisionRequest(state:questions:images:audio:)` with an
   array of `DecisionRequest.NamedQuestion` to `predict(_:options:)`.
 
