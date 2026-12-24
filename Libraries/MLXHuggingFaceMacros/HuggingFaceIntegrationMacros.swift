@@ -46,7 +46,15 @@ public struct DownloaderMacro: ExpressionMacro {
                         guard let repoID = HuggingFace.Repo.ID(rawValue: id) else {
                             throw HuggingFaceDownloaderError.invalidRepositoryID(id)
                         }
-                        let revision = revision ?? "main"
+                        var revision = revision ?? "main"
+                        // A branch asks the Hub for its files on every call. The commit it
+                        // was cached at does not, once its file list is cached too.
+                        if !useLatest,
+                            let commit = upstream.cache?.resolveRevision(
+                                repo: repoID, kind: .model, ref: revision)
+                        {
+                            revision = commit
+                        }
 
                         return try await upstream.downloadSnapshot(
                             of: repoID,
