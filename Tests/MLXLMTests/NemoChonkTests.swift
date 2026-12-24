@@ -146,6 +146,7 @@ struct NemoChonkTests {
             layer.apply { $0.asType(dtype) }
             let reference = MambaCache()
             let decode = MambaCache()
+            var usedKernel = false
             for step in 1 ... 6 {
                 let x = MLXRandom.normal([1, 1, args.hiddenSize], key: MLXRandom.key(UInt64(step)))
                     .asType(dtype)
@@ -158,6 +159,8 @@ struct NemoChonkTests {
                 #expect(arrayEqual(history, previous).item(Bool.self))
                 let state = try #require(decode[1])
                 let expectedState = try #require(reference[1])
+                // The general path repeats itself exactly, so any difference comes from the kernel.
+                usedKernel = usedKernel || !arrayEqual(state, expectedState).item(Bool.self)
                 let tolerance: Float = dtype == .float32 ? 1e-4 : 0.025
                 for (a, b) in [(actual, expected), (state, expectedState)] {
                     let diff = a.asType(.float32) - b.asType(.float32)
@@ -165,6 +168,9 @@ struct NemoChonkTests {
                     #expect(rel.item(Float.self) < tolerance, "\(dtype), step \(step)")
                 }
             }
+            #expect(
+                usedKernel || Device.defaultDevice().deviceType != .gpu,
+                "\(dtype) took the general path")
         }
     }
 

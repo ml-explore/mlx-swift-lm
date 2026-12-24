@@ -327,7 +327,7 @@ final class NemoGDP: Module {
             dtBias.dtype == input.dtype || dtBias.dtype == .float32, betaInput.dtype == input.dtype,
             state.dtype == .float32,
             state.shape == [1, h, dv, dk], input.shape == [1, t + 3, h * (dk + r * (dk + dv))],
-            input.dtype == .float32 || input.dtype == .float16
+            input.dtype == .float32 || input.dtype == .float16 || input.dtype == .bfloat16
         {
             let (y, next) = nemoDeltaDecode(
                 input: input, conv: conv1d.weight, gate: gate, decay: decayInput,
