@@ -21,8 +21,9 @@ struct DistilBertTests {
     }
 
     /// Hugging Face DistilBERT checkpoints have no pooler, and loading checks every key.
-    @Test
-    func distilBertLoadsACheckpointWithoutAPooler() async throws {
+    /// `distilbert-base-uncased` also ships its masked-language head.
+    @Test(arguments: [false, true])
+    func distilBertLoadsACheckpointWithoutAPooler(withLanguageHead: Bool) async throws {
         let json = """
             {"model_type": "distilbert", "dim": 8, "n_heads": 2, "hidden_dim": 16,
              "n_layers": 1, "vocab_size": 20, "max_position_embeddings": 12}
@@ -48,6 +49,13 @@ struct DistilBertTests {
         weights[layer + "ffn.lin1.bias"] = MLXArray.zeros([16])
         weights[layer + "ffn.lin2.weight"] = MLXArray.zeros([8, 16])
         weights[layer + "ffn.lin2.bias"] = MLXArray.zeros([8])
+        if withLanguageHead {
+            weights["vocab_transform.weight"] = MLXArray.zeros([8, 8])
+            weights["vocab_transform.bias"] = MLXArray.zeros([8])
+            weights["vocab_layer_norm.weight"] = MLXArray.ones([8])
+            weights["vocab_layer_norm.bias"] = MLXArray.zeros([8])
+            weights["vocab_projector.bias"] = MLXArray.zeros([20])
+        }
 
         try model.update(
             parameters: ModuleParameters.unflattened(try model.sanitize(weights: weights)),

@@ -688,8 +688,9 @@ public class DistilBertModel: BertModel {
 
             result[key] = item.value
         }.filter { key, _ in
-            // We ignore position_ids because they are generated dynamically in MLX
-            key != "embeddings.position_ids"
+            // We ignore position_ids because they are generated dynamically in MLX, and the
+            // language modeling head when the model is built without one.
+            key != "embeddings.position_ids" && (lmHead != nil || !key.hasPrefix("lm_head."))
         }
     }
 }
