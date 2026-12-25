@@ -831,7 +831,7 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
             }
         }
 
-        return newWeights
+        return visionTower.sanitize(weights: newWeights)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
