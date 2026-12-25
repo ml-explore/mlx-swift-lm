@@ -221,10 +221,25 @@ public class BaichuanM1ModelInner: Module {
     ) -> MLXArray {
         var x = embedTokens(inputs)
 
-        let mask = mask ?? createAttentionMask(h: x, cache: cache?.first)
+        // Full and sliding layers keep a different number of keys, so each kind has its own mask.
+        let slidingLayers = Set(args.slidingWindowLayers)
+        func attentionCache(sliding: Bool) -> KVCache? {
+            let index = layers.indices.first { slidingLayers.contains($0) == sliding }
+            return index.flatMap { (cache?[$0] as? CacheList)?[1] }
+        }
+        let fullMask =
+            mask ?? createAttentionMask(h: x, cache: attentionCache(sliding: false))
+        let slidingCache = attentionCache(sliding: true)
+        // `maxKVSize` can make the cache shorter than the window.
+        let window = min(args.slidingWindow, slidingCache?.maxSize ?? args.slidingWindow)
+        let slidingMask =
+            mask
+            ?? createAttentionMask(
+                h: x, cache: slidingCache, windowSize: window)
 
         for (i, layer) in layers.enumerated() {
-            x = layer(x, mask: mask, cache: cache?[i])
+            x = layer(
+                x, mask: slidingLayers.contains(i) ? slidingMask : fullMask, cache: cache?[i])
         }
 
         return norm(x)
