@@ -258,4 +258,24 @@ struct JSONSchemaConformanceTests {
             #expect(try constraint.computeMask().mask[8] & 1 == 1)
         }
     }
+
+    /// A repeat over 128 is a counter. Its mask replayed most of the vocabulary for every token,
+    /// about a thousand times the work of a repeat below that.
+    @Test func largeRepeatInAPatternKeepsTheMaskFast() throws {
+        let letters = "abcdefghijklmnopqrstuvwxyz".map(String.init)
+        let words = letters.flatMap { a in
+            letters.flatMap { b in letters.map { c in a + b + c } }
+        }
+        let tokenizer = try makeTokenizer(extraTokens: words)
+        func fillTime(bound: Int) throws -> Duration {
+            let schema = #"{"type":"string","pattern":"^.{1,\#(bound)}$"}"#
+            let constraint = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: schema)
+            _ = try constraint.commitToken(Int32(UInt8(ascii: "\"")))
+            _ = try constraint.commitToken(Int32(UInt8(ascii: "a")))
+            return try (0 ..< 5).map { _ in
+                try ContinuousClock().measure { _ = try constraint.computeMask() }
+            }.min()!
+        }
+        #expect(try fillTime(bound: 255) < fillTime(bound: 100) * 10)
+    }
 }
