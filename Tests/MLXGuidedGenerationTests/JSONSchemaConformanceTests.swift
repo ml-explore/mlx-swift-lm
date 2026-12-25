@@ -278,4 +278,14 @@ struct JSONSchemaConformanceTests {
         }
         #expect(try fillTime(bound: 255) < fillTime(bound: 100) * 10)
     }
+
+    @Test func patternMatchesEscapedCharacters() throws {
+        let any = #"{"type":"string","pattern":"^.*$"}"#
+        #expect(try accepts(any, #""a \"quoted\" word""#))
+        #expect(try accepts(any, #""C:\\dir""#))
+        #expect(try !accepts(any, #""a"b""#))
+        let lines = #"{"type":"string","pattern":"^[a-z]+\\n[a-z]+$"}"#
+        #expect(try accepts(lines, #""one\ntwo""#))
+        #expect(try !accepts(lines, #""onentwo""#))
+    }
 }
