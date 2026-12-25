@@ -1,0 +1,61 @@
+Match the text of a stop token only against text the grammar spells out.
+https://github.com/mlc-ai/xgrammar/pull/1215
+
+diff --git a/cpp/earley_parser.cc b/cpp/earley_parser.cc
+index 2090deac9..45967d11a 100644
+--- a/cpp/earley_parser.cc
++++ b/cpp/earley_parser.cc
+@@ -349,6 +349,9 @@ void EarleyParser::Scan(const ParserState& state, const uint8_t ch) {
+   if (state.rule_id == -1) {
+     const auto& cur_rule = grammar_->GetGrammarExpr(state.sequence_id);
+     const auto& element_expr = grammar_->GetGrammarExpr(cur_rule[state.element_id]);
++    if (scan_literal_bytes_only_ && element_expr.type != GrammarExprType::kByteString) {
++      return;
++    }
+     // The element is a rule reference, we do not need to scan it.
+     switch (element_expr.type) {
+       case (GrammarExprType::kByteString): {
+@@ -1155,6 +1158,9 @@ void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
+     if ((!edge.IsCharRange()) || ch < edge.min || ch > edge.max) {
+       continue;
+     }
++    if (scan_literal_bytes_only_ && edge.min != edge.max) {
++      continue;
++    }
+     auto new_state = state;
+     new_state.element_id = edge.target;
+     const uint8_t flags = GetFsmStateFlags(state.rule_id, edge.target);
+diff --git a/cpp/earley_parser.h b/cpp/earley_parser.h
+index 1a16970a7..0e4cd2e88 100644
+--- a/cpp/earley_parser.h
++++ b/cpp/earley_parser.h
+@@ -404,6 +404,10 @@ class EarleyParser {
+    * the matcher for accepts that follow an enforcing mask computation. */
+   bool skip_expired_states_ = false;
+ 
++  /*! \brief Whether only bytes spelled out in the grammar are scanned, not character classes.
++   * Enabled by the matcher when it tries a stop token as grammar content. */
++  bool scan_literal_bytes_only_ = false;
++
+   /*! \brief Whether any rule of the grammar has a token budget. */
+   bool has_budget_rules_ = false;
+ 
+diff --git a/cpp/grammar_matcher.cc b/cpp/grammar_matcher.cc
+index 2cd016f84..a2dc130ed 100644
+--- a/cpp/grammar_matcher.cc
++++ b/cpp/grammar_matcher.cc
+@@ -841,10 +841,14 @@ bool GrammarMatcher::Impl::CanAcceptStopTokenAsTerminal(int32_t token_id) {
+   }
+   const auto& token = decoded_vocab[token_id];
+   int num_advanced = 0;
++  // The stop token's text is not part of the output, so a character class such as [^\n] must not
++  // count it as content. Only a grammar that spells the token out can consume it.
++  scan_literal_bytes_only_ = true;
+   while (num_advanced < static_cast<int>(token.size()) &&
+          Advance(static_cast<uint8_t>(token[num_advanced]))) {
+     ++num_advanced;
+   }
++  scan_literal_bytes_only_ = false;
+   if (!atomic_success && !has_char_budget_rules_ && num_advanced < static_cast<int>(token.size())) {
+     int32_t mid_token_row = FindMidTokenExcludeEdgeRow(num_advanced, token_id);
+     if (mid_token_row > 0) {

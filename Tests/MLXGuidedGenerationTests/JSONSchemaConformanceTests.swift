@@ -239,4 +239,23 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(schema, "\"\u{1F600}\""))
         #expect(try !accepts(schema, #""A""#))
     }
+
+    /// The text of the stop token could complete a character class, which ended the output early.
+    @Test func stopTokenWaitsForTheMinimumLength() throws {
+        let vocab = (0 ..< 256).map { String(format: "<0x%02X>", $0) } + ["<|im_end|>"]
+        let tokenizer = try GrammarTokenizer(
+            vocab: vocab, vocabType: .byteFallback, eosTokenId: 256)
+        let any = #"{"type":"structural_tag","format":{"type":"regex","pattern":".+"}}"#
+        let twelve = #"root ::= [^\n]{12,}"#
+        for (constraint, text) in [
+            (try GrammarConstraint(tokenizer: tokenizer, structuralTag: any), "a"),
+            (try GrammarConstraint(tokenizer: tokenizer, grammar: twelve), "twelve bytes"),
+        ] {
+            for byte in text.utf8 {
+                #expect(try constraint.computeMask().mask[8] & 1 == 0)
+                _ = try constraint.commitToken(Int32(byte))
+            }
+            #expect(try constraint.computeMask().mask[8] & 1 == 1)
+        }
+    }
 }
