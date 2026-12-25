@@ -151,8 +151,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     private var committedPendingTokenCount = 0
 
     /// Set to `true` when the iterator detects that the target can no
-    /// longer emit drafter state (typically due to KV cache quantization
-    /// converting `Gemma4SharedKVState.regular` to `.quantized`). Once set,
+    /// longer emit drafter state (typically due to KV cache compression
+    /// converting `AttentionKVState.regular` to `.quantized` or `.native`). Once set,
     /// `next()` runs single-token generation against the main model only —
     /// no further `speculateRound` calls. Sticky: never reverts to `false`.
     private var passthrough = false

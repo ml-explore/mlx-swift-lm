@@ -77,27 +77,6 @@ func gemma4MaskedScatter(
 }
 
 /// Module-internal — also consumed by `Gemma4Assistant.swift`.
-enum Gemma4SharedKVState {
-    case regular(keys: MLXArray, values: MLXArray)
-    case quantized(
-        keys: (MLXArray, MLXArray, MLXArray?),
-        values: (MLXArray, MLXArray, MLXArray?),
-        groupSize: Int,
-        bits: Int,
-        mode: QuantizationMode
-    )
-
-    var sequenceLength: Int {
-        switch self {
-        case .regular(let keys, _):
-            return keys.dim(2)
-        case .quantized(let keys, _, _, _, _):
-            return keys.0.dim(-2)
-        }
-    }
-}
-
-/// Module-internal — also consumed by `Gemma4Assistant.swift`.
 func gemma4AdjustAttentionMask(
     _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
     keyLength: Int
@@ -686,16 +665,16 @@ final class Gemma4TextAttention: Module {
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
         cache: KVCache? = nil,
-        sharedKV: Gemma4SharedKVState? = nil,
+        sharedKV: AttentionKVState? = nil,
         offset: RoPEOffset? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
+    ) -> (MLXArray, AttentionKVState?, RoPEOffset) {
         let (batch, length, _) = (x.dim(0), x.dim(1), x.dim(2))
 
         var queries = qProj(x).reshaped(batch, length, numHeads, headDim)
         queries = qNorm(queries)
 
         let currentOffset: RoPEOffset
-        let kvState: Gemma4SharedKVState?
+        let kvState: AttentionKVState?
 
         if let sharedKV {
             currentOffset = offset ?? .scalar(0)
@@ -720,22 +699,7 @@ final class Gemma4TextAttention: Module {
             keys = kNorm(keys).transposed(0, 2, 1, 3)
             values = vNorm(values).transposed(0, 2, 1, 3)
             keys = applyRotaryPosition(rope, to: keys, offset: currentOffset)
-            if let quantizedCache = cache as? QuantizedKVCacheProtocol {
-                let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
-                    keys: keys, values: values)
-                kvState = .quantized(
-                    keys: quantizedKeys,
-                    values: quantizedValues,
-                    groupSize: quantizedCache.groupSize,
-                    bits: quantizedCache.bits,
-                    mode: quantizedCache.mode
-                )
-            } else {
-                if let cache {
-                    (keys, values) = cache.update(keys: keys, values: values)
-                }
-                kvState = .regular(keys: keys, values: values)
-            }
+            kvState = .update(keys: keys, values: values, cache: cache)
         }
 
         queries = queries.transposed(0, 2, 1, 3)
@@ -746,28 +710,7 @@ final class Gemma4TextAttention: Module {
         }
         let localMask = gemma4AdjustAttentionMask(mask, keyLength: kvState.sequenceLength)
 
-        let output: MLXArray =
-            switch kvState {
-            case .regular(let keys, let values):
-                MLXFast.scaledDotProductAttention(
-                    queries: queries,
-                    keys: keys,
-                    values: values,
-                    scale: scale,
-                    mask: localMask
-                )
-            case .quantized(let keys, let values, let groupSize, let bits, let mode):
-                quantizedScaledDotProductAttention(
-                    queries: queries,
-                    quantizedKeys: keys,
-                    quantizedValues: values,
-                    scale: scale,
-                    mask: localMask,
-                    groupSize: groupSize,
-                    bits: bits,
-                    mode: mode
-                )
-            }
+        let output = kvState.attend(queries: queries, scale: scale, mask: localMask)
 
         return (
             oProj(output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)),
@@ -844,9 +787,9 @@ final class Gemma4TextDecoderLayer: Module {
         mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
         cache: KVCache? = nil,
         perLayerInput: MLXArray? = nil,
-        sharedKV: Gemma4SharedKVState? = nil,
+        sharedKV: AttentionKVState? = nil,
         offset: RoPEOffset? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
+    ) -> (MLXArray, AttentionKVState?, RoPEOffset) {
         let residual = x
         var h = inputLayerNorm(x)
         let (attentionOutput, kvState, attentionOffset) = selfAttention(
@@ -1132,7 +1075,7 @@ final class Gemma4TextBackbone: Module {
         }
 
         var h = h0
-        var intermediates = [(kv: Gemma4SharedKVState?, offset: RoPEOffset?)](
+        var intermediates = [(kv: AttentionKVState?, offset: RoPEOffset?)](
             repeating: (nil, nil), count: config.hiddenLayers)
         for (idx, layer) in layers.enumerated() {
             let sourceIdx = layerIdxToCacheIdx[idx]
@@ -1174,7 +1117,7 @@ final class Gemma4TextBackbone: Module {
         }
 
         // Walk intermediates from the last layer backward; for each unique
-        // `layer_type`, take the first `.regular` K/V encountered. Quantized
+        // `layer_type`, take the first `.regular` K/V encountered. Compressed
         // cases are skipped — the iterator treats absent `sharedKV` as a
         // signal to fall back to single-token generation (R8/R13 limitation,
         // documented).
