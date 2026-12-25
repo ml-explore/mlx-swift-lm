@@ -214,4 +214,11 @@ struct JSONSchemaConformanceTests {
         let schema = #"{"type":"array","prefixItems":[true],"items":false}"#
         #expect(try accepts(schema, "[42]"))
     }
+
+    @Test func optionalGroupInAPatternIsWholeOrAbsent() throws {
+        let schema = #"{"type":"string","pattern":"^[0-9]+\\.[0-9]+(-[a-z]+)?$"}"#
+        #expect(try accepts(schema, #""1.2""#))
+        #expect(try accepts(schema, #""1.2-rc""#))
+        #expect(try !accepts(schema, #""1.2rc""#))
+    }
 }
