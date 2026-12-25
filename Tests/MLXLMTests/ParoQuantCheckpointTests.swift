@@ -47,6 +47,30 @@ struct ParoQuantCheckpointTests {
     }
 
     @Test
+    func firstLayerCanStayInFullPrecision() async throws {
+        let directory = try makeCheckpoint(
+            prepared: false,
+            layers: [
+                "source.layers.0.weight": MLXArray.ones([32, 32]),
+                "source.layers.1.weight": MLXArray.zeros([32, 4], type: UInt32.self),
+                "source.layers.1.scales": MLXArray.ones([32, 1]),
+                "source.layers.1.biases": MLXArray.zeros([32, 1]),
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let container = try await loadParoQuantModel(
+            from: directory,
+            typeRegistry: ModelTypeRegistry(creators: [
+                "qwen3_5": { _ in CheckpointModel(layerCount: 2) }
+            ]),
+            tokenizerLoader: TestTokenizerLoader())
+        try await container.perform { context in
+            let model = try #require(context.model as? CheckpointModel)
+            #expect(!(model.layers[0] is QuantizedLinear))
+            #expect(model.layers[1] is QuantizedLinear)
+        }
+    }
+
+    @Test
     func tokenizerValidationErrorPreventsLoading() async throws {
         let directory = try makeCheckpoint(prepared: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -60,7 +84,9 @@ struct ParoQuantCheckpointTests {
         }
     }
 
-    private func makeCheckpoint(prepared: Bool, collision: Bool = false) throws -> URL {
+    private func makeCheckpoint(
+        prepared: Bool, collision: Bool = false, layers: [String: MLXArray] = [:]
+    ) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -80,6 +106,7 @@ struct ParoQuantCheckpointTests {
             "source.layer.biases": MLXArray.zeros([32, 1]),
             "mtp.layer.weight": MLXArray.zeros([32, 32]),
         ]
+        weights.merge(layers) { $1 }
         if collision {
             weights["layer.weight"] = MLXArray.zeros([32, 8], type: UInt32.self)
         }
@@ -111,14 +138,16 @@ struct ParoQuantCheckpointTests {
 
     private final class CheckpointModel: Module, LanguageModel, KVCacheDimensionProvider {
         @ModuleInfo var layer: Linear
+        @ModuleInfo var layers: [Linear]
         let kvHeads: [Int] = []
         var kvCacheStart: KVCacheStart { .deferred }
 
         private let rejectTokenizer: Bool
 
-        init(rejectTokenizer: Bool = false) {
+        init(rejectTokenizer: Bool = false, layerCount: Int = 0) {
             self.rejectTokenizer = rejectTokenizer
             _layer.wrappedValue = Linear(32, 32, bias: false)
+            _layers.wrappedValue = (0 ..< layerCount).map { _ in Linear(32, 32, bias: false) }
             super.init()
         }
 

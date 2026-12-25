@@ -497,7 +497,7 @@ public func loadWeights(
 func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
     let weights = checkpoint.weights
     if let perLayerQuantization = checkpoint.perLayerQuantization {
-        quantize(model: module) { path, _ in
+        try quantizeLayers(of: module) { path, _ in
             guard weights["\(path).scales"] != nil else { return nil }
             return perLayerQuantization.quantization(layer: path)?.asTuple
         }

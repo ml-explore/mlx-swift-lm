@@ -738,7 +738,7 @@ public func loadParoQuantModel<T: LanguageModel>(
     markPhase("patch")
 
     // 9. Quantize non-rotation layers in MLX quantized form
-    quantize(model: model) { path, module in
+    try quantizeLayers(of: model) { path, module in
         guard module is Quantizable else { return nil }
         guard isCheckpointQuantizedLayer(path: path, weights: weights) else {
             return nil
@@ -771,7 +771,7 @@ public func loadParoQuantModel<T: LanguageModel>(
     markPhase("rotState")
 
     // 11. Quantize IO embedding path from FP16 weights
-    quantize(model: model) { path, module in
+    try quantizeLayers(of: model) { path, module in
         guard isParoQuantIOLayer(path: path, module: module) else {
             return nil
         }

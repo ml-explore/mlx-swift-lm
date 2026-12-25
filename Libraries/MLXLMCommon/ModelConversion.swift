@@ -263,7 +263,7 @@ public func convert(
         componentLoading: .immediate)
 
     progressHandler(.init(stage: .quantizing))
-    let quantizationResult = quantizeForModelConversion(
+    let quantizationResult = try quantizeForModelConversion(
         model: model, options: options, decisions: quantizationDecisions)
     eval(model)
 
@@ -608,7 +608,7 @@ private func quantizeForModelConversion(
     model: BaseLanguageModel,
     options: ModelConversionOptions,
     decisions: [(String, Module, ModelConversionQuantizationDecision)]
-) -> ModelConversionQuantizationResult {
+) throws -> ModelConversionQuantizationResult {
     var layerQuantization = [String: ModelConversionQuantizationDecision]()
     let defaultQuantization = options.quantization
     var effectiveDefaultQuantization = effectiveModelConversionQuantization(defaultQuantization)
@@ -652,7 +652,7 @@ private func quantizeForModelConversion(
             return (path, result.module)
         }
 
-    model.update(modules: ModuleChildren.unflattened(updates))
+    try replaceModules(updates, in: model)
     // Quantized layers replace their float counterparts; drop traces of the
     // old tree.
     model.invalidateCompiledTraces()
