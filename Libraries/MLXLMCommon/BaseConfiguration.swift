@@ -30,6 +30,11 @@ public struct BaseConfiguration: Codable, Sendable {
             self.bits = bits
         }
 
+        package init(groupSize: Int, bits: Int, mode: QuantizationMode) {
+            self.init(groupSize: groupSize, bits: bits)
+            self._mode = mode
+        }
+
         /// The size of the quantization group.
         public let groupSize: Int
 

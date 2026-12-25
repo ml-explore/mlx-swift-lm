@@ -441,30 +441,36 @@ public class GPTOSSModelInner: Module {
     }
 }
 
-private func convertMoePackedTensors(blocks: MLXArray, scales: MLXArray) -> MLXArray {
-    precondition(
-        blocks.shape.dropLast() == scales.shape,
-        "blocks.shape=\(blocks.shape) does not match scales.shape=\(scales.shape)"
-    )
+/// The published checkpoints hold the experts in MXFP4: 32 values in a block of 16 bytes, with one
+/// exponent for each block. These are the words and scales of an MLX `mxfp4` layer, only named
+/// and shaped differently.
+private let packedExpertQuantization = BaseConfiguration.Quantization(
+    groupSize: 32, bits: 4, mode: .mxfp4)
 
-    var scales = scales.asType(.int32) - 127
-    let lut = MLXArray([
-        +0.0, +0.5, +1.0, +1.5, +2.0, +3.0, +4.0, +6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    ]).asType(.bfloat16)
+/// Moves the packed experts out of `weights`, under the names of the quantized layers. The rows
+/// of `gate_up_proj` alternate between the two projections.
+private func takePackedExperts(from weights: inout [String: MLXArray]) -> [String: MLXArray] {
+    var experts: [String: MLXArray] = [:]
+    for (name, blocks) in weights where name.hasSuffix("_proj_blocks") {
+        let path = String(name.dropLast("_blocks".count))
+        guard let scales = weights.removeValue(forKey: "\(path)_scales") else { continue }
+        weights[name] = nil
 
-    let (prefixShape, G, B) = (Array(blocks.shape.dropLast(2)), blocks.dim(-2), blocks.dim(-1))
-
-    let blocks = blocks.reshaped(-1, B)
-    scales = scales.reshaped(-1, 1)
-
-    let idxLo = blocks & 0x0F
-    let idxHi = blocks >> 4
-
-    var out = stacked([lut[idxLo], lut[idxHi]], axis: -1).flattened(start: -2)
-    out = (2.0 ** scales) * out
-    out = out.reshaped(prefixShape.count, G * B * 2)
-    return out.asType(.bfloat16)
+        let words = blocks.flattened(start: -2).view(dtype: .uint32)
+        guard path.hasSuffix("gate_up_proj") else {
+            experts["\(path).weight"] = words
+            experts["\(path).scales"] = scales
+            continue
+        }
+        let parent = path.dropLast("gate_up_proj".count)
+        for (row, projection) in ["gate_proj", "up_proj"].enumerated() {
+            for (key, value) in [("weight", words), ("scales", scales)] {
+                experts["\(parent)\(projection).\(key)"] = contiguous(
+                    value[.ellipsis, .stride(from: row, by: 2), 0...])
+            }
+        }
+    }
+    return experts
 }
 
 public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
@@ -490,6 +496,23 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
         return lmHead(hidden)
     }
 
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let isPacked = checkpoint.weights.keys.contains { $0.hasSuffix("_proj_blocks") }
+        var checkpoint = checkpoint
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        guard isPacked else { return checkpoint }
+
+        // The `quantization_config` of these checkpoints has no MLX settings.
+        var quantization =
+            checkpoint.perLayerQuantization ?? .init(perLayerQuantization: [:])
+        for name in checkpoint.weights.keys where name.hasSuffix("_proj.scales") {
+            let path = String(name.dropLast(".scales".count))
+            quantization.perLayerQuantization[path] = .quantize(packedExpertQuantization)
+        }
+        checkpoint.perLayerQuantization = quantization
+        return checkpoint
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var weights = weights
 
@@ -497,26 +520,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
             return weights
         }
 
-        if weights.keys.contains(where: { $0.contains("gate_up_proj_scales") }) {
-            var newWeights: [String: MLXArray] = [:]
-            for (k, v) in weights {
-                if k.hasSuffix("_scales") {
-                    continue
-                } else if k.hasSuffix("_blocks") {
-                    let scaleKey = k.replacingOccurrences(of: "_blocks", with: "_scales")
-                    if let scales = weights[scaleKey] {
-                        let newV = convertMoePackedTensors(blocks: v, scales: scales)
-                        let newK = k.replacingOccurrences(of: "_blocks", with: "")
-                        newWeights[newK] = newV
-                    }
-                } else {
-                    newWeights[k] = v
-                }
-            }
-            weights = newWeights
-        }
-
-        var finalWeights: [String: MLXArray] = [:]
+        var finalWeights = takePackedExperts(from: &weights)
         for (k, v) in weights {
             if k.contains("gate_up_proj"), !k.contains("bias") {
                 finalWeights[
