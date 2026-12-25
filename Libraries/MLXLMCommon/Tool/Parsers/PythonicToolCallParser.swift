@@ -80,7 +80,9 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
             let close = Self.scanner.endOfGroup(in: body, openedAt: open)
         else { return nil }
 
-        let name = identifierEnding(at: open, in: body)
+        let name =
+            declaredName(endingAt: open, in: body, tools: tools)
+            ?? identifierEnding(at: open, in: body)
         guard !name.isEmpty else { return nil }
 
         let funcName = String(name)
@@ -89,12 +91,34 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
         return ToolCall(function: .init(name: funcName, arguments: arguments))
     }
 
+    /// The longest declared tool name ending just before `index`. Tool names may hold characters
+    /// that no Python identifier has, such as the hyphen of `get-weather`.
+    private func declaredName(
+        endingAt index: String.Index, in body: Substring, tools: [[String: any Sendable]]?
+    ) -> Substring? {
+        let prefix = body[..<index]
+        let names = (tools ?? []).compactMap {
+            ($0["function"] as? [String: any Sendable])?["name"] as? String
+        }
+        return names.filter { name in
+            guard !name.isEmpty, prefix.hasSuffix(name) else { return false }
+            return prefix.dropLast(name.count).last.map { !Self.isIdentifier($0) } ?? true
+        }
+        .max { $0.count < $1.count }
+        .map { prefix.suffix($0.count) }
+    }
+
+    private static func isIdentifier(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || character == "_"
+    }
+
     /// The identifier run ending just before `index`, which skips whatever list
     /// punctuation or qualifier the model emitted ahead of the call.
     private func identifierEnding(at index: String.Index, in body: Substring) -> Substring {
         let prefix = body[..<index]
-        let isIdentifier: (Character) -> Bool = { $0.isLetter || $0.isNumber || $0 == "_" }
-        guard let boundary = prefix.lastIndex(where: { !isIdentifier($0) }) else { return prefix }
+        guard let boundary = prefix.lastIndex(where: { !Self.isIdentifier($0) }) else {
+            return prefix
+        }
         return prefix[prefix.index(after: boundary)...]
     }
 
