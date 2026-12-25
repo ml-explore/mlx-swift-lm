@@ -11,9 +11,10 @@ extension VarianceNormalizedKVCache: SharedAttentionKVCache {
 
     package func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, scoreSoftCap: Float?
     ) -> MLXArray {
-        quantizedRotatedAttention(queries: queries, scale: scale, mask: mask)
+        quantizedRotatedAttention(
+            queries: queries, scale: scale, mask: mask, scoreSoftCap: scoreSoftCap)
     }
 }
 
@@ -919,12 +920,15 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     private func quantizedRotatedAttention(
         queries: MLXArray,
         scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        scoreSoftCap: Float? = nil
     ) -> MLXArray {
         let valueHeadDim =
             tailValues?.dim(-1) ?? (tileSlabs.first?.records ?? pendingTiles.first)?
             .valueColumnScales.dim(-1) ?? queries.dim(-1)
-        if usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim) {
+        if scoreSoftCap == nil,
+            usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim)
+        {
             return fusedRotatedAttention(queries: queries, scale: scale, mask: mask)
         }
         let rotatedQueries = rotate(queries)
@@ -944,7 +948,11 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
                 attentionScores(queries: rotatedQueries, keys: tailKeys, scale: scale))
         }
 
-        let scores = applyAttentionMask(scores: concatenated(scoreParts, axis: -1), mask: mask)
+        var scores = concatenated(scoreParts, axis: -1)
+        if let scoreSoftCap {
+            scores = softCapped(scores, scoreSoftCap)
+        }
+        scores = applyAttentionMask(scores: scores, mask: mask)
         // `precise` makes MLX compute the normalization in FP32 for half/bfloat inputs. This is
         // particularly important once the score vector spans many compressed slabs.
         let weights = softmax(scores, axis: -1, precise: true)

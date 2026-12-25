@@ -1214,17 +1214,17 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
 
     package func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, scoreSoftCap: Float?
     ) -> MLXArray {
         if !isCompressed {
             guard let rawKeys, let rawValues else {
                 preconditionFailure("TurboQuant attention requires populated KV")
             }
-            return MLXFast.scaledDotProductAttention(
+            return denseAttention(
                 queries: queries,
                 keys: rawKeys[.ellipsis, ..<offset, 0...],
                 values: rawValues[.ellipsis, ..<offset, 0...],
-                scale: scale, mask: mask)
+                scale: scale, mask: mask, scoreSoftCap: scoreSoftCap)
         }
 
         guard let valueMSECodec else {
@@ -1263,7 +1263,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             case .array, .arrays: hasArrayMaskAsym = true
             default: break
             }
-            if L == 1, !hasArrayMaskAsym {
+            if L == 1, !hasArrayMaskAsym, scoreSoftCap == nil {
                 let flatQ = (queries * MLXArray(scale)).reshaped([B * nQHeads, headDim])
                 let rotated: MLXArray
                 if affineKeyMode {
@@ -1313,10 +1313,10 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     guard let rk = rawKeys else { return queries }
                     keys = rk[.ellipsis, ..<tokenCount, 0...]
                 }
-                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                let rotatedOutput = denseAttention(
                     queries: queries, keys: keys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),
-                    scale: scale, mask: mask)
+                    scale: scale, mask: mask, scoreSoftCap: scoreSoftCap)
                 return matmul(rotatedOutput, valRotation).asType(queries.dtype)
             }
 
@@ -1365,6 +1365,9 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     matmul(
                         queries.asType(.float32),
                         expandedKeys.asType(.float32).transposed(0, 1, 3, 2)) * MLXArray(scale)
+            }
+            if let scoreSoftCap {
+                scores = softCapped(scores, scoreSoftCap)
             }
 
             // Mask + softmax
@@ -1436,7 +1439,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             default: hasArrayMask = false
             }
 
-            if L == 1 && !hasArrayMask {
+            if L == 1 && !hasArrayMask && scoreSoftCap == nil {
                 // TurboFlashAttention path (decode, L=1; causal is a no-op at
                 // L=1, and array masks take the separated path below so they
                 // are actually applied)
@@ -1461,13 +1464,13 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                         norms: keyNorms![.ellipsis, ..<tokenCount],
                         packedIndices: keyPackedMSE![.ellipsis, ..<tokenCount, 0...],
                         tokenCount: tokenCount, dim: headDim, bits: keyBits))
-                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                let rotatedOutput = denseAttention(
                     queries: keyQueries.asType(queries.dtype),
                     keys: rotatedKeys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),
-                    scale: scale, mask: mask)
+                    scale: scale, mask: mask, scoreSoftCap: scoreSoftCap)
                 output = matmul(rotatedOutput, valRotation)
-            } else if case .causal = mask {
+            } else if scoreSoftCap == nil, case .causal = mask {
                 // Causal TurboFlashAttention path (prefill, L>1)
                 let queryOffset = tokenCount - L
                 output = TurboQuantKernelOps.turboFlashAttentionCausal(
@@ -1482,12 +1485,15 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     valRotation: valRotation
                 ).reshaped([B, nQHeads, L, headDim])
             } else {
-                // Separated path (L>1, non-causal masks)
+                // Separated path (L>1 with non-causal masks, or capped scores)
                 var scores = TurboQuantKernelOps.mseScore(
                     rotatedQueries: flatQ, packed: flatKeyPacked, norms: flatKeyNorms,
                     codebook: keyMSECodec.codebook, tokenCount: tokenCount,
                     repeatCount: nRepeats, bits: self.keyBits, dim: headDim, queryChunkLength: L
                 ).reshaped([B, nQHeads, L, tokenCount])
+                if let scoreSoftCap {
+                    scores = softCapped(scores, scoreSoftCap)
+                }
 
                 // Mask + softmax
                 switch mask {
@@ -1507,8 +1513,9 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                             scores = scores + maskArray
                         }
                     }
+                case .causal:
+                    scores = applyAttentionMask(scores: scores, mask: mask)
                 case .none: break
-                default: break
                 }
 
                 let attnWeights = softmax(scores, axis: -1)
@@ -1592,6 +1599,23 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     /// Longer chunks would otherwise build the full score matrix. Shorter ones
     /// (decode, speculative verify) stay on the compressed-domain kernels.
     static let fusedAttentionMinimumLength = 16
+
+    /// Attention over uncompressed keys and values, through the fused kernel unless scores are
+    /// capped.
+    private func denseAttention(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, scoreSoftCap: Float?
+    ) -> MLXArray {
+        guard let scoreSoftCap else {
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        }
+        let scores = softCapped(
+            attentionScores(queries: queries, keys: keys, scale: scale), scoreSoftCap)
+        let weights = softmax(
+            applyAttentionMask(scores: scores, mask: mask), axis: -1, precise: true)
+        return attentionValues(weights: weights, values: values, queryHeadCount: queries.dim(1))
+    }
 
     /// Values decoded in the value codec's rotated basis, `[B, H, T, D]`.
     private func decodedRotatedValues(dtype: DType) -> MLXArray {

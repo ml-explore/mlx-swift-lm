@@ -58,34 +58,67 @@ class Gemma2Attention: Module {
         queries = applyRotaryPosition(rope, to: queries, offset: offset)
         keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
-        if let cache {
-            (keys, values) = cache.update(keys: keys, values: values)
+        if let cache = cache as? SharedAttentionKVCache {
+            cache.updateForAttention(keys: keys, values: values)
+            let output = cache.attend(
+                queries: queries, scale: scale, mask: mask, scoreSoftCap: logitSoftCap)
+            return wo(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
         }
 
         queries = queries * self.scale
-
         if repeats > 1 {
             queries = queries.reshaped([B, nKVHeads, repeats, L, headDim])
-            keys = expandedDimensions(keys, axes: [2])
-            values = expandedDimensions(values, axes: [2])
         }
 
-        var scores = matmul(queries, keys.swappedAxes(-1, -2))
-        scores = tanh(scores / logitSoftCap) * logitSoftCap
+        var output: MLXArray
+        if let cache = cache as? QuantizedKVCacheProtocol {
+            // `quantizedScaledDotProductAttention` has no soft cap on the scores.
+            let (quantizedKeys, quantizedValues) = cache.updateQuantized(
+                keys: keys, values: values)
+            func multiply(
+                _ x: MLXArray, _ w: (MLXArray, MLXArray, MLXArray?), transpose: Bool
+            ) -> MLXArray {
+                func grouped(_ array: MLXArray) -> MLXArray {
+                    repeats > 1 ? expandedDimensions(array, axes: [2]) : array
+                }
+                return quantizedMM(
+                    x, grouped(w.0), scales: grouped(w.1), biases: w.2.map(grouped),
+                    transpose: transpose, groupSize: cache.groupSize, bits: cache.bits,
+                    mode: cache.mode)
+            }
+            let weights = attentionWeights(
+                multiply(queries, quantizedKeys, transpose: true), mask: mask)
+            output = multiply(weights, quantizedValues, transpose: false)
+        } else {
+            if let cache {
+                (keys, values) = cache.update(keys: keys, values: values)
+            }
+            if repeats > 1 {
+                keys = expandedDimensions(keys, axes: [2])
+                values = expandedDimensions(values, axes: [2])
+            }
+            let weights = attentionWeights(
+                matmul(queries, keys.swappedAxes(-1, -2)), mask: mask)
+            output = matmul(weights, values)
+        }
+        if repeats > 1 {
+            output = output.reshaped([B, nHeads, L, headDim])
+        }
+        output = output.transposed(0, 2, 1, 3).reshaped(B, L, -1)
+        return wo(output)
+    }
+
+    private func attentionWeights(
+        _ scores: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        let scores = tanh(scores / logitSoftCap) * logitSoftCap
 
         // A per-row `[B, 1, L, S]` mask needs the head-group axis of grouped-query scores.
         var mask = mask
         if repeats > 1, case .array(let array) = mask, array.ndim == 4 {
             mask = .array(expandedDimensions(array, axis: -3))
         }
-        scores = applyAttentionMask(scores: scores, mask: mask)
-        scores = softmax(scores, axis: -1, precise: true)
-        var output = matmul(scores, values)
-        if repeats > 1 {
-            output = output.reshaped([B, nHeads, L, headDim])
-        }
-        output = output.transposed(0, 2, 1, 3).reshaped(B, L, -1)
-        return wo(output)
+        return softmax(applyAttentionMask(scores: scores, mask: mask), axis: -1, precise: true)
     }
 }
 

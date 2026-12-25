@@ -312,7 +312,9 @@ TurboQuant decode runs through JIT-compiled Metal kernels; kernels are
 compiled once per model shape, not per call. Single-token decode is a
 SIMD-parallel flash kernel (packed, raw fp16, or 8-bit affine key scoring
 with inline value dequantization). Measured on Qwen3-1.7B (M5 Max, fp16
-150 tok/s): turbo8v3 114, turbo4 122, turbo0v4 102. Prefill stays raw
+150 tok/s): turbo8v3 114, turbo4 122, turbo0v4 102. Models that soft-cap
+their attention scores (Gemma 2) cannot use the flash kernel and pay more
+per token. Prefill stays raw
 fp16, so prefill throughput is unaffected. Use TurboQuant when memory is
 the constraint (long contexts, larger models per machine); use affine8
 when exact fp16-parity decode matters more than footprint.
