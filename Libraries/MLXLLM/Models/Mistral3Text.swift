@@ -331,24 +331,15 @@ public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
         sanitizedWeights = filterLMHeadWeights(
             from: sanitizedWeights, tiedWordEmbeddings: args.tieWordEmbeddings)
 
-        // Handle weight_scale_inv for quantized weights
-        var newWeights: [String: MLXArray] = [:]
-        for (key, value) in sanitizedWeights {
-            if key.contains("weight_scale_inv") {
-                let scaleInv = value
-                let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
-                if let weight = sanitizedWeights[weightKey] {
-                    // Safetensors files load FP8 as the codes, in uint8.
-                    newWeights[weightKey] = fromFP8(weight, dtype: .bfloat16) * scaleInv
-                }
-            } else if key.contains("activation_scale") {
-                continue
-            } else if newWeights[key] == nil {
-                newWeights[key] = value
-            }
-        }
+        // Nothing uses the static activation scales
+        return sanitizedWeights.filter { !$0.key.contains("activation_scale") }
+    }
 
-        return newWeights.isEmpty ? sanitizedWeights : newWeights
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try useFP8Linears(
+            in: self, weights: sanitize(weights: checkpoint.weights))
+        return checkpoint
     }
 
     /// Create appropriate caches for each layer type.

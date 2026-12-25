@@ -12,10 +12,8 @@ import Testing
 @Suite("FP8 checkpoints")
 struct FP8CheckpointTests {
 
-    /// Loads `weights` into a new model, and compares its parameters with `expected`.
-    private func expect(
-        _ expected: [String: MLXArray], from weights: [String: MLXArray],
-        in model: any BaseLanguageModel
+    private func load(
+        _ weights: [String: MLXArray], into model: any BaseLanguageModel
     ) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -23,7 +21,10 @@ struct FP8CheckpointTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
         try await loadWeights(modelDirectory: directory, model: model)
+    }
 
+    /// Compares the parameters of `model` with `expected`.
+    private func expect(_ expected: [String: MLXArray], in model: any BaseLanguageModel) throws {
         let loaded = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         #expect(Set(loaded.keys) == Set(expected.keys))
         for (key, value) in expected {
@@ -34,7 +35,7 @@ struct FP8CheckpointTests {
     }
 
     private static let mistralText = """
-        "hidden_size": 32, "num_hidden_layers": 2, "intermediate_size": 64,
+        "hidden_size": 32, "num_hidden_layers": 2, "intermediate_size": 48,
         "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16, "rms_norm_eps": 1e-5,
         "vocab_size": 64, "max_position_embeddings": 512, "tie_word_embeddings": false,
         "rope_parameters": {
@@ -43,8 +44,9 @@ struct FP8CheckpointTests {
         }
         """
 
-    /// One scale for each layer, and activation scales that the models do not use.
-    @Test("Mistral 3 decodes FP8 weights", arguments: [false, true])
+    /// One scale for each layer, and activation scales that the models do not use. MLX packs
+    /// rows of a multiple of 32, so the `down_proj` layers from 48 dimensions are decoded.
+    @Test("Mistral 3 computes with packed FP8 weights", arguments: [false, true])
     func mistral3(vision: Bool) async throws {
         let configuration = Data(
             """
@@ -76,6 +78,7 @@ struct FP8CheckpointTests {
 
         var expected = Dictionary(uniqueKeysWithValues: try model().parameters().flattened())
         var weights = [String: MLXArray]()
+        var packed = [String: MLXArray]()
         var scale: Float = 0.25
         for (key, value) in expected {
             let name = vision ? key : "language_model.\(key)"
@@ -90,10 +93,34 @@ struct FP8CheckpointTests {
             weights["\(name)_scale_inv"] = scaleInv
             weights[name.replacingOccurrences(of: ".weight", with: ".activation_scale")] = scaleInv
             expected[key] = fromFP8(codes, dtype: .bfloat16) * scaleInv
+            if codes.dim(1) % 32 == 0 { packed[String(key.dropLast(".weight".count))] = codes }
             scale += 0.25
         }
         #expect(weights.count == expected.count + 2 * 14)
-        try await expect(expected, from: weights, in: model())
+        #expect(packed.count == 12)
+
+        let loaded = try model()
+        try await load(weights, into: loaded)
+        let layers = Dictionary(uniqueKeysWithValues: loaded.leafModules().flattened())
+        for (path, codes) in packed {
+            let layer = try #require(layers[path] as? QuantizedLinear, "\(path)")
+            #expect(layer.mode == .mxfp8 && layer.bits == 8 && layer.groupSize == 32)
+            #expect(arrayEqual(layer.weight.view(dtype: .uint8), codes).item(Bool.self), "\(path)")
+        }
+
+        // The same model with all weights decoded.
+        let decoded = try model()
+        try decoded.update(parameters: .unflattened(expected), verify: .all)
+        let tokens = MLXArray([3, 7, 1, 12, 9]).reshaped(1, 5)
+        func logits(_ model: any BaseLanguageModel) throws -> MLXArray {
+            let model = try #require(model as? any LanguageModel)
+            let logits = try model(tokens, cache: model.newCache(parameters: nil))
+            #expect(logits.dtype == .bfloat16)
+            return logits.asType(.float32)
+        }
+        let reference = try logits(decoded)
+        let range = (reference.max() - reference.min()).item(Float.self)
+        #expect(abs(try logits(loaded) - reference).max().item(Float.self) < 0.03 * range)
     }
 
     /// One scale for each block of 128 by 128, and a tensor for each expert.
@@ -156,6 +183,8 @@ struct FP8CheckpointTests {
             }
         }
         #expect(weights.keys.count { $0.hasSuffix("_scale_inv") } == 21)
-        try await expect(expected, from: weights, in: model())
+        let loaded = try model()
+        try await load(weights, into: loaded)
+        try expect(expected, in: loaded)
     }
 }

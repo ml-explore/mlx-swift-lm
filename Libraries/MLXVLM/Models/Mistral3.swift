@@ -776,6 +776,13 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
         languageModel(inputs, cache: cache)
     }
 
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try useFP8Linears(
+            in: self, weights: sanitize(weights: checkpoint.weights))
+        return checkpoint
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let weights = filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: config.textConfig.tieWordEmbeddings)
@@ -817,15 +824,8 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
                 continue
             }
 
-            // Handle weight scale patterns
-            if newKey.contains("weight_scale_inv") {
-                let scaleInv = value
-                let weightKey = newKey.replacingOccurrences(of: "_scale_inv", with: "")
-                if let weight = weights[key.replacingOccurrences(of: "_scale_inv", with: "")] {
-                    // Safetensors files load FP8 as the codes, in uint8.
-                    newWeights[weightKey] = fromFP8(weight, dtype: .bfloat16) * scaleInv
-                }
-            } else if newKey.contains("activation_scale") {
+            // Nothing uses the static activation scales
+            if newKey.contains("activation_scale") {
                 continue
             } else if newWeights[newKey] == nil {
                 newWeights[newKey] = value
