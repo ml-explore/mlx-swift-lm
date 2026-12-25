@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLLM
+import MLXLMCommon
 import MLXNN
 import MLXOptimizers
 import MLXScriptedLM
@@ -40,6 +41,35 @@ struct LoRATrainDataTests {
 
     @Test func `samples of two or more tokens train`() throws {
         try Self.train(["two words", "three more words"], validate: ["fine here"])
+    }
+
+    /// The inputs and targets of the first batch.
+    static func batch(_ sample: String, tokenizer: any Tokenizer) throws -> ([Int], [Int]) {
+        var batch: ([Int], [Int]) = ([], [])
+        try LoRATrain.train(
+            model: Linear(1, 1, bias: false), train: [sample], validate: [sample],
+            optimizer: SGD(learningRate: 0.01),
+            loss: { model, inputs, targets, _ in
+                batch = (inputs.asArray(Int.self), targets.asArray(Int.self))
+                return ((model as! Linear)(MLXArray.ones([1, 1])).square().mean(), MLXArray(1))
+            },
+            tokenizer: tokenizer,
+            parameters: .init(batchSize: 1, iterations: 1, validationBatches: 1),
+            progress: { _ in .more })
+        return batch
+    }
+
+    @Test func `a sample ends with the end of sequence token once`() throws {
+        let tokenizer = ScriptedTokenizer(corpus: ["two words"])
+        let end = try #require(tokenizer.eosToken)
+        let eos = try #require(tokenizer.eosTokenId)
+        let tokens = tokenizer.encode(text: "two words")
+
+        for sample in ["two words", "two words" + end] {
+            let (inputs, targets) = try Self.batch(sample, tokenizer: tokenizer)
+            #expect(inputs == tokens)
+            #expect(targets == tokens.dropFirst() + [eos])
+        }
     }
 
     @Test func `the error names the dataset and sample`() {

@@ -197,6 +197,8 @@ public enum ProgressDisposition {
 
 ## Data Formats
 
+The tokenizer's end of sequence token is added to each sample that does not end with it.
+
 ### Plain Text (.txt)
 
 One example per line:
