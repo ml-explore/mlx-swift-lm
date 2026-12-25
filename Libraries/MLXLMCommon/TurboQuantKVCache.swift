@@ -1193,7 +1193,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
         mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
     ) -> MLXArray {
         appendCompressed(keys: newKeys, values: newValues)
-        return attend(queries: queries, scale: scale, mask: mask)
+        return attend(queries: queries, scale: scale, mask: mask, sinks: nil)
     }
 
     private func appendCompressed(keys: MLXArray, values: MLXArray) {
@@ -1214,7 +1214,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
 
     package func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray?
     ) -> MLXArray {
         if !isCompressed {
             guard let rawKeys, let rawValues else {
@@ -1224,7 +1224,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 queries: queries,
                 keys: rawKeys[.ellipsis, ..<offset, 0...],
                 values: rawValues[.ellipsis, ..<offset, 0...],
-                scale: scale, mask: mask)
+                scale: scale, mask: mask, sinks: sinks)
         }
 
         guard let valueMSECodec else {
@@ -1247,6 +1247,10 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             .reshaped([B * nKVHeads, tokenCount])
 
         let valRotation = valueMSECodec.rotation
+        // The kernels take one sink for each query row.
+        let rowSinks = sinks.map {
+            broadcast($0.asType(.float32).reshaped(1, -1, 1), to: [B, nQHeads, L]).flattened()
+        }
         let output: MLXArray
 
         if rawKeyMode || affineKeyMode {
@@ -1282,7 +1286,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                         valCodebook: valueMSECodec.codebook,
                         tokenCount: tokenCount, repeatCount: nRepeats,
                         valueBits: valueBits, dim: headDim,
-                        kGroup: keyGroupSize, valRotation: valRotation)
+                        kGroup: keyGroupSize, valRotation: valRotation, sinks: rowSinks)
                 } else {
                     guard let rk = rawKeys else { return queries }
                     rotated = TurboQuantKernelOps.turboFlashRawK(
@@ -1292,7 +1296,8 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                         valPacked: flatValPacked, valNorms: flatValNorms,
                         valCodebook: valueMSECodec.codebook,
                         tokenCount: tokenCount, repeatCount: nRepeats,
-                        valueBits: valueBits, dim: headDim, valRotation: valRotation)
+                        valueBits: valueBits, dim: headDim, valRotation: valRotation,
+                        sinks: rowSinks)
                 }
                 let out = rotated.reshaped([B, nQHeads, 1, headDim])
                 return out.dtype == queries.dtype ? out : out.asType(queries.dtype)
@@ -1316,7 +1321,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 let rotatedOutput = MLXFast.scaledDotProductAttention(
                     queries: queries, keys: keys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),
-                    scale: scale, mask: mask)
+                    scale: scale, mask: mask, sinks: sinks)
                 return matmul(rotatedOutput, valRotation).asType(queries.dtype)
             }
 
@@ -1348,23 +1353,15 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 guard let rk = rawKeys else { return queries }
                 let allKeys = rk[.ellipsis, ..<tokenCount, 0...]  // [B, nKVHeads, T, D]
 
-                // GQA: expand keys to match query heads
-                let expandedKeys: MLXArray
-                if nRepeats > 1 {
-                    let expanded = expandedDimensions(allKeys, axis: 2)
-                    let tiledKeys = MLX.tiled(expanded, repetitions: [1, 1, nRepeats, 1, 1])
-                    expandedKeys = tiledKeys.reshaped([B, nQHeads, tokenCount, headDim])
-                } else {
-                    expandedKeys = allKeys
-                }
-
                 // scores = Q * K^T * scale  → [B, nQHeads, L, T], f32: the f16
                 // dot product overflows on outlier-heavy families (Qwen2.5
-                // layer-0/last K amax ~200-400 → q·k beyond f16 max).
+                // layer-0/last K amax ~200-400 → q·k beyond f16 max). Query heads
+                // that share a KV head go in one product, so no keys are repeated.
+                let groupedQueries = queries.asType(.float32)
+                    .reshaped([B, nKVHeads, nRepeats * L, headDim])
                 scores =
-                    matmul(
-                        queries.asType(.float32),
-                        expandedKeys.asType(.float32).transposed(0, 1, 3, 2)) * MLXArray(scale)
+                    matmul(groupedQueries, allKeys.asType(.float32).transposed(0, 1, 3, 2))
+                    .reshaped([B, nQHeads, L, tokenCount]) * MLXArray(scale)
             }
 
             // Mask + softmax
@@ -1394,7 +1391,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             case .none: break
             }
 
-            let attnWeights = softmax(scores, axis: -1)
+            let attnWeights = attentionWeights(scores: scores, sinks: sinks)
 
             // Attn*V: compressed-domain Metal kernel for weighted sum of TurboQuant values
             let flatWeights = attnWeights.reshaped([B * nQHeads * L, tokenCount])
@@ -1448,7 +1445,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     valCodebook: valueMSECodec.codebook,
                     tokenCount: tokenCount, repeatCount: nRepeats,
                     keyBits: self.keyBits, valueBits: self.valueBits, dim: headDim,
-                    valRotation: valRotation
+                    valRotation: valRotation, sinks: rowSinks
                 ).reshaped([B, nQHeads, L, headDim])
             } else if L >= Self.fusedAttentionMinimumLength {
                 // Scores are dot products in the rotated, calibrated key basis.
@@ -1465,7 +1462,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     queries: keyQueries.asType(queries.dtype),
                     keys: rotatedKeys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),
-                    scale: scale, mask: mask)
+                    scale: scale, mask: mask, sinks: sinks)
                 output = matmul(rotatedOutput, valRotation)
             } else if case .causal = mask {
                 // Causal TurboFlashAttention path (prefill, L>1)
@@ -1479,7 +1476,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     tokenCount: tokenCount, repeatCount: nRepeats,
                     keyBits: self.keyBits, valueBits: self.valueBits, dim: headDim,
                     queryChunkLength: L, queryOffset: queryOffset,
-                    valRotation: valRotation
+                    valRotation: valRotation, sinks: rowSinks
                 ).reshaped([B, nQHeads, L, headDim])
             } else {
                 // Separated path (L>1, non-causal masks)
@@ -1511,7 +1508,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 default: break
                 }
 
-                let attnWeights = softmax(scores, axis: -1)
+                let attnWeights = attentionWeights(scores: scores, sinks: sinks)
 
                 // Metal value kernel
                 let flatWeights = attnWeights.reshaped([B * nQHeads * L, tokenCount])

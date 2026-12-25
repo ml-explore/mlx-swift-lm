@@ -250,43 +250,14 @@ class AttentionBlock: Module {
 
         var q = qProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
         var k = kProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
-        var v = vProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
-
-        // Quantized cache path
-        if let qcache = cache as? QuantizedKVCacheProtocol {
-            let offset = cache?.ropeOffset
-            q = applyRotaryPosition(rope, to: q, offset: offset)
-            k = applyRotaryPosition(rope, to: k, offset: offset)
-
-            let (qKeys, qValues) = qcache.updateQuantized(keys: k, values: v)
-            let vHat = quantizedScaledDotProductAttention(
-                queries: q,
-                quantizedKeys: qKeys,
-                quantizedValues: qValues,
-                scale: smScale,
-                mask: mask,
-                groupSize: qcache.groupSize,
-                bits: qcache.bits,
-                mode: qcache.mode,
-                sinks: sinks
-            )
-
-            return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
-        }
+        let v = vProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
 
         let offset = cache?.ropeOffset
         q = applyRotaryPosition(rope, to: q, offset: offset)
         k = applyRotaryPosition(rope, to: k, offset: offset)
 
-        if let cache {
-            (k, v) = cache.update(keys: k, values: v)
-        }
-
-        let vHat = MLXFast.scaledDotProductAttention(
-            queries: q, keys: k, values: v,
-            scale: smScale,
-            mask: mask,
-            sinks: sinks)
+        let vHat = AttentionKVState.update(keys: k, values: v, cache: cache)
+            .attend(queries: q, scale: smScale, mask: mask, sinks: sinks)
 
         return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
     }

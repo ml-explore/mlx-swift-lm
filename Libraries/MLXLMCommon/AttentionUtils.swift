@@ -6,7 +6,7 @@ package protocol SharedAttentionKVCache: KVCache {
     func updateForAttention(keys: MLXArray, values: MLXArray)
     func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray?
     ) -> MLXArray
 }
 
@@ -46,22 +46,25 @@ package enum AttentionKVState {
         }
     }
 
+    /// - Parameter sinks: an extra score per query head that takes softmax mass and has no value.
     package func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray? = nil
     ) -> MLXArray {
         switch self {
         case .regular(let keys, let values):
             return MLXFast.scaledDotProductAttention(
-                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+                queries: queries, keys: keys, values: values, scale: scale, mask: mask,
+                sinks: sinks)
         case .quantized(let keys, let values, let groupSize, let bits, let mode):
             return quantizedCacheAttention(
                 queries: queries, quantizedKeys: keys, quantizedValues: values,
-                scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
+                scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode,
+                sinks: sinks)
         case .native(let cache, let sequenceLength):
             // Native storage must still describe the owner's presentation.
             precondition(cache.offset == sequenceLength)
-            return cache.attend(queries: queries, scale: scale, mask: mask)
+            return cache.attend(queries: queries, scale: scale, mask: mask, sinks: sinks)
         }
     }
 }
@@ -185,7 +188,8 @@ package func quantizedCacheAttention(
     mask: MLXFast.ScaledDotProductAttentionMaskMode,
     groupSize: Int,
     bits: Int,
-    mode: QuantizationMode
+    mode: QuantizationMode,
+    sinks: MLXArray? = nil
 ) -> MLXArray {
     // Scales carry one entry per group, so they recover the value head dim for any mode.
     let valueHeadDim = quantizedValues.1.dim(-1) * groupSize
@@ -199,11 +203,21 @@ package func quantizedCacheAttention(
             quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
             groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
         return MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+            queries: queries, keys: keys, values: values, scale: scale, mask: mask, sinks: sinks)
     }
     return quantizedScaledDotProductAttention(
         queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
-        scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
+        scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode, sinks: sinks)
+}
+
+/// Softmax over masked `[B, H, L, S]` scores, with the sink of each head as one more score.
+/// The weights of the sinks are dropped, as in `MLXFast.scaledDotProductAttention(sinks:)`.
+func attentionWeights(scores: MLXArray, sinks: MLXArray?, precise: Bool = false) -> MLXArray {
+    guard let sinks else { return softmax(scores, axis: -1, precise: precise) }
+    let sinkScores = broadcast(
+        sinks.asType(scores.dtype).reshaped(1, -1, 1, 1), to: scores.shape.dropLast() + [1])
+    return softmax(concatenated([sinkScores, scores], axis: -1), axis: -1, precise: precise)[
+        .ellipsis, 1...]
 }
 
 /// Query length from which a quantized cache attends through the fused SDPA kernel over
