@@ -446,7 +446,7 @@ public final class Gemma4AssistantDraftModel: Module, MTPDrafterModel {
             guard let kvPair = sharedKV[layer.layerType] else {
                 fatalError("Gemma4 drafter: missing sharedKV for layer_type \(layer.layerType)")
             }
-            let kvState = Gemma4SharedKVState.regular(
+            let kvState = AttentionKVState.regular(
                 keys: kvPair.0, values: kvPair.1)
             let layerMask: MLXFast.ScaledDotProductAttentionMaskMode =
                 layer.layerType == "full_attention"

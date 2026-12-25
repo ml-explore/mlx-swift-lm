@@ -311,22 +311,7 @@ private class Gemma4Attention: Module {
                 v = v.transposed(0, 2, 1, 3)
             }
 
-            if let quantizedCache = cache as? QuantizedKVCacheProtocol {
-                let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
-                    keys: k, values: v)
-                kvState = .quantized(
-                    keys: quantizedKeys,
-                    values: quantizedValues,
-                    groupSize: quantizedCache.groupSize,
-                    bits: quantizedCache.bits,
-                    mode: quantizedCache.mode
-                )
-            } else if let cache {
-                let (updatedK, updatedV) = cache.update(keys: k, values: v)
-                kvState = .regular(keys: updatedK, values: updatedV)
-            } else {
-                kvState = .regular(keys: k, values: v)
-            }
+            kvState = Gemma4SharedKVState(.update(keys: k, values: v, cache: cache))
         }
 
         queries = queries.transposed(0, 2, 1, 3)
@@ -341,28 +326,8 @@ private class Gemma4Attention: Module {
             }
         }
 
-        let attentionOutput: MLXArray =
-            switch kvState {
-            case .regular(let keys, let values):
-                MLXFast.scaledDotProductAttention(
-                    queries: queries,
-                    keys: keys,
-                    values: values,
-                    scale: scale,
-                    mask: adjustedMask ?? .none
-                )
-            case .quantized(let keys, let values, let groupSize, let bits, let mode):
-                quantizedScaledDotProductAttention(
-                    queries: queries,
-                    quantizedKeys: keys,
-                    quantizedValues: values,
-                    scale: scale,
-                    mask: adjustedMask ?? .none,
-                    groupSize: groupSize,
-                    bits: bits,
-                    mode: mode
-                )
-            }
+        let attentionOutput = kvState.attention.attend(
+            queries: queries, scale: scale, mask: adjustedMask ?? .none)
 
         let output =
             attentionOutput
