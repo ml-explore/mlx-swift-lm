@@ -1119,6 +1119,48 @@ public struct Gemma3Processor: UserInputProcessor {
         return (pixelValues, THW(images.count, config.imageSize, config.imageSize))
     }
 
+    /// Replaces each `<start_of_image>` with the image as the model was trained to read it:
+    /// a blank line, the start token, the soft tokens, the end token and another blank line.
+    private func expandImages(in promptTokens: [Int]) -> [Int] {
+        let startOfImageTokenId = 255999
+        let endOfImageTokenId = 256000
+        let image =
+            [startOfImageTokenId]
+            + Array(repeating: config.imageTokenId, count: config.imageSeqLength)
+            + [endOfImageTokenId]
+
+        // A run of newlines is one token, so the blank lines join the newlines next to them.
+        func newlines(_ token: Int) -> String? {
+            guard let text = tokenizer.convertIdToToken(token), !text.isEmpty,
+                text.allSatisfy({ $0 == "\n" })
+            else { return nil }
+            return text
+        }
+        func encode(_ newlines: String) -> [Int] {
+            newlines.isEmpty ? [] : tokenizer.encode(text: newlines, addSpecialTokens: false)
+        }
+
+        var expanded: [Int] = []
+        // The newlines after an image that are not in `expanded` yet.
+        var pending = ""
+        for token in promptTokens {
+            if token == startOfImageTokenId {
+                while let last = expanded.last, let text = newlines(last) {
+                    pending = text + pending
+                    expanded.removeLast()
+                }
+                expanded += encode(pending + "\n\n") + image
+                pending = "\n\n"
+            } else if !pending.isEmpty, let text = newlines(token) {
+                pending += text
+            } else {
+                expanded += encode(pending) + [token]
+                pending = ""
+            }
+        }
+        return expanded + encode(pending)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         // Use structured content message generator for Gemma3's chat template
         let messages = Qwen2VLMessageGenerator().generate(
@@ -1146,24 +1188,7 @@ public struct Gemma3Processor: UserInputProcessor {
                 frames: imagePixelsAndFrames.map { $0.1 }
             )
 
-            // Expand single <start_of_image> token to multiple image tokens
-            let startOfImageTokenId = 255999
-            let imageTokenId = 262144
-            let numImageTokens = config.imageSeqLength  // 256
-
-            var expandedTokens: [Int] = []
-
-            for token in promptTokens {
-                if token == startOfImageTokenId {
-                    // Replace with 256 image tokens
-                    expandedTokens.append(
-                        contentsOf: Array(repeating: imageTokenId, count: numImageTokens))
-                } else {
-                    expandedTokens.append(token)
-                }
-            }
-
-            promptTokens = expandedTokens
+            promptTokens = expandImages(in: promptTokens)
         }
 
         return LMInput(
