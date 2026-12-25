@@ -338,7 +338,8 @@ public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
                 let scaleInv = value
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
                 if let weight = sanitizedWeights[weightKey] {
-                    newWeights[weightKey] = weight * scaleInv
+                    // Safetensors files load FP8 as the codes, in uint8.
+                    newWeights[weightKey] = fromFP8(weight, dtype: .bfloat16) * scaleInv
                 }
             } else if key.contains("activation_scale") {
                 continue
