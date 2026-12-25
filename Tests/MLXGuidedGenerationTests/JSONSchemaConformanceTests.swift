@@ -210,14 +210,8 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(schema, #"{"fromRef":{},"inline":{"a":1}}"#))
     }
 
-    // The cases below are open in xgrammar. Each records a known issue until a vendored update
-    // fixes it, and then fails so the expectation can move to the passing tests above.
-
     @Test func prefixItemsAcceptTrue() throws {
-        withKnownIssue("xgrammar rejects a boolean schema in prefixItems") {
-            let schema = #"{"type":"array","prefixItems":[true],"items":false}"#
-            let accepted = try accepts(schema, "[42]")
-            #expect(accepted)
-        }
+        let schema = #"{"type":"array","prefixItems":[true],"items":false}"#
+        #expect(try accepts(schema, "[42]"))
     }
 }
