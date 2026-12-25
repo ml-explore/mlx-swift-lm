@@ -327,8 +327,8 @@ private enum Language {
 
 // MARK: - Vision
 
-/// Cumulative patch-row boundaries, one per temporal slice, used to build the
-/// block-diagonal vision attention mask.
+/// Cumulative patch-row boundaries, one per temporal slice, of the blocks that vision
+/// attention stays inside.
 ///
 /// Each frame contributes `t` blocks of `h * w` rows, so the boundaries must be a
 /// running total across every slice of every frame. Internal rather than nested in
@@ -408,7 +408,7 @@ private enum Vision {
         }
 
         public func callAsFunction(
-            _ x: MLXArray, attentionMask: MLXArray, rotaryPositionEmbedding: MLXArray
+            _ x: MLXArray, cuSeqlens: [Int], rotaryPositionEmbedding: MLXArray
         ) -> MLXArray {
             let sequenceLength = x.dim(0)
 
@@ -423,19 +423,10 @@ private enum Vision {
             q = applyMultimodalRotaryPositionEmbedding(q, freqs: rotaryPositionEmbedding)
             k = applyMultimodalRotaryPositionEmbedding(k, freqs: rotaryPositionEmbedding)
 
-            q = q.reshaped(1, sequenceLength, numHeads, -1).transposed(0, 2, 1, 3)
-            k = k.reshaped(1, sequenceLength, numHeads, -1).transposed(0, 2, 1, 3)
-            v = v.reshaped(1, sequenceLength, numHeads, -1).transposed(0, 2, 1, 3)
-
-            let output = MLXFast.scaledDotProductAttention(
-                queries: q,
-                keys: k,
-                values: v,
-                scale: scale,
-                mask: .array(attentionMask)
-            )
-            .transposed(0, 2, 1, 3)
-            .reshaped(sequenceLength, -1)
+            let output = qwen2VLSegmentedVisionAttention(
+                queries: q.reshaped(sequenceLength, numHeads, -1),
+                keys: k.reshaped(sequenceLength, numHeads, -1),
+                values: v, scale: scale, cuSeqlens: cuSeqlens)
 
             return proj(output)
         }
@@ -477,13 +468,13 @@ private enum Vision {
         }
 
         func callAsFunction(
-            _ hiddenStates: MLXArray, attentionMask: MLXArray, rotaryPositionEmbedding: MLXArray
+            _ hiddenStates: MLXArray, cuSeqlens: [Int], rotaryPositionEmbedding: MLXArray
         ) -> MLXArray {
             var hiddenStates =
                 hiddenStates
                 + attention(
                     norm1(hiddenStates),
-                    attentionMask: attentionMask,
+                    cuSeqlens: cuSeqlens,
                     rotaryPositionEmbedding: rotaryPositionEmbedding
                 )
             hiddenStates = hiddenStates + mlp(norm2(hiddenStates))
@@ -573,7 +564,7 @@ private enum Vision {
             return rotaryPositionEmbedFull.reshaped(indices.dim(0), -1)
         }
 
-        func getWindowIndex(_ frames: [THW]) -> (MLXArray, MLXArray) {
+        func getWindowIndex(_ frames: [THW]) -> (MLXArray, [Int]) {
             var windowIndex = [MLXArray]()
             var cuWindowSeqlens = [0]
             var windowIndexId = 0
@@ -640,39 +631,14 @@ private enum Vision {
 
             // Concatenate all window indices
             let combinedWindowIndex = concatenated(windowIndex, axis: 0)
-            let cuWindowSeqlensArray = MLXArray(cuWindowSeqlens)
 
-            // Get unique values in cuWindowSeqlens
-            var seen = Set<Int>()
-            var uniqueIndices = [Int]()
-
-            for (i, value) in cuWindowSeqlens.enumerated() {
-                if !seen.contains(value) {
-                    seen.insert(value)
-                    uniqueIndices.append(i)
-                }
+            // A window that is all padding repeats the boundary before it.
+            var boundaries = [Int]()
+            for boundary in cuWindowSeqlens where boundary != boundaries.last {
+                boundaries.append(boundary)
             }
 
-            let uniqueCuWindowSeqlens = cuWindowSeqlensArray[MLXArray(uniqueIndices)]
-
-            return (combinedWindowIndex, uniqueCuWindowSeqlens)
-        }
-
-        func attentionMask(sequenceLength: Int, cuSeqlens: MLXArray) -> MLXArray {
-            // Create attention mask
-            let attentionMask = full(
-                [1, sequenceLength, sequenceLength],
-                values: false)
-
-            // Update mask for each sequence
-            let cuSeqlens = cuSeqlens.asArray(Int.self)
-            for i in 1 ..< cuSeqlens.count {
-                let start = cuSeqlens[i - 1]
-                let end = cuSeqlens[i]
-                attentionMask[0..., start ..< end, start ..< end] = MLXArray(true)
-            }
-
-            return attentionMask
+            return (combinedWindowIndex, boundaries)
         }
 
         public func callAsFunction(_ hiddenStates: MLXArray, frames: [THW]) -> MLXArray {
@@ -682,23 +648,8 @@ private enum Vision {
             // Get window indices and sequence lengths
             let (windowIndex, cuWindowSeqlens) = getWindowIndex(frames)
 
-            // prepare attention masks
             let seqLen = hiddenStates.dim(0)
-            let cuSeqlensArray = MLXArray(visionCuSeqlens(frames))
-
-            let fullAttentionMaskBool = attentionMask(
-                sequenceLength: seqLen, cuSeqlens: cuSeqlensArray)
-            let windowAttentionMaskBool = attentionMask(
-                sequenceLength: seqLen, cuSeqlens: cuWindowSeqlens)
-            let maskDtype = hiddenStates.dtype
-            let fullAttentionMask = MLX.where(
-                fullAttentionMaskBool[.newAxis, 0..., 0..., 0...],
-                MLXArray(0, dtype: maskDtype),
-                MLXArray(-10000, dtype: maskDtype))
-            let windowAttentionMask = MLX.where(
-                windowAttentionMaskBool[.newAxis, 0..., 0..., 0...],
-                MLXArray(0, dtype: maskDtype),
-                MLXArray(-10000, dtype: maskDtype))
+            let cuSeqlens = visionCuSeqlens(frames)
 
             // Reshape and reindex hidden states
             hiddenStates = hiddenStates.reshaped(seqLen / spatialMergeUnit, spatialMergeUnit, -1)
@@ -714,12 +665,9 @@ private enum Vision {
             // Process through blocks
             for (i, block) in blocks.enumerated() {
                 // Use full attention for specific blocks, window attention for others
-                let attentionMask =
-                    fullattBlockIndexes.contains(i) ? fullAttentionMask : windowAttentionMask
-
                 hiddenStates = block(
                     hiddenStates,
-                    attentionMask: attentionMask,
+                    cuSeqlens: fullattBlockIndexes.contains(i) ? cuSeqlens : cuWindowSeqlens,
                     rotaryPositionEmbedding: rotaryPosEmbReshaped
                 )
             }
