@@ -233,4 +233,10 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(schema, #""123""#))
         #expect(try !accepts(schema, #""1234""#))
     }
+
+    @Test func eightDigitEscapeInAPatternIsOneCharacter() throws {
+        let schema = #"{"type":"string","pattern":"^[\\U00010000-\\U0010FFFF]$"}"#
+        #expect(try accepts(schema, "\"\u{1F600}\""))
+        #expect(try !accepts(schema, #""A""#))
+    }
 }
