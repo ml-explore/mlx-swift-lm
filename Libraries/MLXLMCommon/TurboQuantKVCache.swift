@@ -1516,7 +1516,6 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                 case .causal:
                     scores = applyAttentionMask(scores: scores, mask: mask)
                 case .none: break
-                default: break
                 }
 
                 let attnWeights = softmax(scores, axis: -1)
