@@ -221,4 +221,10 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(schema, #""1.2-rc""#))
         #expect(try !accepts(schema, #""1.2rc""#))
     }
+
+    @Test func openRepeatInAPatternStartsTheGroupAgain() throws {
+        let schema = #"{"type":"string","pattern":"^(bc*|a){1,}$"}"#
+        #expect(try accepts(schema, #""abcca""#))
+        #expect(try !accepts(schema, #""aac""#))
+    }
 }
