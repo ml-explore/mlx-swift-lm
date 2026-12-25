@@ -271,7 +271,7 @@ let package = Package(
                 // Vendored upstream xgrammar/picojson is compiled as-is and is
                 // not warning-clean under Xcode's default warning set (e.g.
                 // -Wshorten-64-to-32). Suppress all warnings for this target so
-                // the unmodified upstream C++ does not spam consumers' builds.
+                // the upstream C++ does not spam consumers' builds.
                 // `-w` wins over any preceding -W flags. Scoped to this target
                 // only; our own shim (shim.cc) is small and stable.
                 .unsafeFlags(["-w"], .when(platforms: [.macOS, .iOS, .visionOS, .tvOS])),
