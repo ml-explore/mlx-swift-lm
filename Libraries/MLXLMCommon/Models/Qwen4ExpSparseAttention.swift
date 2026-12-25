@@ -33,13 +33,7 @@ package enum Qwen4ExpSparseAttention {
     static let defaultVariant: Variant? = {
         let architecture = GPU.deviceInfo().architecture
         guard architecture.hasPrefix("applegpu_g") else { return nil }
-        // The condition mlx uses for its NAX kernels (generation 18 for p GPUs).
-        let generation = Int(architecture.dropFirst("applegpu_g".count).prefix { $0.isNumber }) ?? 0
-        let minimum = architecture.hasSuffix("p") ? 18 : 17
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        let tensorOpsOS =
-            version.majorVersion > 26 || (version.majorVersion == 26 && version.minorVersion >= 2)
-        return generation >= minimum && tensorOpsOS ? tensorOps : simdgroupMatrix
+        return supportsNAX(architecture: architecture) ? tensorOps : simdgroupMatrix
     }()
 
     private static let lock = NSLock()

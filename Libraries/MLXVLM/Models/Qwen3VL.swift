@@ -550,18 +550,30 @@ enum Qwen3VLVision {
         return rotated.asType(tensor.dtype)
     }
 
-    /// The fused SDPA Metal kernel supports head dims 64/80/128; the vision tower's is 72
-    /// (1152/16), which otherwise falls back to composed ops that materialize the
-    /// [L, L] score matrix per head. Zero-padding Q/K/V to 80 preserves the math exactly
-    /// (padded dims contribute nothing to the dot products; `scale` is passed explicitly)
-    /// and dispatches the O(L)-memory fused kernel. Same trick as `gemma4EnsureFusedSDPA`
-    /// and mlx-vlm's Python `ensure_fused_sdpa`.
+    private static let useNAXPadding =
+        ProcessInfo.processInfo.environment["MLX_SDPA_PAD_HEAD_DIM"] == nil
+        && supportsNAX(architecture: GPU.deviceInfo().architecture)
+
+    static func fusedHeadDimension(
+        _ headDim: Int, length: Int, dtype: DType, useNAX: Bool
+    ) -> Int {
+        // MLX can cache the first image's padding decision (ml-explore/mlx#5126).
+        // Reach NAX directly for long images even when a short one came first.
+        if useNAX, headDim == 72, length >= 512, dtype == .float16 || dtype == .bfloat16 {
+            return 96
+        }
+        let fusedDims = [64, 80, 128]
+        return fusedDims.first(where: { headDim <= $0 }) ?? headDim
+    }
+
+    /// Keep the original scale and slice off the padded lanes after attention.
     fileprivate static func ensureFusedSDPA(
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
     ) -> MLXArray {
-        let fusedDims = [64, 80, 128]
-        let headDim = queries.dim(queries.ndim - 1)
-        let target = fusedDims.first(where: { headDim <= $0 }) ?? headDim
+        let headDim = queries.dim(-1)
+        let target = fusedHeadDimension(
+            headDim, length: queries.dim(2), dtype: queries.dtype,
+            useNAX: Device.defaultDevice().deviceType == .gpu && useNAXPadding)
 
         if target == headDim {
             return MLXFast.scaledDotProductAttention(

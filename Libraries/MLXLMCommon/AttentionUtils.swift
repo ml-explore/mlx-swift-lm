@@ -1,6 +1,15 @@
 import Foundation
 import MLX
 
+/// Match MLX's Metal NAX check, including the later cutoff for p GPUs.
+package func supportsNAX(architecture: String) -> Bool {
+    guard #available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *),
+        architecture.hasPrefix("applegpu_g")
+    else { return false }
+    let generation = Int(architecture.dropFirst("applegpu_g".count).prefix { $0.isNumber }) ?? 0
+    return generation >= (architecture.hasSuffix("p") ? 18 : 17)
+}
+
 /// Cache-native attention that can reuse an owner's KV without appending it again.
 package protocol SharedAttentionKVCache: KVCache {
     func updateForAttention(keys: MLXArray, values: MLXArray)
