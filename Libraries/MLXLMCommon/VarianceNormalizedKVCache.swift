@@ -11,9 +11,9 @@ extension VarianceNormalizedKVCache: SharedAttentionKVCache {
 
     package func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray?
     ) -> MLXArray {
-        quantizedRotatedAttention(queries: queries, scale: scale, mask: mask)
+        quantizedRotatedAttention(queries: queries, scale: scale, mask: mask, sinks: sinks)
     }
 }
 
@@ -901,7 +901,8 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     private func fusedRotatedAttention(
         queries: MLXArray,
         scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        sinks: MLXArray?
     ) -> MLXArray {
         var parts =
             tileSlabs.map { dequantizedRotatedRecords($0.records, dtype: queries.dtype) }
@@ -912,20 +913,23 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         let keys = parts.count == 1 ? parts[0].0 : concatenated(parts.map(\.0), axis: 2)
         let values = parts.count == 1 ? parts[0].1 : concatenated(parts.map(\.1), axis: 2)
         let output = MLXFast.scaledDotProductAttention(
-            queries: rotate(queries), keys: keys, values: values, scale: scale, mask: mask)
+            queries: rotate(queries), keys: keys, values: values, scale: scale, mask: mask,
+            sinks: sinks)
         return inverseRotate(output).asType(queries.dtype)
     }
 
     private func quantizedRotatedAttention(
         queries: MLXArray,
         scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        sinks: MLXArray?
     ) -> MLXArray {
         let valueHeadDim =
             tailValues?.dim(-1) ?? (tileSlabs.first?.records ?? pendingTiles.first)?
             .valueColumnScales.dim(-1) ?? queries.dim(-1)
         if usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim) {
-            return fusedRotatedAttention(queries: queries, scale: scale, mask: mask)
+            return fusedRotatedAttention(
+                queries: queries, scale: scale, mask: mask, sinks: sinks)
         }
         let rotatedQueries = rotate(queries)
         var scoreParts = tileSlabs.map { slab in
@@ -947,7 +951,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         let scores = applyAttentionMask(scores: concatenated(scoreParts, axis: -1), mask: mask)
         // `precise` makes MLX compute the normalization in FP32 for half/bfloat inputs. This is
         // particularly important once the score vector spans many compressed slabs.
-        let weights = softmax(scores, axis: -1, precise: true)
+        let weights = attentionWeights(scores: scores, sinks: sinks, precise: true)
 
         var start = 0
         var rotatedOutputParts: [MLXArray] = []
@@ -1071,7 +1075,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
     ) -> MLXArray {
         updateForAttention(keys: keys, values: values)
-        return attend(queries: queries, scale: scale, mask: mask)
+        return attend(queries: queries, scale: scale, mask: mask, sinks: nil)
     }
 
     public override var state: [MLXArray] {

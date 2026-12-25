@@ -1396,7 +1396,7 @@ enum TurboQuantMetalKernels {
     /// Grid: (32, totalQueries, 1)
     /// Threadgroup: (32, 1, 1)
     ///
-    /// Template params: Dim, num_blocks
+    /// Template params: Dim, HasSinks
     static let turboFlashPass2Source = """
         // num_blocks via params buffer (varies per call; see pass-1 note).
         const uint num_blocks = params[0];
@@ -1405,8 +1405,9 @@ enum TurboQuantMetalKernels {
         uint lane = thread_position_in_grid.x;
         uint q_idx = thread_position_in_grid.y;
 
-        float m = -INFINITY;
-        float l = 0.0f;
+        // A sink is a token with a score of its own and a value of zero.
+        float m = HasSinks ? sinks[q_idx] : -INFINITY;
+        float l = HasSinks ? 1.0f : 0.0f;
         float o[DIMS_PER_LANE];
         for (uint i = 0; i < DIMS_PER_LANE; i++) o[i] = 0.0f;
 
@@ -1456,7 +1457,7 @@ enum TurboQuantMetalKernels {
     /// Grid: (32, totalQueries, 1)
     /// Threadgroup: (32, 1, 1)
     ///
-    /// Template params: Dim, num_blocks
+    /// Template params: Dim, HasSinks
     static let turboFlashPass2FusedRotSource = """
         // num_blocks via params buffer (varies per call; see pass-1 note).
         const uint num_blocks = params[0];
@@ -1465,8 +1466,9 @@ enum TurboQuantMetalKernels {
         uint lane = thread_position_in_grid.x;
         uint q_idx = thread_position_in_grid.y;
 
-        float m = -INFINITY;
-        float l = 0.0f;
+        // A sink is a token with a score of its own and a value of zero.
+        float m = HasSinks ? sinks[q_idx] : -INFINITY;
+        float l = HasSinks ? 1.0f : 0.0f;
         float o[DIMS_PER_LANE];
         for (uint i = 0; i < DIMS_PER_LANE; i++) o[i] = 0.0f;
 
@@ -2045,7 +2047,7 @@ enum TurboQuantKernelOps {
     private static func dispatchFlashPass2(
         oPartials: MLXArray, mPartials: MLXArray, lPartials: MLXArray,
         dim: Int, numBlocks: Int, totalQ: Int,
-        valRotation: MLXArray? = nil
+        valRotation: MLXArray? = nil, sinks: MLXArray? = nil
     ) -> MLXArray {
         let fused = valRotation != nil
         let pass2Key = fused ? "flash_p2_fused_\(dim)" : "flash_p2_\(dim)"
@@ -2061,7 +2063,7 @@ enum TurboQuantKernelOps {
                 k = MLXFast.metalKernel(
                     name: "turbo_flash_p2_fused_\(dim)",
                     inputNames: [
-                        "o_partials", "m_partials", "l_partials", "val_rotation", "params",
+                        "o_partials", "m_partials", "l_partials", "val_rotation", "sinks", "params",
                     ],
                     outputNames: ["output"],
                     source: TurboQuantMetalKernels.turboFlashPass2FusedRotSource,
@@ -2070,7 +2072,7 @@ enum TurboQuantKernelOps {
             } else {
                 k = MLXFast.metalKernel(
                     name: "turbo_flash_p2_\(dim)",
-                    inputNames: ["o_partials", "m_partials", "l_partials", "params"],
+                    inputNames: ["o_partials", "m_partials", "l_partials", "sinks", "params"],
                     outputNames: ["output"],
                     source: TurboQuantMetalKernels.turboFlashPass2Source,
                     ensureRowContiguous: true
@@ -2083,15 +2085,16 @@ enum TurboQuantKernelOps {
         }
 
         let params = MLXArray([UInt32(numBlocks)])
+        let rowSinks = sinks ?? MLXArray.zeros([1])
         let inputs: [MLXArray] =
             fused
-            ? [oPartials, mPartials, lPartials, valRotation!, params]
-            : [oPartials, mPartials, lPartials, params]
+            ? [oPartials, mPartials, lPartials, valRotation!, rowSinks, params]
+            : [oPartials, mPartials, lPartials, rowSinks, params]
 
         return pass2Kernel(
             inputs,
             template: [
-                ("Dim", dim)
+                ("Dim", dim), ("HasSinks", sinks != nil),
             ],
             grid: (32, totalQ, 1),
             threadGroup: (32, 1, 1),
@@ -2273,7 +2276,7 @@ enum TurboQuantKernelOps {
         rotatedQueries: MLXArray, rawKeys: MLXArray,
         valPacked: MLXArray, valNorms: MLXArray, valCodebook: MLXArray,
         tokenCount: Int, repeatCount: Int, valueBits: Int, dim: Int,
-        valRotation: MLXArray? = nil, blockSize: Int? = nil
+        valRotation: MLXArray? = nil, sinks: MLXArray? = nil, blockSize: Int? = nil
     ) -> MLXArray {
         let bs = blockSize ?? flashBlockSize
         let numBlocks = (tokenCount + bs - 1) / bs
@@ -2285,7 +2288,7 @@ enum TurboQuantKernelOps {
             dim: dim, blockSize: bs)
         return dispatchFlashPass2(
             oPartials: o, mPartials: m, lPartials: l, dim: dim, numBlocks: numBlocks,
-            totalQ: totalQ, valRotation: valRotation)
+            totalQ: totalQ, valRotation: valRotation, sinks: sinks)
     }
 
     /// Flash decode, 8-bit affine K + turbo-V (single decode step, L=1).
@@ -2294,7 +2297,7 @@ enum TurboQuantKernelOps {
         kWeights: MLXArray, kScales: MLXArray, kBiases: MLXArray,
         valPacked: MLXArray, valNorms: MLXArray, valCodebook: MLXArray,
         tokenCount: Int, repeatCount: Int, valueBits: Int, dim: Int, kGroup: Int,
-        valRotation: MLXArray? = nil, blockSize: Int? = nil
+        valRotation: MLXArray? = nil, sinks: MLXArray? = nil, blockSize: Int? = nil
     ) -> MLXArray {
         let bs = blockSize ?? flashBlockSize
         let numBlocks = (tokenCount + bs - 1) / bs
@@ -2307,7 +2310,7 @@ enum TurboQuantKernelOps {
             dim: dim, kGroup: kGroup, blockSize: bs)
         return dispatchFlashPass2(
             oPartials: o, mPartials: m, lPartials: l, dim: dim, numBlocks: numBlocks,
-            totalQ: totalQ, valRotation: valRotation)
+            totalQ: totalQ, valRotation: valRotation, sinks: sinks)
     }
 
     static func turboFlashAttention(
@@ -2324,6 +2327,7 @@ enum TurboQuantKernelOps {
         valueBits: Int,
         dim: Int,
         valRotation: MLXArray? = nil,
+        sinks: MLXArray? = nil,
         blockSize: Int? = nil,
         singleDispatch: Bool? = nil,
         nr0: Int? = nil
@@ -2336,7 +2340,7 @@ enum TurboQuantKernelOps {
         let kernelSupportsSingleDispatch =
             tokenCount > 0
             && (2 ... 4).contains(keyBits) && (2 ... 4).contains(valueBits)
-            && dim > 0 && dim <= 256 && blockSize == nil
+            && dim > 0 && dim <= 256 && blockSize == nil && sinks == nil
         let defaultSingleDispatch =
             kernelSupportsSingleDispatch && tokenCount <= flashSinglePassMaxTokens
         let useSingleDispatch =
@@ -2396,7 +2400,7 @@ enum TurboQuantKernelOps {
         return dispatchFlashPass2(
             oPartials: oPartials, mPartials: mPartials, lPartials: lPartials,
             dim: dim, numBlocks: numBlocks, totalQ: totalQ,
-            valRotation: valRotation
+            valRotation: valRotation, sinks: sinks
         )
     }
 
@@ -2425,6 +2429,7 @@ enum TurboQuantKernelOps {
         queryChunkLength: Int,
         queryOffset: Int,
         valRotation: MLXArray? = nil,
+        sinks: MLXArray? = nil,
         blockSize: Int? = nil
     ) -> MLXArray {
         let blockSize = blockSize ?? flashBlockSize
@@ -2470,7 +2475,7 @@ enum TurboQuantKernelOps {
         return dispatchFlashPass2(
             oPartials: oPartials, mPartials: mPartials, lPartials: lPartials,
             dim: dim, numBlocks: numBlocks, totalQ: totalQ,
-            valRotation: valRotation
+            valRotation: valRotation, sinks: sinks
         )
     }
 
