@@ -154,7 +154,7 @@ public enum LoRATrain {
         /// number of validations batches, `0` uses the entire validation set
         public var validationBatches = 10
 
-        /// save the model every N iterations
+        /// save the model every N iterations, and after the last one
         public var saveEvery = 100
 
         /// save path for the adapter `.safetensors`
@@ -420,8 +420,11 @@ public enum LoRATrain {
                 start = Date.timeIntervalSinceReferenceDate
             }
 
-            // save adapter weights if needed
-            if let adapterURL = parameters.adapterURL, (iteration + 1) % parameters.saveEvery == 0 {
+            // save adapter weights if needed, and always after the last iteration
+            if let adapterURL = parameters.adapterURL,
+                (iteration + 1) % parameters.saveEvery == 0
+                    || iteration + 1 == parameters.iterations
+            {
                 try saveLoRAWeights(model: model, url: adapterURL)
 
                 if progress(.save(iteration: iteration, url: adapterURL)) == .stop {
