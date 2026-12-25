@@ -415,19 +415,20 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
-            let dtype = weight.dtype
             let bs = 128
             let (m, n) = (weight.dim(0), weight.dim(1))
             let padBottom = bs * scaleInv.dim(0) - m
             let padSide = bs * scaleInv.dim(1) - n
 
+            // Safetensors files load FP8 as the codes, in uint8.
             var paddedWeight = padded(
-                weight, widths: [.init((0, padBottom)), .init((0, padSide))])
+                fromFP8(weight, dtype: .bfloat16),
+                widths: [.init((0, padBottom)), .init((0, padSide))])
             paddedWeight = paddedWeight.reshaped(
                 [(m + padBottom) / bs, bs, (n + padSide) / bs, bs])
             let scaled = paddedWeight * scaleInv[0..., .newAxis, 0..., .newAxis]
             return scaled.reshaped([m + padBottom, n + padSide])[0 ..< m, 0 ..< n]
-                .asType(dtype)
+                .asType(.bfloat16)
         }
 
         var newWeights: [String: MLXArray] = [:]
