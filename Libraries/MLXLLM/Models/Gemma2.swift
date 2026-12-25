@@ -58,6 +58,13 @@ class Gemma2Attention: Module {
         queries = applyRotaryPosition(rope, to: queries, offset: offset)
         keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
+        if let cache = cache as? SharedAttentionKVCache {
+            cache.updateForAttention(keys: keys, values: values)
+            let output = cache.attend(
+                queries: queries, scale: scale, mask: mask, scoreSoftCap: logitSoftCap)
+            return wo(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
+        }
+
         queries = queries * self.scale
         if repeats > 1 {
             queries = queries.reshaped([B, nKVHeads, repeats, L, headDim])

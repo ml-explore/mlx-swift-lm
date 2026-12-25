@@ -4,10 +4,26 @@ import MLX
 /// Cache-native attention that can reuse an owner's KV without appending it again.
 package protocol SharedAttentionKVCache: KVCache {
     func updateForAttention(keys: MLXArray, values: MLXArray)
+
+    /// - Parameter scoreSoftCap: limits the scores to `cap * tanh(score / cap)` before the mask.
+    ///   The fused kernels have no cap, so capped scores are materialized.
     func attend(
         queries: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, scoreSoftCap: Float?
     ) -> MLXArray
+}
+
+extension SharedAttentionKVCache {
+    package func attend(
+        queries: MLXArray, scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        attend(queries: queries, scale: scale, mask: mask, scoreSoftCap: nil)
+    }
+}
+
+func softCapped(_ scores: MLXArray, _ cap: Float) -> MLXArray {
+    tanh(scores / cap) * cap
 }
 
 /// An owner's attention presentation, valid until its next cache update.
