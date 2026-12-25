@@ -524,7 +524,7 @@ public struct HadamardQuantizedCheckpointPolicy: Sendable {
             }
             replacements.append((path, replacement))
         }
-        model.update(modules: ModuleChildren.unflattened(replacements))
+        try replaceModules(replacements, in: model)
     }
 
     /// Checks the checkpoint's sign vectors and casts its unpacked floating-point tensors to the

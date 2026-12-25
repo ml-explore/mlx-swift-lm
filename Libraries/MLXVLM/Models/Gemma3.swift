@@ -471,7 +471,8 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
             let q = quantizationConfig?.asTuple ?? (64, 4, .affine)
 
             // Only quantize layers that actually have quantized weights
-            quantize(model: self) { path, module in
+            // The loader checks the shapes of the layers, so a failure here surfaces there.
+            try? quantizeLayers(of: self) { path, module in
                 // Check each specific layer path for quantized weights
                 let fullPath = "language_model.\(path)"
                 if weights["\(fullPath).scales"] != nil
