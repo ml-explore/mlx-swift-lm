@@ -678,6 +678,42 @@ final class ModelConversionTests: XCTestCase {
         XCTAssertEqual(standard.groupSize, 64)
     }
 
+    private final class QuantizableModel: Module, BaseLanguageModel {
+        @ModuleInfo var linear = Linear(64, 8, bias: false)
+        @ModuleInfo var embedding = Embedding(embeddingCount: 4, dimensions: 64)
+
+        func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { weights }
+    }
+
+    /// MLX accepts one group size per floating point mode, so the default must be that one.
+    func testConversionWithDefaultGroupSizeForEachMode() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(#"{"model_type": "stub"}"#.utf8)
+            .write(to: source.appendingPathComponent("config.json"))
+        let weights = QuantizableModel().parameters().flattened()
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: weights),
+            url: source.appendingPathComponent("model.safetensors"))
+
+        let groupSizes: [(QuantizationMode, Int)] = [
+            (.affine, 64), (.mxfp4, 32), (.mxfp8, 32), (.nvfp4, 16),
+        ]
+        for (mode, groupSize) in groupSizes {
+            let output = directory.appendingPathComponent("\(mode)")
+            _ = try convert(
+                modelDirectory: source, model: QuantizableModel(), to: output,
+                mode: mode)
+            let config = try JSONSerialization.jsonObject(
+                with: Data(contentsOf: output.appendingPathComponent("config.json")))
+            let quantization = try XCTUnwrap(
+                (config as? [String: Any])?["quantization"] as? [String: Any])
+            XCTAssertEqual(quantization["group_size"] as? Int, groupSize, "\(mode)")
+        }
+    }
+
     /// Regression: an invalid per-layer override must throw, not be silently dropped.
     func testInvalidPerLayerOverrideThrowsBeforeConversion() {
         let model = StubConversionModel(inputWidth: 32)

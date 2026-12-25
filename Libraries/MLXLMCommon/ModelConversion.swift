@@ -888,7 +888,9 @@ private func defaultModelConversionBits(for mode: QuantizationMode) -> Int {
 
 private func defaultModelConversionGroupSize(for mode: QuantizationMode) -> Int {
     switch mode {
-    case .mxfp4, .mxfp8, .nvfp4:
+    case .nvfp4:
+        16
+    case .mxfp4, .mxfp8:
         32
     case .affine:
         64
