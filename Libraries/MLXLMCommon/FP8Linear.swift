@@ -29,6 +29,11 @@ package final class FP8Linear: QuantizedLinear {
         freeze()
     }
 
+    /// The weights in `bfloat16`, twice the size of the codes.
+    var decodedWeight: MLXArray {
+        fromFP8(weight.view(dtype: .uint8), dtype: .bfloat16) * outputScale
+    }
+
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = super.callAsFunction(x)
         return (y * outputScale).asType(y.dtype)
