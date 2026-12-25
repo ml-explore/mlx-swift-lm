@@ -18,8 +18,9 @@ import MLXNN
 /// Optional capabilities that the library detects with `as?`:
 /// - `LoRAModel` and `SuppressedTokensProviding` are forwarded.
 /// - `PreparedInputSplitting`, `SpeculativeCacheRewindModel`, and
-///   `ModelComponentsProviding` are not: conformance cannot depend on the wrapped model,
-///   and conforming with a no-op would change behavior.
+///   `ModelComponentsProviding` are not: this class is not generic, so its conformance
+///   cannot depend on the wrapped model, and conforming with a no-op would change behavior.
+///   ``ScriptedLogitsModel`` is generic in the wrapped model and forwards the ones it can.
 open class ForwardingLanguageModel: Module, LanguageModel, LoRAModel, SuppressedTokensProviding {
 
     public let wrapped: any LanguageModel

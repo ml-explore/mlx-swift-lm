@@ -15,10 +15,11 @@ It is available as a library so that downstream consumers
 can make use of it as well.
 
 Status: Tokenizers are built and integrated into the local tests.
-Scripted models follow transcripts with text and tool calls.
+Scripted models follow transcripts with text, tool calls, and synthetic
+images and video, through a real VLM processor.
 
-Planned: reasoning in transcripts, Harmony tool calls, and speculative
-decoding scenarios.
+Planned: reasoning in transcripts, Harmony tool calls, audio models, and
+speculative decoding scenarios.
 
 ## Pieces
 
@@ -46,6 +47,10 @@ decoding scenarios.
   back.
 - `ChatMLTemplate` — plain ChatML (`<|im_start|>user\n` … `<|im_end|>`). Tools
   and tool calls throw `unsupported` until family variants arrive.
+- `MediaPlaceholders` — what a template writes for image, video, and audio
+  content parts, such as `.qwenVL` or `.gemma4`. Pass it as `media:` to either
+  template. A template without placeholders throws on media rather than
+  dropping it.
 
 ### Scripted Models
 
@@ -59,16 +64,19 @@ decoding scenarios.
 - `ScriptedLogitsModel` — wraps a small random-weight model and raises the
   scripted token above each logits row's maximum. The wrapped model does the
   real cache and prefill work, and samplers still see a full distribution.
-  `Margin.dominant` keeps the script under any sampler; `.plausible` lets
-  processors override it.
+  `ScriptedMargin.dominant` keeps the script under any sampler; `.plausible` lets
+  processors override it. It is generic in the wrapped model and has the
+  capabilities the library checks for, such as `PreparedInputSplitting`, exactly
+  when the wrapped model does, so cache reuse follows the real model's path.
 - `TurnScripts` — finds the turn and position. Each assistant turn starts
   after the template's generation prompt, and the script is indexed by
   position from there. The prompt's last user message picks the turn, so a
   turn that `ChatSession` drops (empty, cancelled) does not replay. After the
   script, stop tokens, the turn marker, and `blockedTokens` are blocked until
-  the turn ends. `ScriptedScenario` blocks the tool call tags and its
-  `specials`, so a parser never sees an unscripted call. A
-  turn past the end of the transcript emits EOS at once.
+  the turn ends. `ScriptedScenario` blocks the template's special tokens
+  (role markers, tool call tags, media placeholders) and its `specials`, so a
+  parser never sees an unscripted call and a processor never counts a stray
+  image token. A turn past the end of the transcript emits EOS at once.
 - `TranscriptKVCache` — the tokens the model has processed, kept as the last
   cache entry. Generation trims and copies it with the rest of the cache, so
   the position stays right after rewinds and speculative rejection.
@@ -129,6 +137,45 @@ let session = scenario.chatSession()
 let reply = try await session.respond(to: "What time is it?")  // "It is 11:35am."
 #expect(scenario.toolDispatcher.isComplete)
 ```
+
+## Media
+
+User turns can carry synthetic media: `ScriptedImage` (solid or gradient, as a
+`CIImage`, a PNG file, or an array), `ScriptedVideo` (timed frames), and
+`ScriptedAudio` (a tone or silence, as samples or a WAV file). Each is a
+description, so the scenario and the test make identical input.
+
+Images and video need a real input processor. Audio does not: the default
+`ScriptedInputProcessor` decodes it with the scenario's `processing.audio` and
+passes the samples as `LMInput.audio`, so a test can see what reaches the model
+before any audio model exists. In-memory samples are used as they are, so set
+`processing.audio.sampleRate` to match them.
+
+For images and video, the async `ScriptedScenario` initializer
+takes one, with its message generator and an inner model built from the
+tokenizer, so the model's media token ids match the vocabulary:
+
+```swift
+let scenario = try await ScriptedScenario(
+    transcript: Transcript([
+        .user("What color is this?", images: [.solid(.red)]),
+        .assistant("It is red."),
+    ]),
+    template: MinimalChatTemplate(media: .qwenVL),
+    messageGenerator: Qwen2VLMessageGenerator(),
+    processor: { try Qwen25VLProcessor(config, tokenizer: $0) },
+    innerModel: { tokenizer in tinyQwen25VL(tokenizer: tokenizer) })
+
+let session = scenario.chatSession()
+let reply = try await session.respond(toUserTurn: scenario.transcript.userTurns[0])
+```
+
+The scenario's `processing` defaults to no resize. `ChatSession` otherwise
+resizes images to 512x512, which changes how many tokens they take, and the
+prompt endings are computed with the scenario's setting. `ForwardCall.media`
+records the media each prefill received: image, video, and audio shapes, and
+each item's `THW` grid in the processor's units (patches for Qwen-VL, pixels
+for Gemma 4).
 
 ## Damaged output
 

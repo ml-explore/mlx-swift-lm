@@ -343,7 +343,8 @@ struct D1Tests {
     @Test("cap_pixels scales images down to a megapixel")
     func capPixels() throws {
         // RGBA decodes to RGB; a small image keeps its size.
-        let rgba = try RGB8Image(.array(MLXArray.zeros([50, 100, 4], type: UInt8.self)))
+        let rgba = try RGB8Image(
+            .array(MLXArray.zeros([50, 100, 4], type: UInt8.self).materialized()))
         #expect(rgba.width == 100 && rgba.height == 50 && rgba.bytes.count == 100 * 50 * 3)
         #expect(D1Prompt.capPixels(OrientedImage(rgba)) == rgba)
 

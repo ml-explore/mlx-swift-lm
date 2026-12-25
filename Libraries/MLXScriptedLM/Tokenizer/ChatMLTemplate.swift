@@ -21,9 +21,18 @@ public struct ChatMLTemplate: ScriptedChatTemplate {
     public static let imStart = "<|im_start|>"
     public static let imEnd = "<|im_end|>"
 
-    public init() {}
+    /// Renders media content parts, or `nil` to reject them.
+    public let media: MediaPlaceholders?
 
-    public var specialTokens: [String] { [Self.imStart, Self.imEnd] }
+    /// - Parameter media: placeholders for media content parts, such as
+    ///   ``MediaPlaceholders/qwenVL``.
+    public init(media: MediaPlaceholders? = nil) {
+        self.media = media
+    }
+
+    public var specialTokens: [String] {
+        [Self.imStart, Self.imEnd] + (media?.specialTokens ?? [])
+    }
     public var corpus: [String] { ["system\n", "user\n", "assistant\n", "tool\n"] }
     public var endOfTurnToken: String? { Self.imEnd }
 
@@ -47,7 +56,7 @@ public struct ChatMLTemplate: ScriptedChatTemplate {
             segments.append(Self.imStart)
             segments.append(role + "\n")
 
-            let content = ScriptedTemplateMessage.content(of: message)
+            let content = try ScriptedTemplateMessage.content(of: message, media: media)
             if !content.isEmpty {
                 segments.append(content)
             }

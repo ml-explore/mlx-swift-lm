@@ -1635,8 +1635,9 @@ struct D1OmniTests {
                 return error as? DecisionError
             }
         }
-        let image = UserInput.Image.array(zeros([8, 8, 3], dtype: .uint8))
-        let both = await error(images: [image], audio: .array(zeros([16000], dtype: .int16)))
+        let image = UserInput.Image.array(zeros([8, 8, 3], dtype: .uint8).materialized())
+        let both = await error(
+            images: [image], audio: .array(zeros([16000], dtype: .int16).materialized()))
         #expect(both == .imagesWithAudio)
         for url in [empty, garbage, directory.appending(component: "no.wav")] {
             let failure = await error(audio: .url(url))
@@ -1645,7 +1646,7 @@ struct D1OmniTests {
                 Issue.record("\(url.lastPathComponent): \(String(describing: failure))")
             }
         }
-        let failure = await error(images: [.array(zeros([0, 8, 3], dtype: .uint8))])
+        let failure = await error(images: [.array(zeros([0, 8, 3], dtype: .uint8).materialized())])
         if case .invalidImage = failure {
         } else {
             Issue.record("empty image: \(String(describing: failure))")

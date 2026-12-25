@@ -1630,7 +1630,7 @@ public class ChatSessionTests: XCTestCase {
             }
         }
         var iterator = observations.makeAsyncIterator()
-        let first = await iterator.next()
+        let first: Void? = await iterator.next()
         XCTAssertNotNil(first)
         task.cancel()
         _ = await task.result
@@ -3978,7 +3978,8 @@ public class ChatSessionTests: XCTestCase {
         let container = ModelContainer(context: context)
         let session = ChatSession(
             container, generateParameters: GenerateParameters(maxTokens: 3, temperature: 0))
-        _ = try await session.respond(to: "inspect this", image: .array(MLXArray([Float(0)])))
+        _ = try await session.respond(
+            to: "inspect this", image: .array(MLXArray([Float(0)]).materialized()))
         XCTAssertTrue(vision.isLoaded)
 
         let evicted = await container.evict([.vision])

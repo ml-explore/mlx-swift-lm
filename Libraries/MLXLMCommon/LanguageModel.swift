@@ -103,7 +103,7 @@ package func filterLMHeadWeights(
 }
 
 /// Time/Height/Width struct to represent information about input images.
-public struct THW: Sendable {
+public struct THW: Sendable, Hashable {
 
     public let t: Int
     public let h: Int
