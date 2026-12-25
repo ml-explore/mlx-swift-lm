@@ -171,14 +171,33 @@ func convertValueWithTypes(_ value: String, types: [String]) -> any Sendable {
 func convertParameterValue(
     _ value: String, paramName: String, funcName: String, tools: [[String: any Sendable]]?
 ) -> any Sendable {
+    let (schema, defs) = parameterSchema(paramName, funcName: funcName, tools: tools)
+    return ToolArgumentNormalization.normalize(.string(value), schema: schema, defs: defs)
+        .sendableValue
+}
+
+/// Same as ``convertParameterValue(_:paramName:funcName:tools:)``, for dialects that write strings
+/// without quotes.
+func convertUnquotedParameterValue(
+    _ value: String, paramName: String, funcName: String, tools: [[String: any Sendable]]?
+) -> any Sendable {
+    let (schema, defs) = parameterSchema(paramName, funcName: funcName, tools: tools)
+    return ToolArgumentNormalization.normalizeUnquoted(value, schema: schema, defs: defs)
+        .sendableValue
+}
+
+/// The declared schema of a parameter, and the `$defs` its references point into.
+func parameterSchema(
+    _ paramName: String, funcName: String, tools: [[String: any Sendable]]?
+) -> (schema: [String: any Sendable]?, defs: [String: any Sendable]?) {
     guard let tools,
         let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools),
         let properties = parameters["properties"] as? [String: any Sendable]
-    else { return value }
-    return ToolArgumentNormalization.normalize(
-        .string(value), schema: properties[paramName] as? [String: any Sendable],
-        defs: parameters["$defs"] as? [String: any Sendable]
-    ).sendableValue
+    else { return (nil, nil) }
+    return (
+        properties[paramName] as? [String: any Sendable],
+        parameters["$defs"] as? [String: any Sendable]
+    )
 }
 
 // MARK: - String Utilities

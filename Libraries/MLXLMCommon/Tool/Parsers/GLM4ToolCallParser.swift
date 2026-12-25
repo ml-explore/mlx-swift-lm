@@ -71,8 +71,14 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
             let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 
+            let (schema, defs) = parameterSchema(key, funcName: funcName, tools: tools)
+
             if isStringType(funcName: funcName, argName: key, tools: tools) {
                 arguments[key] = value
+            } else if ToolArgumentNormalization.isNullableString(schema, defs: defs) {
+                arguments[key] =
+                    ToolArgumentNormalization.normalizeUnquoted(value, schema: schema, defs: defs)
+                    .sendableValue
             } else if getParameterType(funcName: funcName, paramName: key, tools: tools) == nil {
                 arguments[key] = tryParseJSON(trimmed) ?? value
             } else {

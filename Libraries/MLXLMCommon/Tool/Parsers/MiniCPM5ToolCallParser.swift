@@ -61,19 +61,23 @@ public struct MiniCPM5ToolCallParser: ToolCallParser, Sendable {
             // Trim a plain value, in case the model adds spaces or newlines around it.
             let valueSlice = paramSection[paramNameEnd.upperBound ..< paramEnd.lowerBound]
             let rawValue: String
+            let isQuoted: Bool
             if valueSlice.hasPrefix(Self.cdataOpen), valueSlice.hasSuffix(Self.cdataClose) {
                 rawValue = String(
                     valueSlice.dropFirst(Self.cdataOpen.count).dropLast(Self.cdataClose.count))
+                isQuoted = true
             } else {
                 rawValue = String(valueSlice.trimmingWhitespace())
+                isQuoted = false
             }
 
             // Coerce the value using the tool schema (e.g. string -> number/bool).
             let paramSchema = paramConfig[paramName] as? [String: any Sendable]
-            arguments[paramName] =
-                ToolArgumentNormalization.normalize(
-                    .string(rawValue), schema: paramSchema
-                ).sendableValue
+            let value =
+                isQuoted
+                ? ToolArgumentNormalization.normalize(.string(rawValue), schema: paramSchema)
+                : ToolArgumentNormalization.normalizeUnquoted(rawValue, schema: paramSchema)
+            arguments[paramName] = value.sendableValue
 
             searchRange = paramEnd.upperBound ..< paramSection.endIndex
         }

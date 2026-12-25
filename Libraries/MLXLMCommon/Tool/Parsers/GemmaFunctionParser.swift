@@ -93,6 +93,8 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         }
 
         let literal = String(rawValue)
+        // Strings have markers in this dialect, so a bare `null` is never text.
+        if literal == "null" { return NSNull() }
         guard let declaredType = getParameterType(funcName: funcName, paramName: key, tools: tools)
         else {
             return parseStructured(literal, marker: marker) ?? literal

@@ -28,6 +28,35 @@ enum ToolArgumentNormalization {
             function: .init(name: call.function.name, arguments: arguments), id: call.id)
     }
 
+    /// Reads a value of a dialect that writes strings without quotes. There the text `null`
+    /// means null wherever the schema allows it, also next to a string.
+    static func normalizeUnquoted(
+        _ text: String, schema: [String: any Sendable]?, defs: [String: any Sendable]? = nil
+    ) -> JSONValue {
+        if text.lowercased() == "null", let schema = resolve(schema, defs: defs),
+            declaredTypes(schema, depth: 0)?.contains("null") == true
+        {
+            return .null
+        }
+        return normalize(.string(text), schema: schema, defs: defs)
+    }
+
+    /// Whether the schema allows a string or null and nothing else.
+    static func isNullableString(
+        _ schema: [String: any Sendable]?, defs: [String: any Sendable]? = nil
+    ) -> Bool {
+        resolve(schema, defs: defs).flatMap { declaredTypes($0, depth: 0) } == ["string", "null"]
+    }
+
+    private static func resolve(
+        _ schema: [String: any Sendable]?, defs: [String: any Sendable]?
+    ) -> [String: any Sendable]? {
+        guard let ref = schema?["$ref"] as? String, ref.hasPrefix("#/$defs/"),
+            let def = defs?[String(ref.dropFirst("#/$defs/".count))] as? [String: any Sendable]
+        else { return schema }
+        return def
+    }
+
     /// `defs` is the root `$defs` of the tool's parameters, which local
     /// `#/$defs/NAME` references (nested `@Generable` types) point into.
     static func normalize(
@@ -38,12 +67,7 @@ enum ToolArgumentNormalization {
         case .string, .array, .object: break
         default: return value
         }
-        var schema = schema
-        if let ref = schema?["$ref"] as? String, ref.hasPrefix("#/$defs/"),
-            let def = defs?[String(ref.dropFirst("#/$defs/".count))] as? [String: any Sendable]
-        {
-            schema = def
-        }
+        let schema = resolve(schema, defs: defs)
         if schema?["type"] as? String == "string" { return value }
         guard depth < 32, let schema, let types = declaredTypes(schema, depth: depth) else {
             return value

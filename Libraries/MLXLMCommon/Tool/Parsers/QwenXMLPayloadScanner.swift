@@ -242,7 +242,7 @@ extension QwenXMLPayloadScanner.Payload {
             // reference implementation, which formats values on their own line).
             if value.hasPrefix("\n") { value = String(value.dropFirst()) }
             if value.hasSuffix("\n") { value = String(value.dropLast()) }
-            arguments[parameter.name] = convertParameterValue(
+            arguments[parameter.name] = convertUnquotedParameterValue(
                 value, paramName: parameter.name, funcName: name, tools: tools)
         }
         return ToolCall(function: .init(name: name, arguments: arguments))

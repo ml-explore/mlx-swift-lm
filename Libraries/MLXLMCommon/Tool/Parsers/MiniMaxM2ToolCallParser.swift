@@ -71,9 +71,8 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
             // Get types from schema for this parameter
             let paramSchema = paramConfig[paramName] as? [String: any Sendable]
             arguments[paramName] =
-                ToolArgumentNormalization.normalize(
-                    .string(paramValue), schema: paramSchema
-                ).sendableValue
+                ToolArgumentNormalization.normalizeUnquoted(paramValue, schema: paramSchema)
+                .sendableValue
 
             searchRange = paramEnd.upperBound ..< paramSection.endIndex
         }
