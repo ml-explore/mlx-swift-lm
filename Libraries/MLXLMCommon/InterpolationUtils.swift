@@ -2,7 +2,7 @@
 //  InterpolationUtils.swift
 //  mlx-swift-lm
 //
-//  Bicubic and Nearest interpolation using Metal kernels.
+//  Bicubic and nearest interpolation with optional Metal kernels.
 //  Port of the Python MLX interpolation kernels.
 //  https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/models/kernels.py
 //
@@ -253,9 +253,48 @@ private func getOptimalThreadgroup(outW: Int, outH: Int) -> (Int, Int, Int) {
     return (width, height, 1)
 }
 
+/// Apply one axis of the separable cubic filter. Only the tap table depends on the
+/// image dimensions. Pixel data stays in MLX, including for noncontiguous inputs.
+private func bicubicLastAxis(
+    _ x: MLXArray, output: Int, filterScale: Float, alignCorners: Bool
+) -> MLXArray {
+    let input = x.dim(-1)
+    if output == 0 { return x[.ellipsis, ..<0] }
+    let support = 2 * filterScale
+    let taps = min(input, Int(ceil(2 * support)))
+    var indices = [Int32](repeating: 0, count: output * taps)
+    var weights = [Float](repeating: 0, count: output * taps)
+    for i in 0 ..< output {
+        let center =
+            alignCorners
+            ? Float(i) * Float(input - 1) / Float(output - 1)
+            : (Float(i) + 0.5) / Float(output) * Float(input) - 0.5
+        let start = max(0, Int(floor(center - support)) + 1)
+        let end = min(input, start + taps, Int(floor(center + support)) + 1)
+        var sum: Float = 0
+        for j in start ..< end {
+            let d = abs(Float(j) - center) / filterScale
+            // The Metal kernel uses the Keys cubic with a = -0.5.
+            let w =
+                d <= 1
+                ? (1.5 * d - 2.5) * d * d + 1
+                : ((-0.5 * d + 2.5) * d - 4) * d + 2
+            let index = i * taps + j - start
+            indices[index] = Int32(j)
+            weights[index] = w
+            sum += w
+        }
+        if sum > 1e-8 {
+            for j in start ..< end { weights[i * taps + j - start] /= sum }
+        }
+    }
+    let pixels = x.take(MLXArray(indices).reshaped(output, taps), axis: -1)
+    return (pixels * MLXArray(weights).reshaped(output, taps)).sum(axis: -1)
+}
+
 // MARK: - Public Interpolation Functions
 
-/// Bicubic interpolation using MLX Metal kernel.
+/// Bicubic interpolation.
 ///
 /// - Parameters:
 ///   - x: Input tensor of shape [B, C, H, W]
@@ -306,6 +345,15 @@ public func bicubicInterpolate(
     // When downsampling with antialias, PyTorch expands the filter support
     let filterScaleH: Float = (antialias && scaleH < 1.0) ? (1.0 / scaleH) : 1.0
     let filterScaleW: Float = (antialias && scaleW < 1.0) ? (1.0 / scaleW) : 1.0
+
+    if !canUseMetalKernels {
+        let align = alignCorners && outW > 1 && outH > 1
+        let rows = bicubicLastAxis(
+            x.asType(.float32), output: outW, filterScale: filterScaleW, alignCorners: align)
+        let columns = bicubicLastAxis(
+            rows.swappedAxes(2, 3), output: outH, filterScale: filterScaleH, alignCorners: align)
+        return columns.swappedAxes(2, 3).asType(x.dtype)
+    }
 
     // Create parameters tensor
     let params = MLXArray(
@@ -372,7 +420,7 @@ public func bicubicInterpolate(
     )
 }
 
-/// Nearest neighbor interpolation using MLX Metal kernel.
+/// Nearest neighbor interpolation.
 ///
 /// - Parameters:
 ///   - x: Input tensor of shape [B, C, H, W]
@@ -403,6 +451,14 @@ public func nearestInterpolate(
         outW = Int(Float(inW) * scaleFactor.1)
     } else {
         fatalError("Either size or scaleFactor must be specified")
+    }
+
+    if !canUseMetalKernels {
+        func indices(_ input: Int, _ output: Int) -> MLXArray {
+            let positions = arange(output, dtype: .float32) * (Float(input) / Float(output))
+            return clip(positions.asType(.int32), max: input - 1)
+        }
+        return x.take(indices(inH, outH), axis: 2).take(indices(inW, outW), axis: 3)
     }
 
     // Create dimensions tensor

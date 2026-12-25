@@ -13,7 +13,7 @@ import MLXNN
 /// via `update(modules:)`. Only overrides `callAsFunction` to insert the rotation
 /// step before the standard quantized matmul.
 ///
-/// Rotation is applied to activations at runtime via a Metal kernel, preserving
+/// Rotation is applied to activations at runtime, preserving
 /// the quantization-friendly properties of the original weights.
 open class RotateQuantizedLinear: QuantizedLinear, RotationStatePreparing {
 
@@ -69,9 +69,8 @@ open class RotateQuantizedLinear: QuantizedLinear, RotationStatePreparing {
 
     /// Forward pass: applies pairwise Givens rotation then quantized matmul.
     ///
-    /// Computes `y = quantizedMM(rotate(x), W)` where the rotation fuses
-    /// channel scaling and Givens rotations in a single Metal kernel. No
-    /// mutable state is read or written by this method.
+    /// Computes `y = quantizedMM(rotate(x), W)`. On Metal a single kernel
+    /// fuses channel scaling and Givens rotations.
     open override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let shape = x.shape
         let rotated = dispatchPairwiseRotation(

@@ -354,6 +354,10 @@ public class ParoQuantTests: XCTestCase {
                     let y = rot.rotate(x)
                     XCTAssertEqual(y.dtype, dtype)
 
+                    let cpu = Device.withDefaultDevice(.cpu) { rot.rotate(x) }
+                    XCTAssertEqual(cpu.dtype, dtype)
+                    XCTAssertLessThan(relativeRMSError(expected, cpu), tolerance)
+
                     let relError = relativeRMSError(expected, y)
                     XCTAssertLessThan(
                         relError, tolerance,
