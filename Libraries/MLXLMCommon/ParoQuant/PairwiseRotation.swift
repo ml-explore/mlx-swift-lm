@@ -318,7 +318,7 @@ nonisolated func assertRotationGeometry(dims: Int, groupSize: Int, krot: Int) {
 
 /// Dispatch the pairwise rotation on a 2-D `[batch, dim]` activation.
 ///
-/// groupSize == 128 takes the simdgroup-resident kernel (2 pair slots per
+/// On Metal, groupSize == 128 takes the simdgroup-resident kernel (2 pair slots per
 /// lane, no CTA rendezvous); any other groupSize the generic kernel, which is
 /// specialised on the group size. Both kernels are instantiated for
 /// float16, bfloat16 and float32 activations. Shared by `PairwiseRotation`
@@ -336,6 +336,23 @@ nonisolated func dispatchPairwiseRotation(
     let dim = state.scalesFlat.dim(0)
     assertRotationGeometry(dims: dim, groupSize: groupSize, krot: krot)
     let numGroups = dim / groupSize
+    if !canUseMetalKernels {
+        // Pair indices are local to each group. Gather both inputs before writing the round.
+        let base = (arange(numGroups) * groupSize).reshaped(numGroups, 1)
+        var x = flat.asType(.float32) * state.scalesFlat.asType(.float32)
+        for k in 0 ..< krot {
+            let pairs = state.packedPairs[k].reshaped(numGroups, groupSize / 2)
+            let i = (base + (pairs & 0xFFFF)).reshaped(-1)
+            let j = (base + (pairs >> 16)).reshaped(-1)
+            let a = x.take(i, axis: 1)
+            let b = x.take(j, axis: 1)
+            let c = state.cosTheta[k].asType(.float32)
+            let s = state.sinTheta[k].asType(.float32)
+            let rotated = concatenated([a * c + b * s, b * c - a * s], axis: 1)
+            x = putAlong(x, concatenated([i, j]).reshaped(1, -1), values: rotated, axis: 1)
+        }
+        return x.asType(flat.dtype)
+    }
     let tile = batch <= 1 ? 1 : 4
     let params = MLXArray([Int32(batch), Int32(dim), Int32(krot), Int32(groupSize)])
 
@@ -511,9 +528,8 @@ public class PairwiseRotation: Module, RotationStatePreparing {
     /// unchanged (guarded in `dispatchPairwiseRotation`). No mutable state
     /// is read or written by this method.
     ///
-    /// Kernel selection lives in `dispatchPairwiseRotation`: groupSize == 128
-    /// takes the simdgroup-resident kernel, any other group size the generic
-    /// fallback specialised on that size.
+    /// On Metal a group size of 128 uses the simdgroup kernel. Other devices
+    /// use MLX gather and scatter operations for every group size.
     public func rotate(_ x: MLXArray) -> MLXArray {
         let shape = x.shape
         return dispatchPairwiseRotation(

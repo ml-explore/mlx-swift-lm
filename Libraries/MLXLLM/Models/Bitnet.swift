@@ -141,8 +141,20 @@ class BitLinear: Module {
         return outputs
     }
 
+    private func unpackedMatmul(_ x: MLXArray) -> MLXArray {
+        // Each two-bit plane of the packed matrix is a consecutive block of output rows.
+        let input = x.asType(.float32)
+        let blocks = (0 ..< 4).map { plane in
+            let codes = (weight >> (2 * plane)) & 3
+            return matmul(input, (codes.asType(.float32) - 1).T)
+        }
+        let output = concatenated(blocks, axis: -1)[.ellipsis, ..<outFeatures]
+        let scale = weightScale.asType(.float32).reshaped(-1)[0]
+        return (output * (invertWeightScales ? 1 / scale : scale)).asType(x.dtype)
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var y = executeMatmulKernel(x, weight)
+        var y = canUseMetalKernels ? executeMatmulKernel(x, weight) : unpackedMatmul(x)
 
         if let bias {
             y = y + bias
