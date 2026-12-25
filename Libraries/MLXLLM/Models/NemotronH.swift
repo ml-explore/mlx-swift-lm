@@ -671,11 +671,8 @@ private class NemotronHBackbone: Module {
 
         // Create attention mask using the first attention layer's cache
         let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode = {
-            guard let cacheIdx = firstAttentionCacheIndex,
-                let cache = cache,
-                cacheIdx < cache.count
-            else { return .none }
-            return createAttentionMask(h: hidden, cache: cache[cacheIdx])
+            guard let cacheIdx = firstAttentionCacheIndex else { return .none }
+            return createAttentionMask(h: hidden, cache: cache?[cacheIdx])
         }()
 
         // Create SSM mask using the first Mamba layer's cache

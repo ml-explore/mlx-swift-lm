@@ -471,10 +471,10 @@ private class AfMoEModelInner: Module {
         let faMask = createAttentionMask(h: h, cache: layerCache?[faIdx])
 
         var swaMask: MLXFast.ScaledDotProductAttentionMaskMode = .none
-        if let swaIdx = swaIdx, let layerCache = layerCache {
+        if let swaIdx {
             // Create mask with sliding window
             swaMask = createAttentionMask(
-                h: h, cache: layerCache[swaIdx], windowSize: slidingWindow)
+                h: h, cache: layerCache?[swaIdx], windowSize: slidingWindow)
         }
 
         for (i, layer) in layers.enumerated() {
