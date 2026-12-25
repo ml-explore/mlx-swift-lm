@@ -227,4 +227,10 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(schema, #""abcca""#))
         #expect(try !accepts(schema, #""aac""#))
     }
+
+    @Test func overlappingAlternativesInAPatternKeepTheirLimit() throws {
+        let schema = #"{"type":"string","pattern":"^([0-9]|[0-9]{1,3})$"}"#
+        #expect(try accepts(schema, #""123""#))
+        #expect(try !accepts(schema, #""1234""#))
+    }
 }
