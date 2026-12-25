@@ -192,20 +192,26 @@ struct JSONSchemaConformanceTests {
         }
     }
 
-    // The cases below are open in xgrammar. Each records a known issue until a vendored update
-    // fixes it, and then fails so the expectation can move to the passing tests above.
-
     @Test func referencedArrayLeavesOtherArraysOpen() throws {
         let schema = """
             {"type":"object","properties":{"fromRef":{"$ref":"#/$defs/list"},\
             "inline":{"type":"array"}},"required":["fromRef","inline"],\
             "$defs":{"list":{"type":"array"}}}
             """
-        withKnownIssue("xgrammar caches the referenced rule under the inline schema's key") {
-            let accepted = try accepts(schema, #"{"fromRef":[],"inline":[1]}"#)
-            #expect(accepted)
-        }
+        #expect(try accepts(schema, #"{"fromRef":[],"inline":[1]}"#))
     }
+
+    @Test func referencedObjectLeavesOtherObjectsOpen() throws {
+        let schema = """
+            {"type":"object","properties":{"fromRef":{"$ref":"#/$defs/map"},\
+            "inline":{"type":"object"}},"required":["fromRef","inline"],\
+            "$defs":{"map":{"type":"object"}}}
+            """
+        #expect(try accepts(schema, #"{"fromRef":{},"inline":{"a":1}}"#))
+    }
+
+    // The cases below are open in xgrammar. Each records a known issue until a vendored update
+    // fixes it, and then fails so the expectation can move to the passing tests above.
 
     @Test func prefixItemsAcceptTrue() throws {
         withKnownIssue("xgrammar rejects a boolean schema in prefixItems") {
