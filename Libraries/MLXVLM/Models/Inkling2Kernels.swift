@@ -1121,7 +1121,8 @@ private let depthMixSource = """
             }
         }
 
-        threadgroup float outs[NORM_OUT ? Q * D : 1];
+        // Private to the thread: threadgroup memory can't hold Q rows of a wide model.
+        float outs[NORM_OUT ? Q * ((D + TG - 1) / TG) : 1];
         float sq[Q];
         for (int j = 0; j < Q; j++) {
             sq[j] = 0.0f;
@@ -1135,7 +1136,7 @@ private let depthMixSource = """
                     o += w[i * Q + j] * blocks[(size_t(i) * rows + row) * D + d];
                 }
                 if (NORM_OUT) {
-                    outs[j * D + d] = o;
+                    outs[d / TG * Q + j] = o;
                     sq[j] += o * o;
                 } else {
                     readout[(size_t(row) * Q + j) * D + d] = TO(o);
@@ -1169,7 +1170,7 @@ private let depthMixSource = """
         for (int d = tid; d < D; d += TG) {
             for (int j = 0; j < Q; j++) {
                 const float g = float(norm_weight[(NW == 1 ? 0 : j) * D + d]);
-                const T y = T(g * (outs[j * D + d] * invs[j]));
+                const T y = T(g * (outs[d / TG * Q + j] * invs[j]));
                 readout[(size_t(row) * Q + j) * D + d] = TO(y);
                 if (F32_COPY) {
                     readout_f32[(size_t(row) * Q + j) * D + d] = float(y);

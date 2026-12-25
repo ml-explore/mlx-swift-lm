@@ -525,10 +525,13 @@ struct Inkling2KernelTests {
         }
     }
 
-    @Test("The depth mix matches the softmax over the blocks and the residual")
-    func depthMix() {
+    /// 2304 and 4608 are the widths of Inkling 2 Mini and Small.
+    @Test(
+        "The depth mix matches the softmax over the blocks and the residual",
+        arguments: [320, 2304, 4608])
+    func depthMix(d: Int) {
         MLXRandom.seed(7)
-        let (rows, d, k, q) = (2, 320, 3, 3)
+        let (rows, k, q) = (2, 3, 3)
         let blocks = MLXRandom.normal([k, rows, d])
         let base = MLXRandom.normal([rows, d]).asType(.bfloat16)
         let x = MLXRandom.normal([rows, d]).asType(.bfloat16)
