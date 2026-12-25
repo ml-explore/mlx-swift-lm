@@ -147,6 +147,10 @@ public class Gemma2ModelInner: Module {
     fileprivate let norm: Gemma.RMSNorm
 
     let hiddenScale: Float
+    let slidingWindow: Int
+
+    /// Layers alternate between sliding window and full attention, as in transformers.
+    static func usesSlidingWindow(layer: Int) -> Bool { layer.isMultiple(of: 2) }
 
     public init(_ args: Gemma2Configuration) {
         precondition(args.vocabularySize > 0)
@@ -155,6 +159,7 @@ public class Gemma2ModelInner: Module {
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
 
         self.hiddenScale = pow(Float(args.hiddenSize), 0.5)
+        self.slidingWindow = args.slidingWindow
 
         self.layers = (0 ..< args.hiddenLayers)
             .map { _ in
@@ -167,11 +172,18 @@ public class Gemma2ModelInner: Module {
         var h = embedTokens(inputs)
         h = h * hiddenScale
 
-        // One materialized mask shared by every layer, as in mlx-lm gemma2.py.
-        let mask = createAttentionMask(h: h, cache: cache?.first, returnArray: true)
+        // mlx-lm gemma2.py gives every layer the full mask. The sliding layers follow transformers.
+        // `maxKVSize` can make the cache shorter than the window.
+        let window = min(slidingWindow, cache?.first?.maxSize ?? slidingWindow)
+        let slidingMask = createAttentionMask(
+            h: h, cache: cache?.first, windowSize: window, returnArray: true)
+        let fullMask = createAttentionMask(
+            h: h, cache: cache?.dropFirst().first, returnArray: true)
 
         for (i, layer) in layers.enumerated() {
-            h = layer(h, mask: mask, cache: cache?[i])
+            h = layer(
+                h, mask: Self.usesSlidingWindow(layer: i) ? slidingMask : fullMask,
+                cache: cache?[i])
         }
 
         return norm(h)
@@ -201,6 +213,15 @@ public class Gemma2Model: Module, LLMModel, KVCacheDimensionProvider {
         return out
     }
 
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try kvHeads.indices.map { layer in
+            try makeHybridAttentionKVCache(
+                parameters: parameters, slidingWindow: model.slidingWindow,
+                usesSlidingWindow: Gemma2ModelInner.usesSlidingWindow(layer: layer),
+                start: kvCacheStart)
+        }
+    }
+
     public func messageGenerator(tokenizer: any Tokenizer) -> any MessageGenerator {
         NoSystemMessageGenerator()
     }
@@ -220,6 +241,7 @@ public struct Gemma2Configuration: Codable {
     var attnLogitSoftcapping: Float = 50.0
     var finalLogitSoftcapping: Float = 30.0
     var queryPreAttnScalar: Float = 144.0
+    var slidingWindow: Int = 4096
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size"
@@ -235,6 +257,7 @@ public struct Gemma2Configuration: Codable {
         case attnLogitSoftcapping = "attn_logit_softcapping"
         case finalLogitSoftcapping = "final_logit_softcapping"
         case queryPreAttnScalar = "query_pre_attn_scalar"
+        case slidingWindow = "sliding_window"
     }
 
     public init(from decoder: Swift.Decoder) throws {
@@ -269,6 +292,8 @@ public struct Gemma2Configuration: Codable {
             Float.self, forKey: CodingKeys.finalLogitSoftcapping)
         self.queryPreAttnScalar = try container.decode(
             Float.self, forKey: CodingKeys.queryPreAttnScalar)
+        self.slidingWindow =
+            try container.decodeIfPresent(Int.self, forKey: CodingKeys.slidingWindow) ?? 4096
     }
 }
 
