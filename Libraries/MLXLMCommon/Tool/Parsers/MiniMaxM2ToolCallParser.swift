@@ -59,8 +59,8 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
 
             var paramValue = String(paramSection[nameEnd.upperBound ..< paramEnd.lowerBound])
 
-            // Trim leading/trailing whitespace and newlines (matching Python behavior)
-            paramValue = paramValue.trimmingCharacters(in: .whitespaces)
+            // The chat template writes a value right between its tags, so spaces around it belong
+            // to it, such as the indentation of code. Only allow for tags on their own lines.
             if paramValue.hasPrefix("\n") {
                 paramValue = String(paramValue.dropFirst())
             }
