@@ -8,10 +8,12 @@
 
 #include <xgrammar/grammar.h>
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -64,13 +66,13 @@ struct AdaptiveTokenMask {
   std::vector<int32_t> uncertain_indices;
 
   /*!
-   * \brief Fast path for the body state of a counted repetition of a single character class or
+   * \brief Fast path for a body state of a counted repetition of a single character class or
    * regex match.
    *
    * `repeat_interior_bitsets[i]` holds every token whose legality in this state is decided by the
    * repetition budget alone, and that consumes at most `repeat_interior_char_counts[i]`
-   * repetitions; the counts are strictly increasing. Such a token stays inside the class, possibly
-   * ending inside a codepoint. It is legal exactly when the repetition budget left in the parent
+   * repetitions; the counts are strictly increasing. Such a token stays inside the repetition,
+   * possibly ending inside a match. It is legal exactly when the repetition budget left in the parent
    * state covers it. That budget is not part of the compiled state, so the matcher reads it from
    * the parse history and picks the matching bitset; the mask itself stays count-independent.
    *
@@ -187,9 +189,16 @@ class CompiledGrammar::Impl {
 };
 
 /*!
+ * \brief The bytes that can start a match of `fsm` when `fsm` is a deterministic byte FSM whose
+ * accepting states have no outgoing edges and whose start state has no incoming edges, else
+ * nullopt. A byte scan then counts one match at each end state unambiguously.
+ */
+std::optional<std::bitset<256>> SingleMatchFirstBytes(const CompactFSMWithStartEnd& fsm);
+
+/*!
  * \brief Compute the counted-repetition fast path data for every mask in `cache`.
  *
- * Applies to the start state of a rule that matches one codepoint of a character class or one
+ * Applies to every state of a rule that matches one codepoint of a character class or one
  * match of a regex, when every reference to the rule is a repeat edge with known follow bytes.
  * For those states, record the tokens decided by the repetition bounds alone, with the
  * repetitions they consume, and take them out of the mask's own classes so that the matcher can

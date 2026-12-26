@@ -65,11 +65,47 @@ bool HasRuleSemantics(const Grammar& grammar, int32_t rule_id) {
          grammar->GetSuffixStopInfo(rule_id) != nullptr;
 }
 
+}  // namespace
+
+std::optional<std::bitset<256>> SingleMatchFirstBytes(const CompactFSMWithStartEnd& fsm) {
+  if (fsm.IsEndState(fsm.GetStart())) {
+    return std::nullopt;
+  }
+  std::unordered_set<int> reachable_states;
+  fsm.GetReachableStates(&reachable_states);
+  ByteSet first_bytes;
+  for (int state : reachable_states) {
+    ByteSet seen;
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      // An edge back to start lets an unfinished match look like a match boundary in
+      // ClassifyRepetitionToken (e.g. `a*b` looping on `a`).
+      if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state) ||
+          edge.target == fsm.GetStart()) {
+        return std::nullopt;
+      }
+      for (int byte = edge.min; byte <= edge.max; ++byte) {
+        if (seen[byte]) {
+          return std::nullopt;
+        }
+        seen.set(byte);
+      }
+    }
+    if (state == fsm.GetStart()) {
+      first_bytes = seen;
+    }
+  }
+  if (first_bytes.none()) {
+    return std::nullopt;
+  }
+  return first_bytes;
+}
+
+namespace {
+
 /*!
  * \brief Whether rule `rule_id` matches exactly one codepoint of a character class, or one match
- * of a regex, through a deterministic byte FSM whose accepting states have no outgoing edges and
- * whose start state has no incoming edges, with no rule-level semantics attached. Sets
- * `first_bytes` to the bytes such a match can start with.
+ * of a regex (SingleMatchFirstBytes), with no rule-level semantics attached. Sets `first_bytes` to
+ * the bytes such a match can start with.
  */
 bool IsSingleMatchByteRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
   const auto& rule = grammar->GetRule(rule_id);
@@ -84,33 +120,11 @@ bool IsSingleMatchByteRule(const Grammar& grammar, int32_t rule_id, ByteSet* fir
       !rule_fsm.has_value()) {
     return false;
   }
-  const auto& fsm = rule_fsm->GetFsm();
-  if (fsm.IsEndState(fsm.GetStart())) {
-    return false;
+  const auto bytes = SingleMatchFirstBytes(rule_fsm->GetFsm());
+  if (bytes.has_value()) {
+    *first_bytes = *bytes;
   }
-  std::unordered_set<int> reachable_states;
-  fsm.GetReachableStates(&reachable_states);
-  for (int state : reachable_states) {
-    ByteSet seen;
-    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-      // An edge back to start lets an unfinished match look like a match boundary in
-      // ClassifyRepetitionToken (e.g. `a*b` looping on `a`).
-      if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state) ||
-          edge.target == fsm.GetStart()) {
-        return false;
-      }
-      for (int byte = edge.min; byte <= edge.max; ++byte) {
-        if (seen[byte]) {
-          return false;
-        }
-        seen.set(byte);
-      }
-    }
-    if (state == fsm.GetStart()) {
-      *first_bytes = seen;
-    }
-  }
-  return first_bytes->any();
+  return bytes.has_value();
 }
 
 /*!
@@ -124,7 +138,7 @@ struct RepetitionFollowBytes {
 };
 
 /*!
- * \brief The rules whose start state gets the counted-repetition fast path.
+ * \brief The rules whose states get the counted-repetition fast path.
  *
  * A rule qualifies when it matches one codepoint of a character class or one match of a regex
  * (IsSingleMatchByteRule) and every reference to it is a repeat edge followed only by character
@@ -299,7 +313,9 @@ struct RepetitionTokenClass {
 };
 
 /*!
- * \brief Classify `token` in the start state of a counted-repetition body rule whose FSM is `fsm`.
+ * \brief Classify `token` in state `from_state` of a counted-repetition body rule whose FSM is
+ * `fsm`. Inside a match, the parent has not counted the match in progress yet: finishing it
+ * consumes one repetition.
  *
  * A token stays inside the body until it encounters a byte outside the body or a follow byte at a
  * match boundary (after at least one completed match). It is decided by the repetition bounds
@@ -310,11 +326,12 @@ struct RepetitionTokenClass {
  */
 RepetitionTokenClass ClassifyRepetitionToken(
     const CompactFSMWithStartEnd& fsm,
+    int from_state,
     const RepetitionFollowBytes& follow_bytes,
     const std::string& token
 ) {
   int32_t num_repetitions = 0;
-  int state = fsm.GetStart();
+  int state = from_state;
   for (size_t i = 0; i < token.size(); ++i) {
     const auto byte = static_cast<uint8_t>(token[i]);
     const int next_state = NextStateOnByte(fsm.GetFsm(), state, byte);
@@ -369,7 +386,9 @@ void PopulateRepeatInteriorBitsets(
       continue;
     }
     const auto& fsm = grammar->per_rule_fsms[state.rule_id]->GetFsm();
-    if (state.element_id != fsm.GetStart()) {
+    // Every state of the match, not only its start: a token may end inside a match, e.g. on the
+    // backslash of an escape, and the next mask is filled there.
+    if (fsm.IsEndState(state.element_id)) {
       continue;
     }
     // Bucket the budget-decided tokens by the repetitions they consume, keeping the
@@ -378,7 +397,10 @@ void PopulateRepeatInteriorBitsets(
     std::vector<int32_t> decided_indices;
     for (int32_t index = 0; index < static_cast<int32_t>(sorted_vocab.size()); ++index) {
       const auto token_class = ClassifyRepetitionToken(
-          fsm, *counted_repetition_bodies[state.rule_id], sorted_vocab[index].second
+          fsm,
+          state.element_id,
+          *counted_repetition_bodies[state.rule_id],
+          sorted_vocab[index].second
       );
       if (token_class.kind == RepetitionTokenClass::kBudget) {
         tokens_by_repetitions[token_class.num_repetitions].push_back(index);

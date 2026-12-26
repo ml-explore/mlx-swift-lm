@@ -288,4 +288,37 @@ struct JSONSchemaConformanceTests {
         #expect(try accepts(lines, #""one\ntwo""#))
         #expect(try !accepts(lines, #""onentwo""#))
     }
+
+    /// An escape is one character of the decoded string, and so is a surrogate pair.
+    @Test(arguments: [
+        (#""ab\"c""#, true), (#""ab\nc""#, true), (#""a\\bc""#, true), (#""ab\u00e9c""#, true),
+        (#""\ud83d\ude00abc""#, true), (#""\n\n\n\n\n""#, true), (#""a\"b""#, false),
+        (#""\n\n\n\n\n\n""#, false), (#""\ud83dabcd""#, false), ("\"ab\tcd\"", false),
+        ("\"ab\u{1}cd\"", false),
+    ])
+    func stringWithALengthLimitTakesEscapes(json: String, isValid: Bool) throws {
+        let schema = #"{"type":"string","minLength":4,"maxLength":5}"#
+        #expect(try accepts(schema, json) == isValid)
+    }
+
+    /// Checked after a letter and after the backslash of an escape: each needs its own counted
+    /// mask, without which most of the vocabulary is replayed for every token.
+    @Test(arguments: ["\"a", "\"a\\"])
+    func stringLengthLimitKeepsTheMaskFast(prefix: String) throws {
+        let letters = "abcdefghijklmnopqrstuvwxyz".map(String.init)
+        let words = letters.flatMap { a in
+            letters.flatMap { b in letters.flatMap { c in [a + b + c, "n" + a + b + c] } }
+        }
+        let tokenizer = try makeTokenizer(extraTokens: words)
+        func fillTime(_ schema: String) throws -> Duration {
+            let constraint = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: schema)
+            for byte in prefix.utf8 { _ = try constraint.commitToken(Int32(byte)) }
+            return try (0 ..< 5).map { _ in
+                try ContinuousClock().measure { _ = try constraint.computeMask() }
+            }.min()!
+        }
+        let unlimited = try fillTime(#"{"type":"string"}"#)
+        let limited = try fillTime(#"{"type":"string","minLength":1,"maxLength":8000}"#)
+        #expect(limited < unlimited * 20, "\(limited) against \(unlimited)")
+    }
 }
