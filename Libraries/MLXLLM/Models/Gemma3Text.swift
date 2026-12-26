@@ -143,16 +143,21 @@ public struct Gemma3TextConfiguration: Codable {
                 try decoder.container(keyedBy: CodingKeys.self)
             }
 
+        // The configuration of a vision model leaves out the values that equal its own defaults.
+        let isNested = nestedContainer.contains(.textConfig)
+
         modelType = try container.decode(String.self, forKey: .modelType)
         hiddenSize = try container.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 1152
         hiddenLayers = try container.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 26
         intermediateSize =
             try container.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 6912
-        attentionHeads = try container.decodeIfPresent(Int.self, forKey: .attentionHeads) ?? 4
+        attentionHeads =
+            try container.decodeIfPresent(Int.self, forKey: .attentionHeads) ?? (isNested ? 8 : 4)
         headDim = try container.decodeIfPresent(Int.self, forKey: .headDim) ?? 256
         rmsNormEps = try container.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1.0e-6
         vocabularySize = try container.decodeIfPresent(Int.self, forKey: .vocabularySize) ?? 262144
-        kvHeads = try container.decodeIfPresent(Int.self, forKey: .kvHeads) ?? 1
+        kvHeads =
+            try container.decodeIfPresent(Int.self, forKey: .kvHeads) ?? (isNested ? 4 : 1)
         ropeTheta =
             try container.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 1_000_000.0
         ropeLocalBaseFreq =
