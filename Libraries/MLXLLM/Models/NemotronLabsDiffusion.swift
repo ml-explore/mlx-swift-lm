@@ -303,21 +303,18 @@ public class NemotronLabsDiffusionModel: Module, LLMModel, KVCacheDimensionProvi
         cachedLoraLayers = nil
     }
 
-    /// Fast LoRA toggle. Walks `namedModules()` once on first call (or after
-    /// `invalidateLoRACache()`) and caches the resulting `[LoRALayer]` list.
+    /// Walks `namedModules()` once on first call (or after `invalidateLoRACache()`) and caches the
+    /// resulting `[LoRALayer]` list.
+    fileprivate func attachedLoRALayers() -> [LoRALayer] {
+        if let cachedLoraLayers { return cachedLoraLayers }
+        let layers = namedModules().compactMap { $0.1 as? LoRALayer }
+        cachedLoraLayers = layers
+        return layers
+    }
+
+    /// Fast LoRA toggle over ``attachedLoRALayers()``.
     fileprivate func setLoRAEnabledFast(_ enabled: Bool) {
-        if cachedLoraLayers == nil {
-            var found: [LoRALayer] = []
-            for (_, module) in self.namedModules() {
-                if let layer = module as? LoRALayer {
-                    found.append(layer)
-                }
-            }
-            cachedLoraLayers = found
-        }
-        // Empty cache means no LoRA layers attached — nothing to do.
-        guard let layers = cachedLoraLayers, !layers.isEmpty else { return }
-        for layer in layers {
+        for layer in attachedLoRALayers() {
             // `LoRALayer` inherits from `Module` (a class), so the setter
             // mutates the class instance through the protocol existential.
             layer.loraEnabled = enabled
@@ -744,6 +741,12 @@ extension NemotronLabsDiffusionModel {
         let maskId = Int32(args.maskTokenId)
 
         let cache = makeUnboundedCache()
+
+        // The adapter is toggled below. Leave it the way the caller had it.
+        let loraStates = attachedLoRALayers().map { ($0, $0.loraEnabled) }
+        defer {
+            for (layer, enabled) in loraStates { layer.loraEnabled = enabled }
+        }
 
         // Causal prefill: LoRA off so the cached prefix matches AR mode.
         setLoRAEnabledFast(false)
