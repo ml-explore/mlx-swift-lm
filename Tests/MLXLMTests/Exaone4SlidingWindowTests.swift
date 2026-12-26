@@ -34,8 +34,10 @@ struct Exaone4SlidingWindowTests {
     }
 
     /// The logits of the last position after the prompt was read in chunks.
-    private static func lastLogits(_ model: Exaone4Model, chunk: Int) throws -> MLXArray {
-        let cache = try model.newCache(parameters: nil)
+    private static func lastLogits(
+        _ model: Exaone4Model, chunk: Int, parameters: GenerateParameters? = nil
+    ) throws -> MLXArray {
+        let cache = try model.newCache(parameters: parameters)
         var logits = MLXArray(0)
         for start in stride(from: 0, to: length, by: chunk) {
             logits = model(tokens[0..., start ..< min(start + chunk, length)], cache: cache)
@@ -53,6 +55,18 @@ struct Exaone4SlidingWindowTests {
         let logits = try Self.lastLogits(model, chunk: chunk)
 
         #expect(allClose(logits, expected, rtol: 1e-3, atol: 1e-3).item(Bool.self))
+    }
+
+    @Test("A cache shorter than the window limits a chunk as well", arguments: [12, 5])
+    func shortCache(chunk: Int) throws {
+        let model = try Self.makeModel()
+        let parameters = GenerateParameters(maxKVSize: 3)
+
+        let expected = try Self.lastLogits(model, chunk: 1, parameters: parameters)
+        let logits = try Self.lastLogits(model, chunk: chunk, parameters: parameters)
+
+        let difference = abs(logits - expected).max().item(Float.self)
+        #expect(difference < 1e-4, "\(difference)")
     }
 
     @Test("The window holds without a cache")

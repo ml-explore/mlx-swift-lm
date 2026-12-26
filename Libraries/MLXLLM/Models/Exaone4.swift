@@ -173,8 +173,11 @@ public class Exaone4ModelInner: Module {
         var h = embedTokens(inputs)
 
         let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] })
+        let slidingCache = slidingIndex.flatMap { cache?[$0] }
+        // `maxKVSize` can make the cache shorter than the window.
+        let window = slidingWindow.map { min($0, slidingCache?.maxSize ?? $0) }
         let slidingWindowMask = createAttentionMask(
-            h: h, cache: slidingIndex.flatMap { cache?[$0] }, windowSize: slidingWindow)
+            h: h, cache: slidingCache, windowSize: window)
 
         for (i, layer) in layers.enumerated() {
             let mask = layer.attention.isLocal ? slidingWindowMask : fullMask
