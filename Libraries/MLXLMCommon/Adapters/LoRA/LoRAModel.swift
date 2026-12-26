@@ -150,6 +150,9 @@ extension LoRALayer where Self: Linear {
 ///
 /// The adapters copy the stock arrays of their base layer, so a subclass that adds state or
 /// changes the forward pass, such as `HadamardQuantizedLinear`, is excluded (#800).
+///
+/// ``FP8Linear`` is decoded to a `Linear`, which doubles the memory of its weights. The layer
+/// stays decoded when the adapter is removed.
 enum LoRABase {
     case linear(Linear)
     case quantized(QuantizedLinear)
@@ -161,6 +164,8 @@ enum LoRABase {
         switch (layer as? LoRALayer)?.reverted() as? Linear ?? layer {
         case let base as QuantizedLinear where type(of: base) == QuantizedLinear.self:
             self = .quantized(base)
+        case let base as FP8Linear:
+            self = .linear(Linear(weight: base.decodedWeight))
         case let base where type(of: base) == Linear.self:
             self = .linear(base)
         default:
