@@ -655,12 +655,8 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
-    /// The Gated DeltaNet kernel against the mlx operations it replaces, for one token and for
-    /// a verify step with its checkpoint: the conv states bit for bit, the output and the
-    /// recurrent states within a few rounding steps of the input type. Metal's fast math may
-    /// contract the multiply-adds of the two kernels differently on another GPU family.
-    /// Measured on an M5 Max: with contraction off they move at most 0.2 steps; a decay 0.001
-    /// too high fails the float16 cases, and 0.01 too high fails all of them.
+    /// Compare the fused Gated DeltaNet step and its checkpoint with the sequential MLX ops.
+    /// Conv states must match exactly. Allow for different multiply-add rounding on Metal.
     func testGatedDeltaNetKernelMatchesTheOperations() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The Gated DeltaNet kernel needs a Metal GPU")
@@ -720,8 +716,12 @@ final class Qwen4MoETests: XCTestCase {
                     * MLXFast.rmsNorm(
                         parts[1].reshaped(1, tokens, keyHeads, dim), weight: .mlxNone, eps: eps)
                 let v = parts[2].reshaped(1, tokens, valueHeads, dim)
+                // An all-true mask bypasses MLXFast, which can reuse an earlier prefill's
+                // chunk size. With the custom kernel off, the reference runs step by step.
+                let keepAll = MLXArray.ones([1, tokens], dtype: .bool)
                 let (out, expectedState) = gatedDeltaUpdate(
-                    q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state)
+                    q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+                    state: state, mask: keepAll, useKernel: false)
                 let normed = MLXFast.rmsNorm(out, weight: normWeight, eps: 1e-6)
                 let expected =
                     (normed * sigmoid(z.reshaped(1, tokens, valueHeads, dim).asType(.float32)))
@@ -737,7 +737,7 @@ final class Qwen4MoETests: XCTestCase {
                     let (_, checkpointState) = gatedDeltaUpdate(
                         q: q[0..., ..<split], k: k[0..., ..<split], v: v[0..., ..<split],
                         a: a[0..., ..<split], b: b[0..., ..<split], aLog: aLog, dtBias: dtBias,
-                        state: state)
+                        state: state, mask: keepAll[0..., ..<split], useKernel: false)
                     let checkpoint = try XCTUnwrap(fused.checkpoint, label)
                     XCTAssertTrue(
                         arrayEqual(
