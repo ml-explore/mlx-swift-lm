@@ -425,7 +425,7 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// - ``PrepareResult/logits(_:)`` to produce the next token from the prompt
     ///
     /// Implementations that chunk the prompt should drive the loop with
-    /// ``PrefillParameters/forEachChunk(total:reserving:defaultStepSize:maximumStepSize:_:)``,
+    /// ``PrefillParameters/forEachChunk(total:reserving:defaultStepSize:maximumStepSize:keepingWhole:_:)``,
     /// which owns cancellation, pooling, buffer cache clearing, and per-chunk
     /// progress. An implementation returning `.logits` owns its whole
     /// ``PrefillParameters/progress`` sequence, including the terminal

@@ -99,6 +99,24 @@ struct PrefillParametersTests {
         #expect(legacy.tail == 141)
     }
 
+    @Test("schedule: a chunk never ends inside a span")
+    func scheduleKeepsSpansWhole() throws {
+        func schedule(_ total: Int, _ spans: [Range<Int>]) throws -> [Range<Int>] {
+            var chunks: [Range<Int>] = []
+            _ = try PrefillParameters(stepSize: 8, chunking: .remainder)
+                .forEachChunk(total: total, keepingWhole: spans) { chunks.append($0) }
+            return chunks
+        }
+        // Ends before the span, then takes it with what follows.
+        #expect(try schedule(20, [6 ..< 10]) == [0 ..< 6, 6 ..< 14, 14 ..< 19])
+        // Longer than a chunk.
+        #expect(try schedule(20, [2 ..< 14]) == [0 ..< 2, 2 ..< 14, 14 ..< 19])
+        // Ends where a chunk ends.
+        #expect(try schedule(20, [4 ..< 8, 8 ..< 12]) == [0 ..< 8, 8 ..< 16, 16 ..< 19])
+        // Reaches the last position, which the caller's forward takes.
+        #expect(try schedule(12, [6 ..< 12]) == [0 ..< 6])
+    }
+
     @Test("schedule: fits-in-one-chunk totals become a single chunk; unchunked, none")
     func scheduleShortPrompt() throws {
         let balanced = try Self.schedule(

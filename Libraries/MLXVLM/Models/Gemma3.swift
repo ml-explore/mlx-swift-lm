@@ -353,7 +353,7 @@ private class GemmaModel: Module {
     func callAsFunction(
         _ inputs: MLXArray? = nil,
         inputEmbedding: MLXArray? = nil,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+        imageMask: MLXArray? = nil,
         cache: [KVCache?]? = nil
     ) -> MLXArray {
         var h: MLXArray
@@ -375,13 +375,28 @@ private class GemmaModel: Module {
             layerCache = Array(repeating: nil as KVCache?, count: layers.count)
         }
 
-        let globalMask = createAttentionMask(h: h, cache: cache?[config.slidingWindowPattern - 1])
-        let slidingWindowMask =
+        let globalCache = cache?[config.slidingWindowPattern - 1]
+        var globalMask = createAttentionMask(
+            h: h, cache: globalCache, returnArray: imageMask != nil)
+        var slidingWindowMask =
             if config.slidingWindowPattern > 1 {
-                createAttentionMask(h: h, cache: cache?[0], windowSize: config.slidingWindow)
+                createAttentionMask(
+                    h: h, cache: cache?[0], windowSize: config.slidingWindow,
+                    returnArray: imageMask != nil)
             } else {
                 MLXFast.ScaledDotProductAttentionMaskMode.none
             }
+        if let imageMask {
+            // The soft tokens of one image attend to each other in both directions. An image is
+            // shorter than the window, so the sliding mask needs no other change.
+            let tokenTypeIds = imageMask.asType(.int32)
+            globalMask = gemma4ApplyBlockwiseBidirectionalOverlay(
+                globalMask, tokenTypeIds: tokenTypeIds, sequenceLength: h.dim(1),
+                cacheOffset: globalCache?.offset ?? 0, windowSize: nil)
+            slidingWindowMask = gemma4ApplyBlockwiseBidirectionalOverlay(
+                slidingWindowMask, tokenTypeIds: tokenTypeIds, sequenceLength: h.dim(1),
+                cacheOffset: cache?[0]?.offset ?? 0, windowSize: config.slidingWindow)
+        }
 
         for (i, layer) in layers.enumerated() {
             let isGlobal = (i % config.slidingWindowPattern == config.slidingWindowPattern - 1)
@@ -431,10 +446,11 @@ private class LanguageModel: Module, KVCacheDimensionProvider {
         _ inputs: MLXArray? = nil,
         cache: [KVCache]? = nil,
         inputEmbedding: MLXArray? = nil,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+        imageMask: MLXArray? = nil
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
-        let out = model(inputs, inputEmbedding: inputEmbedding, mask: mask, cache: optionalCache)
+        let out = model(
+            inputs, inputEmbedding: inputEmbedding, imageMask: imageMask, cache: optionalCache)
 
         // Call the lmHead (works whether it's Linear or QuantizedLinear)
         var finalLogits: MLXArray
@@ -1037,13 +1053,11 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
             if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
             let totalPositions = tokens.dim(1)
             let processed = try prefill.forEachChunk(total: totalPositions) { range in
-                _ = languageModel(
-                    tokens[0..., range], cache: convertedCache, inputEmbedding: nil, mask: nil)
+                _ = languageModel(tokens[0..., range], cache: convertedCache)
                 asyncEval(cache)
             }
             if processed > 0 { eval(cache) }
-            let result = languageModel(
-                tokens[0..., processed...], cache: convertedCache, inputEmbedding: nil, mask: nil)
+            let result = languageModel(tokens[0..., processed...], cache: convertedCache)
             prefill.progress?(totalPositions, totalPositions)
             return .logits(result)
         }
@@ -1054,20 +1068,39 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider {
             mask: input.text.mask
         )
 
-        let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = .causal
-        let totalPositions = inputEmbeddings.dim(1)
-        let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel(
+        let imageMask = input.text.tokens .== Self.imageTokenId
+        let spans = Self.imageSpans(imageMask)
+        func forward(_ range: Range<Int>) -> LMOutput {
+            languageModel(
                 nil, cache: convertedCache,
-                inputEmbedding: inputEmbeddings[0..., range, 0...], mask: maskMode)
+                inputEmbedding: inputEmbeddings[0..., range, 0...],
+                imageMask: spans.contains { $0.overlaps(range) } ? imageMask[0..., range] : nil)
+        }
+
+        let totalPositions = inputEmbeddings.dim(1)
+        let processed = try prefill.forEachChunk(total: totalPositions, keepingWhole: spans) {
+            range in
+            _ = forward(range)
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let result = languageModel(
-            nil, cache: convertedCache,
-            inputEmbedding: inputEmbeddings[0..., processed..., 0...], mask: maskMode)
+        let result = forward(processed ..< totalPositions)
         prefill.progress?(totalPositions, totalPositions)
         return .logits(result)
+    }
+
+    /// The runs of positions that hold an image token in any row of `imageMask`.
+    private static func imageSpans(_ imageMask: MLXArray) -> [Range<Int>] {
+        var spans: [Range<Int>] = []
+        for (index, isImage) in imageMask.any(axis: 0).asArray(Bool.self).enumerated()
+        where isImage {
+            if let last = spans.last, last.upperBound == index {
+                spans[spans.count - 1] = last.lowerBound ..< index + 1
+            } else {
+                spans.append(index ..< index + 1)
+            }
+        }
+        return spans
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -1119,6 +1152,48 @@ public struct Gemma3Processor: UserInputProcessor {
         return (pixelValues, THW(images.count, config.imageSize, config.imageSize))
     }
 
+    /// Replaces each `<start_of_image>` with the image as the model was trained to read it:
+    /// a blank line, the start token, the soft tokens, the end token and another blank line.
+    private func expandImages(in promptTokens: [Int]) -> [Int] {
+        let startOfImageTokenId = 255999
+        let endOfImageTokenId = 256000
+        let image =
+            [startOfImageTokenId]
+            + Array(repeating: config.imageTokenId, count: config.imageSeqLength)
+            + [endOfImageTokenId]
+
+        // A run of newlines is one token, so the blank lines join the newlines next to them.
+        func newlines(_ token: Int) -> String? {
+            guard let text = tokenizer.convertIdToToken(token), !text.isEmpty,
+                text.allSatisfy({ $0 == "\n" })
+            else { return nil }
+            return text
+        }
+        func encode(_ newlines: String) -> [Int] {
+            newlines.isEmpty ? [] : tokenizer.encode(text: newlines, addSpecialTokens: false)
+        }
+
+        var expanded: [Int] = []
+        // The newlines after an image that are not in `expanded` yet.
+        var pending = ""
+        for token in promptTokens {
+            if token == startOfImageTokenId {
+                while let last = expanded.last, let text = newlines(last) {
+                    pending = text + pending
+                    expanded.removeLast()
+                }
+                expanded += encode(pending + "\n\n") + image
+                pending = "\n\n"
+            } else if !pending.isEmpty, let text = newlines(token) {
+                pending += text
+            } else {
+                expanded += encode(pending) + [token]
+                pending = ""
+            }
+        }
+        return expanded + encode(pending)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         // Use structured content message generator for Gemma3's chat template
         let messages = Qwen2VLMessageGenerator().generate(
@@ -1146,24 +1221,7 @@ public struct Gemma3Processor: UserInputProcessor {
                 frames: imagePixelsAndFrames.map { $0.1 }
             )
 
-            // Expand single <start_of_image> token to multiple image tokens
-            let startOfImageTokenId = 255999
-            let imageTokenId = 262144
-            let numImageTokens = config.imageSeqLength  // 256
-
-            var expandedTokens: [Int] = []
-
-            for token in promptTokens {
-                if token == startOfImageTokenId {
-                    // Replace with 256 image tokens
-                    expandedTokens.append(
-                        contentsOf: Array(repeating: imageTokenId, count: numImageTokens))
-                } else {
-                    expandedTokens.append(token)
-                }
-            }
-
-            promptTokens = expandedTokens
+            promptTokens = expandImages(in: promptTokens)
         }
 
         return LMInput(
@@ -1242,8 +1300,8 @@ extension Gemma3: LoRAModel {
 extension Gemma3: PreparedInputSplitting {
 
     /// Keep the images whose placeholders fall in the suffix. Each image is one row of
-    /// the vision batch, encoded on its own, and the language model attends causally,
-    /// so dropping cached images leaves the rest unchanged.
+    /// the vision batch, encoded on its own, and no token attends to a later image, so
+    /// dropping cached images leaves the rest unchanged.
     public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
         -> LMInput?
     {

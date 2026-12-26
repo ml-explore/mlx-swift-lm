@@ -50,7 +50,7 @@ public struct PrefillParameters: Sendable {
     /// The closure is retained like ``progress``.
     public var prefix: (@Sendable (_ positions: Int) -> Void)?
 
-    /// Whether ``forEachChunk(total:reserving:defaultStepSize:maximumStepSize:_:)`` stops
+    /// Whether ``forEachChunk(total:reserving:defaultStepSize:maximumStepSize:keepingWhole:_:)`` stops
     /// between chunks when its task is cancelled. A caller that turns this off gets a prefill
     /// that writes all of its input or none of it, and checks cancellation itself.
     package var checksCancellation = true
@@ -142,11 +142,18 @@ public struct PrefillParameters: Sendable {
     /// forward — the one that produces logits (1 for every current caller).
     /// Under ``Chunking/unchunked`` no chunking happens and 0 is returned:
     /// the caller's final forward takes the whole prompt.
+    ///
+    /// No chunk ends inside one of `spans`, which are in order and do not overlap: an image
+    /// whose tokens attend to each other must reach the model in one forward. A chunk that
+    /// would end inside a span ends before it, and a span longer than a chunk then gets a
+    /// chunk of its own. A span that reaches the reserved positions is left for the caller's
+    /// final forward.
     public func forEachChunk(
         total: Int,
         reserving: Int = 1,
         defaultStepSize: Int = PrefillParameters.defaultStepSize,
         maximumStepSize: Int? = nil,
+        keepingWhole spans: [Range<Int>] = [],
         _ body: (Range<Int>) -> Void
     ) throws -> Int {
         guard
@@ -160,10 +167,14 @@ public struct PrefillParameters: Sendable {
         var processed = 0
         while total - processed > reserving {
             if checksCancellation { try Task.checkCancellation() }
+            var end = min(processed + chunkLength, total - slack)
+            if let span = spans.first(where: { $0.lowerBound < end && end < $0.upperBound }) {
+                end = span.lowerBound > processed ? span.lowerBound : span.upperBound
+                if end > total - slack { break }
+            }
             autoreleasepool {
-                let n = min(chunkLength, total - processed - slack)
-                body(processed ..< processed + n)
-                processed += n
+                body(processed ..< end)
+                processed = end
                 progress?(processed, total)
                 Memory.clearCache()
             }
