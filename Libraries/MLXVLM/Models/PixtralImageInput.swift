@@ -60,21 +60,76 @@ struct PixtralImageInput {
 
     /// Puts `imageTokens` in place of the placeholder that the chat template wrote,
     /// or after the BOS token if it wrote none.
+    ///
+    /// A placeholder that a message spells out is text, in any turn of the conversation. The
+    /// template's own is the one that `withoutImage`, the same prompt for the conversation
+    /// without its image, does not have, and the others are written as `spelling`.
+    ///
+    /// - Parameters:
+    ///   - spelling: tokens of the placeholder's characters that are not the placeholder
     static func expand(
-        _ prompt: [Int], placeholder: Int, with imageTokens: [Int], bos: Int?
+        _ prompt: [Int], placeholder: Int, with imageTokens: [Int], bos: Int?,
+        spelling: [Int] = [], withoutImage: (() throws -> [Int])? = nil
     ) throws -> [Int] {
         let positions = prompt.indices.filter { prompt[$0] == placeholder }
-        guard positions.count <= 1 else {
-            throw VLMError.processing(
+        var own = positions.first
+        if positions.count > 1 {
+            let error = VLMError.processing(
                 "The prompt has \(positions.count) image placeholders for one image.")
+            guard let withoutImage, !spelling.isEmpty, !spelling.contains(placeholder) else {
+                throw error
+            }
+            let text = try withoutImage()
+            let first =
+                zip(prompt, text).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+                ?? min(prompt.count, text.count)
+            guard first < prompt.count, prompt[first] == placeholder,
+                text.filter({ $0 == placeholder }).count == positions.count - 1
+            else { throw error }
+            own = first
         }
-        var prompt = prompt
-        if let position = positions.first {
-            prompt.replaceSubrange(position ... position, with: imageTokens)
-        } else {
-            let start = prompt.first != nil && prompt.first == bos ? 1 : 0
-            prompt.insert(contentsOf: imageTokens, at: start)
+        var expanded: [Int] = []
+        expanded.reserveCapacity(prompt.count + imageTokens.count)
+        if own == nil, let first = prompt.first, first == bos {
+            expanded.append(first)
+            expanded.append(contentsOf: imageTokens)
+            expanded.append(contentsOf: prompt.dropFirst())
+            return expanded
         }
-        return prompt
+        if own == nil {
+            return imageTokens + prompt
+        }
+        for (index, token) in prompt.enumerated() {
+            if index == own {
+                expanded.append(contentsOf: imageTokens)
+            } else if token == placeholder {
+                expanded.append(contentsOf: spelling)
+            } else {
+                expanded.append(token)
+            }
+        }
+        return expanded
+    }
+
+    /// Tokens of the characters of `placeholder` that the tokenizer does not read as the
+    /// placeholder, or none if it has no such spelling.
+    static func spelling(of placeholder: String, id: Int, tokenizer: any Tokenizer) -> [Int] {
+        guard placeholder.count > 1 else { return [] }
+        let tokens =
+            tokenizer.encode(text: String(placeholder.dropLast()), addSpecialTokens: false)
+            + tokenizer.encode(text: String(placeholder.suffix(1)), addSpecialTokens: false)
+        return tokens.contains(id) ? [] : tokens
+    }
+
+    /// `messages` without their image parts.
+    static func withoutImages(_ messages: [[String: any Sendable]]) -> [[String: any Sendable]] {
+        messages.map { message in
+            guard let parts = message["content"] as? [any Sendable] else { return message }
+            var message = message
+            message["content"] = parts.filter {
+                (($0 as? [String: any Sendable])?["type"] as? String) != "image"
+            }
+            return message
+        }
     }
 }

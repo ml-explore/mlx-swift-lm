@@ -4,8 +4,9 @@ import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
-import MLXVLM
 import Testing
+
+@testable import MLXVLM
 
 /// Every character is a token, and so is each of the image tokens. Encoding adds a BOS token.
 private struct SpellingTokenizer: Tokenizer {
@@ -167,14 +168,46 @@ struct PixtralImageInputTests {
         )
     }
 
-    @Test("A placeholder written in the text is an error")
+    /// The tokenizer reads `[IMG]` in a message as the image token. With the image's own
+    /// placeholder that made two for one image, and the conversation could not go on.
+    @Test("A placeholder written in a message stays text")
     func placeholderInText() async throws {
-        let processor = try Self.mistral3()
-        await #expect(throws: VLMError.self) {
-            _ = try await processor.prepare(
-                input: UserInput(chat: [
-                    .user("What does [IMG] mean?", images: [Self.image(80, 50)])
-                ]))
+        let tokenizer = SpellingTokenizer()
+        let spelled =
+            tokenizer.encode(text: "[IMG", addSpecialTokens: false)
+            + tokenizer.encode(text: "]", addSpecialTokens: false)
+        let chat: [Chat.Message] = [
+            .user("What does [IMG] mean?"), .assistant("[IMG] stands for an image."),
+            .user("And [IMG] here?", images: [Self.image(80, 50)]),
+        ]
+
+        let mistral3 = try await Self.mistral3().prepare(input: UserInput(chat: chat))
+        let tokens = mistral3.text.tokens.asArray(Int.self)
+        // Two rows of three tokens for the image, and nothing else is an image token.
+        #expect(tokens.filter { $0 == 10 }.count == 6)
+        let image = "[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]"
+        #expect(Self.prompt(mistral3).hasSuffix("<user>\(image)And [IMG] here?"))
+        let spellings = tokens.indices.filter { tokens[$0...].starts(with: spelled) }
+        #expect(spellings.count == 3)
+        // 74 tokens with each written placeholder as one, 8 for the image, 4 more per spelling.
+        let expected = 94
+        #expect(tokens.count == expected)
+
+        let pixtral = try Self.pixtral().prepare(input: UserInput(chat: chat))
+        #expect(pixtral.text.tokens.asArray(Int.self).filter { $0 == 10 }.count == 5 * 4)
+        #expect(Self.prompt(pixtral).contains("<assistant>[IMG] stands for an image."))
+    }
+
+    @Test("Two placeholders that no image accounts for are still an error")
+    func strayPlaceholders() throws {
+        #expect(throws: VLMError.self) {
+            _ = try PixtralImageInput.expand(
+                [1, 10, 200, 10], placeholder: 10, with: [10, 10, 13], bos: 1,
+                spelling: [191, 173], withoutImage: { [1, 10, 200, 10] })
+        }
+        #expect(throws: VLMError.self) {
+            _ = try PixtralImageInput.expand(
+                [1, 10, 200, 10], placeholder: 10, with: [10, 13], bos: 1)
         }
     }
 

@@ -1148,7 +1148,15 @@ public struct PixtralProcessor: UserInputProcessor {
                 rowBreak: tokenizer.singleTokenID(for: config.imageBreakToken ?? "[IMG_BREAK]"),
                 end: tokenizer.singleTokenID(for: config.imageEndToken ?? "[IMG_END]")
             ),
-            bos: tokenizer.bosToken.flatMap(tokenizer.convertTokenToId)
+            bos: tokenizer.bosToken.flatMap(tokenizer.convertTokenToId),
+            spelling: PixtralImageInput.spelling(
+                of: config.imageToken, id: imageTokenId, tokenizer: tokenizer),
+            withoutImage: {
+                try tokenizer.applyChatTemplate(
+                    messages: PixtralImageInput.withoutImages(messages),
+                    tools: input.tools,
+                    additionalContext: input.additionalContext)
+            }
         )
 
         return LMInput(
