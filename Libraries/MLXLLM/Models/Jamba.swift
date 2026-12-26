@@ -354,19 +354,20 @@ class JambaSparseMoeBlock: Module {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let gates = router(x)
+        // The weights come from the softmax over all experts and are not normalized again.
+        let weights = softmax(gates, axis: -1, precise: true)
         let k = numExpertsPerTok
         let inds: MLXArray
-        var scores: MLXArray
+        let scores: MLXArray
         if supportsFusedRouterTopK(gates, k: k) {
             (inds, scores) = fusedRouterTopK(
-                selection: gates, values: gates, k: k,
+                selection: gates, values: weights, k: k,
                 normalize: false, order: .descending)
         } else {
             inds = stopGradient(
                 MLX.argPartition(-gates, kth: k - 1, axis: -1)[.ellipsis, ..<k])
-            scores = MLX.takeAlong(gates, inds, axis: -1)
+            scores = MLX.takeAlong(weights, inds, axis: -1)
         }
-        scores = MLX.softmax(scores, axis: -1, precise: true)
 
         let y = switchMLP(x, inds)
         return weightedExpertSum(y, scores)
@@ -385,7 +386,7 @@ class JambaDecoderLayer: Module {
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "pre_ff_layernorm") var preFFLayerNorm: RMSNorm
 
-    public init(_ config: JambaConfiguration, layerType: String) {
+    public init(_ config: JambaConfiguration, layerType: String, layerIndex: Int) {
         self.isAttn = layerType == "attention"
 
         if isAttn {
@@ -394,7 +395,9 @@ class JambaDecoderLayer: Module {
             _mamba.wrappedValue = JambaMambaMixer(config)
         }
 
-        if config.numExperts > 1 {
+        if config.numExperts > 1,
+            layerIndex % config.expertLayerPeriod == config.expertLayerOffset
+        {
             _feedForward.wrappedValue = JambaSparseMoeBlock(config)
             self.isSparseMoe = true
         } else {
@@ -447,8 +450,8 @@ public class JambaModelInner: Module {
             embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
 
         let layersBlockType = config.layersBlockType!
-        self.layers = layersBlockType.enumerated().map { (_, type) in
-            JambaDecoderLayer(config, layerType: type)
+        self.layers = layersBlockType.enumerated().map { (index, type) in
+            JambaDecoderLayer(config, layerType: type, layerIndex: index)
         }
 
         _finalLayerNorm.wrappedValue = RMSNorm(
@@ -544,29 +547,18 @@ public class JambaModel: Module, LLMModel, KVCacheDimensionProvider {
             from: sanitizedWeights, tiedWordEmbeddings: config.tieWordEmbeddings)
 
         // Handle MoE expert weights
-        if sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight"] == nil {
-            return sanitizedWeights
-        }
-
-        for l in 0 ..< config.numHiddenLayers {
-            let prefix = "model.layers.\(l)"
-            let mapping: [(String, String)] = [
-                ("w1", "gate_proj"),
-                ("w2", "down_proj"),
-                ("w3", "up_proj"),
-            ]
-
-            for (n, m) in mapping {
-                for k in ["weight", "scales", "biases"] {
-                    if sanitizedWeights["\(prefix).block_sparse_moe.experts.0.\(n).\(k)"] != nil {
-                        let toJoin = (0 ..< config.numExperts).map { e in
-                            sanitizedWeights.removeValue(
-                                forKey: "\(prefix).block_sparse_moe.experts.\(e).\(n).\(k)"
-                            )!
-                        }
-                        sanitizedWeights["\(prefix).block_sparse_moe.switch_mlp.\(m).\(k)"] =
-                            MLX.stacked(toJoin)
+        for layer in 0 ..< config.numHiddenLayers {
+            let prefix = "model.layers.\(layer).feed_forward"
+            for projection in ["gate_proj", "down_proj", "up_proj"] {
+                for name in ["weight", "scales", "biases"] {
+                    let keys = (0 ..< config.numExperts).map {
+                        "\(prefix).experts.\($0).\(projection).\(name)"
                     }
+                    let experts = keys.compactMap { sanitizedWeights[$0] }
+                    guard !experts.isEmpty, experts.count == keys.count else { continue }
+                    for key in keys { sanitizedWeights[key] = nil }
+                    sanitizedWeights["\(prefix).switch_mlp.\(projection).\(name)"] =
+                        MLX.stacked(experts)
                 }
             }
         }

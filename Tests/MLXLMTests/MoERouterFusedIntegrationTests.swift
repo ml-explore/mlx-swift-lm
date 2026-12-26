@@ -153,8 +153,8 @@ final class MoERouterFusedIntegrationTests: XCTestCase {
         let actual = block(input)
         let logits = block.router(input)
         let indices = descendingIndices(logits, k: block.numExpertsPerTok)
-        let scores = MLX.softmax(
-            MLX.takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
+        let scores = MLX.takeAlong(
+            MLX.softmax(logits, axis: -1, precise: true), indices, axis: -1)
         let expected = weightedExpertSum(block.switchMLP(input, indices), scores)
 
         assertBitIdentical(actual, expected)
