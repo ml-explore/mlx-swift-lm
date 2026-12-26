@@ -75,6 +75,49 @@ public struct BailingMoeConfiguration: Codable, Sendable {
     }
 }
 
+extension BailingMoeConfiguration {
+    /// Ling 1.x configurations leave out the settings that came with Ling 2.0.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func optional<T: Decodable>(_ key: CodingKeys, _ defaultValue: T) throws -> T {
+            try container.decodeIfPresent(T.self, forKey: key) ?? defaultValue
+        }
+
+        self.init(
+            modelType: try container.decode(String.self, forKey: .modelType),
+            hiddenSize: try container.decode(Int.self, forKey: .hiddenSize),
+            intermediateSize: try container.decode(Int.self, forKey: .intermediateSize),
+            maxPositionEmbeddings: try container.decodeIfPresent(
+                Int.self, forKey: .maxPositionEmbeddings),
+            moeIntermediateSize: try container.decode(Int.self, forKey: .moeIntermediateSize),
+            numExperts: try container.decode(Int.self, forKey: .numExperts),
+            numSharedExperts: try container.decode(Int.self, forKey: .numSharedExperts),
+            normTopkProb: try container.decode(Bool.self, forKey: .normTopkProb),
+            attentionHeads: try container.decode(Int.self, forKey: .attentionHeads),
+            numExpertsPerToken: try container.decode(Int.self, forKey: .numExpertsPerToken),
+            hiddenLayers: try container.decode(Int.self, forKey: .hiddenLayers),
+            kvHeads: try container.decode(Int.self, forKey: .kvHeads),
+            rmsNormEps: try container.decode(Float.self, forKey: .rmsNormEps),
+            ropeTheta: try container.decode(Float.self, forKey: .ropeTheta),
+            vocabularySize: try container.decode(Int.self, forKey: .vocabularySize),
+            firstKDenseReplace: try container.decode(Int.self, forKey: .firstKDenseReplace),
+            ropeScaling: try container.decodeIfPresent(
+                [String: StringOrNumber].self, forKey: .ropeScaling),
+            useBias: try optional(.useBias, false),
+            useQKVBias: try optional(.useQKVBias, false),
+            useQKNorm: try optional(.useQKNorm, false),
+            tieWordEmbeddings: try optional(.tieWordEmbeddings, false),
+            partialRotaryFactor: try optional(.partialRotaryFactor, 1),
+            moeRouterEnableExpertBias: try optional(.moeRouterEnableExpertBias, false),
+            routedScalingFactor: try optional(.routedScalingFactor, 1),
+            scoreFunction: try optional(.scoreFunction, "softmax"),
+            nGroup: try optional(.nGroup, 1),
+            topkGroup: try optional(.topkGroup, 4),
+            moeSharedExpertIntermediateSize: try container.decodeIfPresent(
+                Int.self, forKey: .moeSharedExpertIntermediateSize))
+    }
+}
+
 class BailingMoeAttention: Module {
     let args: BailingMoeConfiguration
     let heads: Int
@@ -189,7 +232,7 @@ class BailingMoeGate: Module, UnaryLayer {
     let scoreFunction: String
 
     @ModuleInfo(key: "gate_proj") var gate: Linear
-    @ModuleInfo(key: "expert_bias") var expertBias: MLXArray
+    @ModuleInfo(key: "expert_bias") var expertBias: MLXArray?
 
     init(_ args: BailingMoeConfiguration) {
         self.topK = args.numExpertsPerToken
@@ -201,7 +244,9 @@ class BailingMoeGate: Module, UnaryLayer {
         self.numExperts = args.numExperts
 
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
-        _expertBias.wrappedValue = zeros([args.numExperts])
+        if args.moeRouterEnableExpertBias {
+            _expertBias.wrappedValue = zeros([args.numExperts])
+        }
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -213,18 +258,24 @@ class BailingMoeGate: Module, UnaryLayer {
         let (bsz, seqLen, _) = (x.dim(0), x.dim(1), x.dim(2))
 
         let logits = gate(x)
-        let originalScores = sigmoid(logits.asType(.float32))
-        let scoresForChoice = originalScores + expertBias
-        let groupScores = scoresForChoice.reshaped(bsz, seqLen, self.nGroup, -1)
-
-        let topKGroup = top(groupScores, k: 2, axis: -1).sum(axis: -1, keepDims: true)
-        var k = nGroup - topkGroup
-        let groupIdx = argPartition(topKGroup, kth: k - 1, axis: -2)[.ellipsis, ..<k, 0...]
-        var chosen = putAlong(groupScores, groupIdx, values: MLXArray(0.0), axis: -2)
-        chosen = flattened(chosen, start: -2, end: -1)
+        let originalScores =
+            scoreFunction == "sigmoid"
+            ? sigmoid(logits.asType(.float32)) : softmax(logits.asType(.float32), axis: -1)
+        var chosen = originalScores
+        if let expertBias {
+            chosen = chosen + expertBias
+        }
+        if nGroup > 1 {
+            let groupScores = chosen.reshaped(bsz, seqLen, self.nGroup, -1)
+            let topKGroup = top(groupScores, k: 2, axis: -1).sum(axis: -1, keepDims: true)
+            let k = nGroup - topkGroup
+            let groupIdx = argPartition(topKGroup, kth: k - 1, axis: -2)[.ellipsis, ..<k, 0...]
+            chosen = putAlong(groupScores, groupIdx, values: MLXArray(0.0), axis: -2)
+            chosen = flattened(chosen, start: -2, end: -1)
+        }
 
         // The bias only picks the experts; their weights come from the scores without it.
-        k = topK
+        let k = topK
         let inds = argPartition(-chosen, kth: k - 1, axis: -1)[.ellipsis, ..<k]
         var scores = takeAlong(originalScores, inds, axis: -1)
         if topK > 1, normTopkProb {
