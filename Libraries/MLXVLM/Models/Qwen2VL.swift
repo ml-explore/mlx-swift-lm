@@ -511,7 +511,7 @@ private enum Language {
 
 // MARK: - Vision
 
-/// Per-image vision attention. Patch rows of every image are concatenated;
+/// Vision attention inside each block of patch rows. The rows of all blocks are concatenated;
 /// `cuSeqlens` are the block boundaries. Returns `[rows, heads * headDim]`.
 func qwen2VLSegmentedVisionAttention(
     queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, cuSeqlens: [Int]
@@ -522,14 +522,24 @@ func qwen2VLSegmentedVisionAttention(
         "vision cu_seqlens \(cuSeqlens) do not cover \(rows) patch rows")
     var outputs = [MLXArray]()
     outputs.reserveCapacity(cuSeqlens.count - 1)
-    for i in 1 ..< cuSeqlens.count {
-        let range = cuSeqlens[i - 1] ..< cuSeqlens[i]
-        let q = queries[range][.newAxis].transposed(0, 2, 1, 3)
-        let k = keys[range][.newAxis].transposed(0, 2, 1, 3)
-        let v = values[range][.newAxis].transposed(0, 2, 1, 3)
+    var first = 0
+    while first < cuSeqlens.count - 1 {
+        // Neighbors of one length, such as the frames of a video, run as a batch.
+        let start = cuSeqlens[first]
+        let length = cuSeqlens[first + 1] - start
+        var last = first + 1
+        while last < cuSeqlens.count - 1, cuSeqlens[last + 1] - cuSeqlens[last] == length {
+            last += 1
+        }
+        let range = start ..< cuSeqlens[last]
+        func blocks(_ x: MLXArray) -> MLXArray {
+            x[range].reshaped(last - first, length, x.dim(1), x.dim(2)).transposed(0, 2, 1, 3)
+        }
         let o = MLXFast.scaledDotProductAttention(
-            queries: q, keys: k, values: v, scale: scale, mask: .none)
+            queries: blocks(queries), keys: blocks(keys), values: blocks(values),
+            scale: scale, mask: .none)
         outputs.append(o.transposed(0, 2, 1, 3).reshaped(range.count, -1))
+        first = last
     }
     return concatenated(outputs, axis: 0)
 }
