@@ -98,7 +98,7 @@ class CohereTransformerBlock: Module {
         self._attention.wrappedValue = CohereAttention(args)
         self.mlp = CohereMLP(dimensions: args.hiddenSize, hiddenDimensions: args.intermediateSize)
         self._inputLayerNorm.wrappedValue = LayerNorm(
-            dimensions: args.hiddenSize, eps: args.layerNormEps)
+            dimensions: args.hiddenSize, eps: args.layerNormEps, bias: args.layerNormBias)
 
     }
 
@@ -129,7 +129,8 @@ public class CohereModelInner: Module {
             .map { _ in
                 CohereTransformerBlock(args)
             }
-        self.norm = LayerNorm(dimensions: args.hiddenSize, eps: args.layerNormEps)
+        self.norm = LayerNorm(
+            dimensions: args.hiddenSize, eps: args.layerNormEps, bias: args.layerNormBias)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
@@ -176,6 +177,7 @@ public struct CohereConfiguration: Codable, Sendable {
     var intermediateSize: Int
     var attentionHeads: Int
     var layerNormEps: Float
+    var layerNormBias: Bool = false
     var vocabularySize: Int
     var kvHeads: Int
     var ropeTheta: Float = 8000000.0
@@ -192,6 +194,7 @@ public struct CohereConfiguration: Codable, Sendable {
         case ropeTheta = "rope_theta"
         case vocabularySize = "vocab_size"
         case layerNormEps = "layer_norm_eps"
+        case layerNormBias = "layer_norm_bias"
         case logitScale = "logit_scale"
         case ropeTraditional = "rope_traditional"
         case ropeScaling = "rope_scaling"
@@ -213,6 +216,9 @@ public struct CohereConfiguration: Codable, Sendable {
             Int.self, forKey: CohereConfiguration.CodingKeys.attentionHeads)
         self.layerNormEps = try container.decode(
             Float.self, forKey: CohereConfiguration.CodingKeys.layerNormEps)
+        self.layerNormBias =
+            try container.decodeIfPresent(
+                Bool.self, forKey: CohereConfiguration.CodingKeys.layerNormBias) ?? false
         self.vocabularySize = try container.decode(
             Int.self, forKey: CohereConfiguration.CodingKeys.vocabularySize)
         self.kvHeads = try container.decode(
