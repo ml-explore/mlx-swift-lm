@@ -85,7 +85,9 @@ struct NullableStringArgumentTests {
         #expect(Self.path(dialect, dialect.call("null"), schema: Self.nullable[2]) == .null)
     }
 
-    @Test(arguments: Dialect.allCases, ["{\"a\": 1}", "[1, 2]", "12", "true", "None", "nullable"])
+    @Test(
+        arguments: Dialect.allCases,
+        ["{\"a\": 1}", "[1, 2]", "12", "true", "None", "nullable", "NULL", "Null"])
     func `other text stays text`(dialect: Dialect, text: String) {
         for schema in Self.nullable.prefix(2) {
             #expect(

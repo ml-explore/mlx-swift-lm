@@ -29,11 +29,12 @@ enum ToolArgumentNormalization {
     }
 
     /// Reads a value of a dialect that writes strings without quotes. There the text `null`
-    /// means null wherever the schema allows it, also next to a string.
+    /// means null wherever the schema allows it, also next to a string. Only in that spelling:
+    /// `NULL` next to a string is text, such as a line of SQL.
     static func normalizeUnquoted(
         _ text: String, schema: [String: any Sendable]?, defs: [String: any Sendable]? = nil
     ) -> JSONValue {
-        if text.lowercased() == "null", let schema = resolve(schema, defs: defs),
+        if text == "null", let schema = resolve(schema, defs: defs),
             declaredTypes(schema, depth: 0)?.contains("null") == true
         {
             return .null
