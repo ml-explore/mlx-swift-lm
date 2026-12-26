@@ -350,8 +350,9 @@ public func createCausalMask(
     windowSize: Int? = nil,
     lengths: MLXArray? = nil
 ) -> MLXArray {
-    var rinds = MLXArray(Int32(0) ..< Int32(offset + n))
-    var linds = offset != 0 ? MLXArray(Int32(offset) ..< Int32(offset + n)) : rinds
+    // Keep position ranges lazy, especially for short queries over a long cache.
+    var rinds = MLXArray.arange(offset + n)
+    var linds = offset != 0 ? MLXArray.arange(offset, offset + n) : rinds
     linds = linds[0..., .newAxis]
     rinds = rinds[.newAxis]
     var mask = linds .>= rinds
@@ -3309,12 +3310,7 @@ public func quantizedScaledDotProductAttention(
     // Apply mask
     switch mask {
     case .causal:
-        let (qL, kL) = (scores.dim(-2), scores.dim(-1))
-        let qIndices = MLXArray(0 ..< qL) + MLXArray(kL - qL)
-        let kIndices = MLXArray(0 ..< kL)
-        let causalMask = greaterEqual(
-            expandedDimensions(qIndices, axis: -1), expandedDimensions(kIndices, axis: -2))
-        scores = MLX.where(causalMask, scores, MLXArray.maskFill(for: scores.dtype))
+        scores = applyAttentionMask(scores: scores, mask: mask)
 
     case .array(let maskArray):
         scores = applyMask(maskArray, to: scores)
@@ -3502,10 +3498,7 @@ package func applyAttentionMask(
     switch mask {
     case .causal:
         let (qL, kL) = (scores.dim(-2), scores.dim(-1))
-        let qIndices = MLXArray(0 ..< qL) + MLXArray(kL - qL)
-        let kIndices = MLXArray(0 ..< kL)
-        let causalMask = greaterEqual(
-            expandedDimensions(qIndices, axis: -1), expandedDimensions(kIndices, axis: -2))
+        let causalMask = createCausalMask(n: qL, offset: kL - qL)
         return MLX.where(causalMask, scores, MLXArray.maskFill(for: scores.dtype))
 
     case .array(let maskArray):

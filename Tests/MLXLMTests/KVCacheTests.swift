@@ -1461,6 +1461,39 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         }
     }
 
+    @Test func testCausalMaskDefersKeyIndicesUntilEvaluation() {
+        let keys = 1 << 20
+        let scores = MLXArray.zeros([1, 1, 2, keys])
+        // A Swift range would allocate one Int32 per key while building the graph.
+        // Memory is process-wide, so allow for other tests running at the same time.
+        let growth = (0 ..< 3).map { _ in
+            let before = Memory.activeMemory
+            let masked = applyAttentionMask(scores: scores, mask: .causal)
+            return withExtendedLifetime(masked) { Memory.activeMemory - before }
+        }.min()!
+        #expect(growth < keys * MemoryLayout<Int32>.size / 2)
+    }
+
+    @Test func testCausalMaskAlignsQueriesWithTheEndOfTheCache() {
+        let scores = MLXArray.zeros([1, 1, 2, 5])
+        let expected = MLXArray([true, true, true, true, false, true, true, true, true, true])
+            .reshaped(2, 5)
+        let masked = applyAttentionMask(scores: scores, mask: .causal)
+        #expect(arrayEqual(masked .== 0, expected.reshaped(1, 1, 2, 5)).item(Bool.self))
+
+        let cache = QuantizedKVCache(groupSize: 64, bits: 4)
+        let (k, v) = cache.updateQuantized(
+            keys: MLXArray.zeros([1, 1, 5, 64]),
+            values: MLXArray.arange(320, dtype: .float32).reshaped(1, 1, 5, 64))
+        let queries = MLXArray.zeros([1, 2, 2, 64])
+        func attend(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> MLXArray {
+            quantizedScaledDotProductAttention(
+                queries: queries, quantizedKeys: k, quantizedValues: v,
+                scale: 0.125, mask: mask, groupSize: cache.groupSize, bits: cache.bits)
+        }
+        #expect(arrayEqual(attend(.causal), attend(.array(expected))).item(Bool.self))
+    }
+
     // MARK: - Quantized attention causal masking
     // Regression for the finfo.min mistranslation (masked fill was Float.leastNormalMagnitude ≈ 0).
 
