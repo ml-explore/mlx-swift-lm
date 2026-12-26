@@ -27,11 +27,12 @@ private func applySoftcap(_ logits: MLXArray, cap: Float) -> MLXArray {
 
 private final class NanoChatRoPE: Module, OffsetLayer, ArrayOffsetLayer {
     let dimensions: Int
-    private let freqs: MLXArray
+    /// The underscore keeps this out of the parameters: checkpoints don't store it.
+    private let _freqs: MLXArray
 
     init(dimensions: Int, freqs: MLXArray) {
         self.dimensions = dimensions
-        self.freqs = freqs
+        self._freqs = freqs
         super.init()
     }
 
@@ -43,7 +44,7 @@ private final class NanoChatRoPE: Module, OffsetLayer, ArrayOffsetLayer {
             base: nil,
             scale: 1.0,
             offset: offset,
-            freqs: freqs
+            freqs: _freqs
         )
     }
 
@@ -55,7 +56,7 @@ private final class NanoChatRoPE: Module, OffsetLayer, ArrayOffsetLayer {
             base: nil,
             scale: 1.0,
             offset: offset,
-            freqs: freqs
+            freqs: _freqs
         )
     }
 }
