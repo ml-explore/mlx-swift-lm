@@ -30,6 +30,13 @@ struct LoRABatchIterator: Sequence, IteratorProtocol {
         }
     }
 
+    /// The sample with the end of sequence token after it, so the model learns where to stop.
+    static func tokens(_ text: String, tokenizer: Tokenizer) -> [Int] {
+        let tokens = tokenizer.encode(text: text)
+        guard let eos = tokenizer.eosTokenId, tokens.last != eos else { return tokens }
+        return tokens + [eos]
+    }
+
     mutating public func next() -> (MLXArray, MLXArray, MLXArray)? {
         if index >= indices.count {
             if !train {
@@ -43,7 +50,7 @@ struct LoRABatchIterator: Sequence, IteratorProtocol {
         let endIndex = Swift.min(index + batchSize, indices.count)
 
         let batch = (index ..< endIndex)
-            .map { tokenizer.encode(text: dataset[indices[$0]]) }
+            .map { Self.tokens(dataset[indices[$0]], tokenizer: tokenizer) }
         let lengths = batch.map { $0.count }
         let maxLength = lengths.max() ?? 0
         precondition(
@@ -79,7 +86,8 @@ public enum LoRATrainError: LocalizedError, Equatable {
         case train, validate
     }
 
-    /// A sample encodes to fewer than two tokens, so it has nothing to predict.
+    /// A sample encodes to fewer than two tokens, counting the end of sequence token, so it has
+    /// nothing to predict.
     case sampleTooShort(dataset: Dataset, index: Int, tokenCount: Int)
 
     public var errorDescription: String? {
@@ -249,7 +257,7 @@ public enum LoRATrain {
         _ dataset: [String], _ name: LoRATrainError.Dataset, tokenizer: Tokenizer
     ) throws {
         for (index, text) in dataset.enumerated() {
-            let tokenCount = tokenizer.encode(text: text).count
+            let tokenCount = LoRABatchIterator.tokens(text, tokenizer: tokenizer).count
             if tokenCount < 2 {
                 throw LoRATrainError.sampleTooShort(
                     dataset: name, index: index, tokenCount: tokenCount)
@@ -328,6 +336,8 @@ public enum LoRATrain {
     ///   - progress: progress callback
     /// - Throws: ``LoRATrainError/sampleTooShort(dataset:index:tokenCount:)`` if a training or
     ///   validation sample encodes to fewer than 2 tokens. Checked before training starts.
+    ///
+    /// The end of sequence token is added to each sample that does not end with it.
     ///
     /// The model is temporarily placed in training mode and its previous mode is restored before
     /// this function returns.
