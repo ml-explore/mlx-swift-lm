@@ -463,6 +463,17 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
             }
         }
 
+        // A folder converted while every layer had the parameter holds it for the layers
+        // without a sink as well. It was never read there.
+        for (index, sliding) in configuration.hybridLayerPattern.enumerated() {
+            let hasSinks =
+                sliding == 1
+                ? configuration.addSwaAttentionSinkBias : configuration.addFullAttentionSinkBias
+            if !hasSinks {
+                sanitizedWeights["model.layers.\(index).self_attn.attention_sink_bias"] = nil
+            }
+        }
+
         return sanitizedWeights.filter { key, _ in
             !key.hasPrefix("model.mtp")
         }

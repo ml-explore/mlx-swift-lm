@@ -41,4 +41,21 @@ struct MiMoV2FlashCheckpointTests {
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         #expect(model(MLXArray([1, 2, 3])[.newAxis], cache: nil).shape == [1, 3, 32])
     }
+
+    /// Conversion saved a sink bias for every layer while each had the parameter.
+    @Test func `a folder with a sink bias in every layer loads`() throws {
+        let model = try Self.model()
+        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        weights["model.layers.0.self_attn.attention_sink_bias"] = MLXArray.ones([2])
+        let sink = MLXArray([Float(0.25), 0.5])
+        weights["model.layers.1.self_attn.attention_sink_bias"] = sink
+
+        let sanitized = model.sanitize(weights: weights)
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+
+        let kept = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        #expect(kept["model.layers.0.self_attn.attention_sink_bias"] == nil)
+        let loaded = try #require(kept["model.layers.1.self_attn.attention_sink_bias"])
+        #expect(allClose(loaded, sink).item(Bool.self))
+    }
 }
