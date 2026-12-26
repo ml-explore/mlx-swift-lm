@@ -209,7 +209,7 @@ Third training example here.
 
 ### JSONL (.jsonl)
 
-JSON Lines format with "text" field:
+JSON Lines format with "text" field. `loadLoRAData` throws for a line without it:
 
 ```json
 {"text": "First training example here."}
