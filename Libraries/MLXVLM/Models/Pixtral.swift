@@ -10,18 +10,23 @@ import MLXNN
 
 public struct PixtralVisionConfiguration: Codable, Sendable {
     public let modelType: String
-    public let hiddenSize: Int
-    public let numHiddenLayers: Int
-    public let numAttentionHeads: Int
-    public let intermediateSize: Int
     public let patchSize: Int
     public let imageSize: Int
 
+    // Pixtral 12B leaves out the sizes that are the defaults of transformers.
+    public var hiddenSize: Int { _hiddenSize ?? 1024 }
+    public var numHiddenLayers: Int { _numHiddenLayers ?? 24 }
+    public var numAttentionHeads: Int { _numAttentionHeads ?? 16 }
+    public var intermediateSize: Int { _intermediateSize ?? 4096 }
     public var numChannels: Int { _numChannels ?? 3 }
     public var rmsNormEps: Float { _rmsNormEps ?? 1e-5 }
     public var headDim: Int { _headDim ?? (hiddenSize / numAttentionHeads) }
     public var ropeTheta: Float { _ropeTheta ?? 10000.0 }
 
+    private let _hiddenSize: Int?
+    private let _numHiddenLayers: Int?
+    private let _numAttentionHeads: Int?
+    private let _intermediateSize: Int?
     private let _numChannels: Int?
     private let _rmsNormEps: Float?
     private let _headDim: Int?
@@ -29,12 +34,12 @@ public struct PixtralVisionConfiguration: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
-        case hiddenSize = "hidden_size"
-        case numHiddenLayers = "num_hidden_layers"
-        case numAttentionHeads = "num_attention_heads"
-        case intermediateSize = "intermediate_size"
         case patchSize = "patch_size"
         case imageSize = "image_size"
+        case _hiddenSize = "hidden_size"
+        case _numHiddenLayers = "num_hidden_layers"
+        case _numAttentionHeads = "num_attention_heads"
+        case _intermediateSize = "intermediate_size"
         case _numChannels = "num_channels"
         case _rmsNormEps = "rms_norm_eps"
         case _headDim = "head_dim"
@@ -49,10 +54,11 @@ public struct PixtralTextConfiguration: Codable, Sendable {
     public let hiddenSize: Int
     public let numHiddenLayers: Int
     public let intermediateSize: Int
-    public let numAttentionHeads: Int
     public let rmsNormEps: Float
     public let vocabSize: Int
 
+    // Pixtral 12B leaves it out, 32 is the default of transformers.
+    public var numAttentionHeads: Int { _numAttentionHeads ?? 32 }
     public var headDim: Int { _headDim ?? (hiddenSize / numAttentionHeads) }
     public var maxPositionEmbeddings: Int? { _maxPositionEmbeddings }
     public var numKeyValueHeads: Int { _numKeyValueHeads ?? numAttentionHeads }
@@ -62,6 +68,7 @@ public struct PixtralTextConfiguration: Codable, Sendable {
     public var tieWordEmbeddings: Bool { _tieWordEmbeddings ?? false }
     public var useQkNorm: Bool { _useQkNorm ?? false }
 
+    private let _numAttentionHeads: Int?
     private let _headDim: Int?
     private let _maxPositionEmbeddings: Int?
     private let _numKeyValueHeads: Int?
@@ -76,9 +83,9 @@ public struct PixtralTextConfiguration: Codable, Sendable {
         case hiddenSize = "hidden_size"
         case numHiddenLayers = "num_hidden_layers"
         case intermediateSize = "intermediate_size"
-        case numAttentionHeads = "num_attention_heads"
         case rmsNormEps = "rms_norm_eps"
         case vocabSize = "vocab_size"
+        case _numAttentionHeads = "num_attention_heads"
         case _headDim = "head_dim"
         case _maxPositionEmbeddings = "max_position_embeddings"
         case _numKeyValueHeads = "num_key_value_heads"
@@ -1019,6 +1026,27 @@ public struct PixtralProcessorConfiguration: Codable, Sendable {
             case doResize = "do_resize"
             case rescaleFactor = "rescale_factor"
         }
+
+        private struct PatchSize: Decodable {
+            let height: Int
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            imageMean = try container.decode([CGFloat].self, forKey: .imageMean)
+            imageStd = try container.decode([CGFloat].self, forKey: .imageStd)
+            size = try container.decode(ProcessorSize.self, forKey: .size)
+            // A number, or a height and a width. The patches are square.
+            if let edge = try? container.decode(Int.self, forKey: .patchSize) {
+                patchSize = edge
+            } else {
+                patchSize = try container.decode(PatchSize.self, forKey: .patchSize).height
+            }
+            doNormalize = try container.decodeIfPresent(Bool.self, forKey: .doNormalize)
+            doRescale = try container.decodeIfPresent(Bool.self, forKey: .doRescale)
+            doResize = try container.decodeIfPresent(Bool.self, forKey: .doResize)
+            rescaleFactor = try container.decodeIfPresent(Float.self, forKey: .rescaleFactor)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1027,6 +1055,44 @@ public struct PixtralProcessorConfiguration: Codable, Sendable {
         case imageBreakToken = "image_break_token"
         case imageEndToken = "image_end_token"
         case patchSize = "patch_size"
+    }
+
+    /// Reads `processor_config.json` with the image settings under `image_processor`, and
+    /// `preprocessor_config.json`, which holds only the image settings, at the top level.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        imageProcessor =
+            try container.decodeIfPresent(ImageProcessorConfig.self, forKey: .imageProcessor)
+            ?? ImageProcessorConfig(from: decoder)
+        imageToken = try container.decodeIfPresent(String.self, forKey: .imageToken) ?? "[IMG]"
+        imageBreakToken = try container.decodeIfPresent(String.self, forKey: .imageBreakToken)
+        imageEndToken = try container.decodeIfPresent(String.self, forKey: .imageEndToken)
+        patchSize = imageProcessor.patchSize
+    }
+}
+
+// MARK: - Message Generator
+
+/// Message generator for Pixtral. Its chat template takes a list of parts only from the user.
+public struct PixtralMessageGenerator: MessageGenerator {
+    public init() {}
+
+    public func generate(message: Chat.Message) -> Message {
+        var dictionary: Message = [
+            "role": message.role.rawValue,
+            "content": message.content,
+        ]
+        if !message.images.isEmpty {
+            // The published template reads the text of a part from `content`, later ones from `text`.
+            dictionary["content"] = contentParts(for: message, layout: .imagesThenText).map {
+                part in
+                var part = part
+                part["content"] = part["text"]
+                return part
+            }
+        }
+        addToolMetadata(to: &dictionary, for: message)
+        return dictionary
     }
 }
 
@@ -1048,110 +1114,54 @@ public struct PixtralProcessor: UserInputProcessor {
         }
     }
 
-    private func prompt(from userInput: UserInput) -> String {
-        switch userInput.prompt {
-        case .text(let text):
-            return text
-        case .messages(let messages):
-            return messages.last?["content"] as? String ?? ""
-        case .chat(let messages):
-            return messages.last?.content ?? ""
-        }
-    }
-
     public func prepare(input: UserInput) throws -> LMInput {
-        let prompt = prompt(from: input)
+        let messages = PixtralMessageGenerator().generate(
+            from: input.removingSpecialTokenLabels(using: tokenizer))
+        let promptTokens = try tokenizer.applyChatTemplate(
+            messages: messages,
+            tools: input.tools,
+            additionalContext: input.additionalContext
+        )
 
         if input.images.isEmpty {
-            let tokens = tokenizer.encode(text: prompt)
-            let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            return LMInput(text: .init(tokens: tokensArray), image: nil)
-        } else {
-            guard input.images.count == 1 else {
-                throw VLMError.singleImageAllowed
-            }
-
-            // Process image first to get dimensions
-            let longestEdge = config.imageProcessor.size.longestEdge ?? 1540
-            let patchSize = config.imageProcessor.patchSize
-
-            var image = try input.images[0].asCIImage()
-            image = MediaProcessing.inSRGBToneCurveSpace(image)
-            image = MediaProcessing.apply(image, processing: input.processing)
-
-            // Resize to longest edge while maintaining aspect ratio
-            let originalSize = image.extent.size
-            let scale = CGFloat(longestEdge) / max(originalSize.width, originalSize.height)
-            let newWidth = Int((originalSize.width * scale).rounded())
-            let newHeight = Int((originalSize.height * scale).rounded())
-
-            // Round to patch size multiples for padding
-            let paddedWidth = ((newWidth + patchSize - 1) / patchSize) * patchSize
-            let paddedHeight = ((newHeight + patchSize - 1) / patchSize) * patchSize
-
-            // Resize
-            image = MediaProcessing.resampleBicubic(
-                image,
-                to: CGSize(width: newWidth, height: newHeight)
-            )
-
-            // Pad to patch boundaries (bottom-right padding)
-            if newWidth != paddedWidth || newHeight != paddedHeight {
-                let background = CIImage(color: .black).cropped(
-                    to: CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight))
-                let tx = 0.0
-                let ty = CGFloat(paddedHeight - newHeight)
-                let transformed = image.transformed(by: CGAffineTransform(translationX: tx, y: ty))
-                image = transformed.composited(over: background)
-            }
-
-            image = MediaProcessing.normalize(
-                image,
-                mean: config.imageProcessor.imageMeanTuple,
-                std: config.imageProcessor.imageStdTuple
-            )
-
-            var pixels = MediaProcessing.asMLXArray(image)
-
-            if pixels.ndim == 2 {
-                pixels = pixels.expandedDimensions(axis: -1)
-            }
-            if pixels.ndim == 3 {
-                pixels = pixels.expandedDimensions(axis: 0)
-            }
-
-            // Calculate number of image tokens needed
-            let numPatchesH = paddedHeight / patchSize
-            let numPatchesW = paddedWidth / patchSize
-            let numImageTokens = numPatchesH * numPatchesW
-
-            // Build prompt with image tokens
-            var promptTokens = tokenizer.encode(text: prompt)
-
-            // Insert image tokens
-            let imageTokens = Array(repeating: imageTokenId, count: numImageTokens)
-
-            var insertIndex = 0
-            if !promptTokens.isEmpty {
-                // If first token is BOS (typically id 1), insert after it
-                if promptTokens[0] == 1 {
-                    insertIndex = 1
-                }
-            }
-
-            promptTokens.insert(contentsOf: imageTokens, at: insertIndex)
-
-            let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-
-            // Convert to BCHW format for vision model
-            if pixels.dim(-1) == 3 {
-                pixels = pixels.transposed(0, 3, 1, 2)
-            }
-
-            return LMInput(
-                text: .init(tokens: promptArray),
-                image: .init(pixels: pixels, frames: [THW(1, paddedHeight, paddedWidth)])
-            )
+            // No mask: one unpadded sequence needs none, and a mask stops prompt-cache reuse.
+            return LMInput(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0))
         }
+
+        guard input.images.count == 1 else {
+            throw VLMError.singleImageAllowed
+        }
+
+        let image = try PixtralImageInput(
+            input.images[0].asCIImage(),
+            processing: input.processing,
+            longestEdge: config.imageProcessor.size.longestEdge ?? 1024,
+            tokenEdge: config.imageProcessor.patchSize,
+            mean: config.imageProcessor.imageMeanTuple,
+            std: config.imageProcessor.imageStdTuple
+        )
+        let tokens = try PixtralImageInput.expand(
+            promptTokens,
+            placeholder: imageTokenId,
+            with: image.tokens(
+                image: imageTokenId,
+                rowBreak: tokenizer.singleTokenID(for: config.imageBreakToken ?? "[IMG_BREAK]"),
+                end: tokenizer.singleTokenID(for: config.imageEndToken ?? "[IMG_END]")
+            ),
+            bos: tokenizer.bosToken.flatMap(tokenizer.convertTokenToId),
+            spelling: PixtralImageInput.spelling(
+                of: config.imageToken, id: imageTokenId, tokenizer: tokenizer),
+            withoutImage: {
+                try tokenizer.applyChatTemplate(
+                    messages: PixtralImageInput.withoutImages(messages),
+                    tools: input.tools,
+                    additionalContext: input.additionalContext)
+            }
+        )
+
+        return LMInput(
+            text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)),
+            image: .init(pixels: image.pixels, frames: [image.frame])
+        )
     }
 }
