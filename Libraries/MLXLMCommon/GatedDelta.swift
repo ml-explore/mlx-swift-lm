@@ -356,17 +356,20 @@ package func hasFastGatedDelta(keyHeads: Int, keyDim: Int, valueHeads: Int, valu
     }
 }
 
-/// `MLXFast.gatedDeltaUpdate` with `g` and `beta` kept in float32.
-///
-/// mlx core casts `g` and `beta` to the dtype of `q` and `k`. In bf16 a decay
-/// just below 1 rounds to 1, so the state stops decaying (ml-explore/mlx#4725).
-/// Float32 `q` and `k` prevent the cast. Remove the casts when mlx-swift includes
-/// ml-explore/mlx#4760.
+// With TF32 disabled, half inputs can select a different Metal kernel than float32.
+private let gatedDeltaTF32Enabled = ProcessInfo.processInfo.environment["MLX_ENABLE_TF32"] != "0"
+
 private func fastGatedDelta(
     q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
 ) -> (MLXArray, MLXArray) {
+    // Since mlx-swift 0.33.1, MLX keeps the gates and state in float32 (ml-explore/mlx#4760).
+    // It casts v to the dtype of q and k, so keep widening mixed inputs to preserve v.
+    let useHalf =
+        gatedDeltaTF32Enabled && (q.dtype == .bfloat16 || q.dtype == .float16)
+        && q.dtype == k.dtype && q.dtype == v.dtype
+    let dtype = useHalf ? q.dtype : .float32
     let (y, state) = MLXFast.gatedDeltaUpdate(
-        queries: q.asType(.float32), keys: k.asType(.float32), values: v,
+        queries: q.asType(dtype), keys: k.asType(dtype), values: v,
         gamma: g, beta: beta, initialState: state)
     return (y.asType(q.dtype), state)
 }

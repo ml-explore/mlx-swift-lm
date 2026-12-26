@@ -311,11 +311,53 @@ public class GatedDeltaTests: XCTestCase {
         XCTAssertLessThan(relativeDrift(stateFast, stateKernel), 1e-3)
     }
 
+    /// A 1,024-token prefill should not allocate float32 copies of all three inputs.
+    func testGatedDeltaFastPathKeepsHalfPrecisionInputs() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { throw XCTSkip("Requires a GPU") }
+        let env = ProcessInfo.processInfo.environment
+        guard env["MLX_ENABLE_TF32"] != "0", env["MLX_GATED_DELTA_FALLBACK"] != "1" else {
+            throw XCTSkip("Requires the default MLXFast kernel")
+        }
+        let x = makeQwen35Inputs(T: 1024)
+        eval(x.q, x.k, x.v, x.a, x.b, x.aLog, x.dtBias)
+
+        func peakGrowth() -> Int {
+            MLX.Stream.gpu.synchronize()
+            Memory.clearCache()
+            let baseline = Memory.activeMemory
+            Memory.peakMemory = 0
+            let (y, state) = gatedDeltaUpdate(
+                q: x.q, k: x.k, v: x.v, a: x.a, b: x.b, aLog: x.aLog, dtBias: x.dtBias)
+            eval(y, state)
+            MLX.Stream.gpu.synchronize()
+            return Memory.peakMemory - baseline
+        }
+
+        // Other tests can raise the process-wide peak.
+        let growth = (0 ..< 3).map { _ in peakGrowth() }.min()!
+        let widenedInputs = 2 * (x.q.nbytes + x.k.nbytes + x.v.nbytes)
+        XCTAssertLessThan(growth, widenedInputs)
+    }
+
+    /// MLX chooses the value dtype from q and k. Keep a wider v intact for the state update.
+    func testGatedDeltaFastPathPreservesFloat32Values() {
+        let q = MLXArray.ones([1, 1, 16, 128], dtype: .bfloat16)
+        let v = MLXArray.ones([1, 1, 32, 128]) * Float(1.0009765625)
+        let gates = MLXArray.zeros([1, 1, 32])
+        let bias = MLXArray.zeros([32])
+        let (y, state) = gatedDeltaUpdate(
+            q: q, k: q, v: v, a: gates, b: gates, aLog: bias, dtBias: bias)
+
+        // From a zero state with beta = sigmoid(0), each entry should be exactly v / 2.
+        XCTAssertEqual(y.dtype, q.dtype)
+        XCTAssertEqual(state.dtype, .float32)
+        XCTAssertEqual(state[0, 0, 0, 0].item(Float.self), 0.50048828125)
+    }
+
     /// A decay just below 1 must still decay the state.
     ///
-    /// In bf16, 0.999 rounds to 1. mlx core casts `g` to the dtype of `q`, so
-    /// without float32 `q` and `k` the state stops decaying and drifts away
-    /// from the custom kernel, which keeps `g` in float32 (ml-explore/mlx#4725).
+    /// In bf16, 0.999 rounds to 1. Older versions of mlx core cast `g` to the
+    /// dtype of `q`, which stopped the state from decaying (ml-explore/mlx#4725).
     ///
     /// On NAX hardware mlx core runs a chunked kernel that drifts more over 256
     /// steps. A lost decay still drifts far more than that.
