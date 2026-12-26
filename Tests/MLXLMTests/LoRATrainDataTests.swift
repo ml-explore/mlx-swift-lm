@@ -46,4 +46,32 @@ struct LoRATrainDataTests {
         let error = LoRATrainError.sampleTooShort(dataset: .train, index: 3, tokenCount: 1)
         #expect(error.localizedDescription.contains("train sample 3"))
     }
+
+    @Test(arguments: [(5, [4]), (4, [1, 3]), (3, [1, 2])])
+    func `weights are saved after the last iteration`(iterations: Int, saves: [Int]) throws {
+        let url = FileManager.default.temporaryDirectory
+            .appending(component: "\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = Linear(1, 1, bias: false)
+        var saved = [Int]()
+
+        try LoRATrain.train(
+            model: model, train: ["two words"], validate: ["two words"],
+            optimizer: SGD(learningRate: 0.01),
+            loss: { model, _, _, _ in
+                ((model as! Linear)(MLXArray.ones([1, 1])).square().mean(), MLXArray(1))
+            },
+            tokenizer: PseudoWordTokenizer(),
+            parameters: .init(
+                batchSize: 1, iterations: iterations, validationBatches: 1,
+                saveEvery: iterations == 5 ? 10 : 2, adapterURL: url),
+            progress: {
+                if case .save(let iteration, _) = $0 { saved.append(iteration) }
+                return .more
+            })
+
+        #expect(saved == saves)
+        let weight = try #require(try loadArrays(url: url)["weight"])
+        #expect(arrayEqual(weight, model.weight).item(Bool.self))
+    }
 }

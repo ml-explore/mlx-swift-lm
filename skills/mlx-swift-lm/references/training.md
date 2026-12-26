@@ -25,7 +25,7 @@ public struct Parameters: Sendable {
     public var stepsPerReport: Int = 10      // Loss reporting frequency
     public var stepsPerEval: Int = 100       // Validation frequency
     public var validationBatches: Int = 10   // 0 = full validation set
-    public var saveEvery: Int = 100          // Checkpoint frequency
+    public var saveEvery: Int = 100          // Checkpoint frequency, also saves after the last
     public var adapterURL: URL?              // Save location
     public var completedIterations: Int = 0  // Resume progress offset
 
@@ -310,7 +310,7 @@ print("Test loss: \(testLoss)")
 
 ### Automatic Checkpointing
 
-Set `adapterURL` in parameters for automatic saves:
+Set `adapterURL` in parameters to save every `saveEvery` iterations and after the last one:
 
 ```swift
 let parameters = LoRATrain.Parameters(
