@@ -20,6 +20,7 @@ public struct PhiMoEConfiguration: Codable, Sendable {
     var numLocalExperts: Int = 16
     var numExpertsPerToken: Int = 2
     var ropeTheta: Float = 10000.0
+    var routerJitterNoise: Float?
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -36,6 +37,7 @@ public struct PhiMoEConfiguration: Codable, Sendable {
         case numLocalExperts = "num_local_experts"
         case numExpertsPerToken = "num_experts_per_tok"
         case ropeTheta = "rope_theta"
+        case routerJitterNoise = "router_jitter_noise"
     }
 }
 
@@ -110,11 +112,34 @@ class PhiMoEAttention: Module {
     }
 }
 
+/// The inference path of `sparsemixer` in transformers. Each expert is weighted by a softmax over
+/// the gates close to the best one that is left, so the weights of a token need not add up to 1.
+func phiMoESparseMixer(
+    _ gates: MLXArray, topK: Int, jitter: Float
+) -> (indices: MLXArray, scores: MLXArray) {
+    let excluded = MLXArray(-Float.infinity).asType(gates.dtype)
+    var remaining = gates
+    var indices = [MLXArray]()
+    var scores = [MLXArray]()
+    for _ in 0 ..< topK {
+        let top = remaining.max(axis: -1, keepDims: true)
+        let index = stopGradient(argMax(remaining, axis: -1, keepDims: true))
+        let distance = (top - gates) / maximum(abs(gates), top)
+        let candidates = which(distance .> 2 * jitter, excluded, remaining)
+        scores.append(
+            takeAlong(softmax(candidates, axis: -1, precise: true), index, axis: -1))
+        indices.append(index)
+        remaining = putAlong(remaining, index, values: excluded, axis: -1)
+    }
+    return (concatenated(indices, axis: -1), concatenated(scores, axis: -1))
+}
+
 class PhiMoESparseMoeBlock: Module {
     let hiddenDim: Int
     let ffnDim: Int
     let numExperts: Int
     let topK: Int
+    let routerJitterNoise: Float
 
     @ModuleInfo(key: "gate") var gate: Linear
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
@@ -124,6 +149,7 @@ class PhiMoESparseMoeBlock: Module {
         self.ffnDim = args.intermediateSize
         self.numExperts = args.numLocalExperts
         self.topK = args.numExpertsPerToken
+        self.routerJitterNoise = args.routerJitterNoise ?? 0.01
 
         self._gate.wrappedValue = Linear(hiddenDim, numExperts, bias: false)
         self._switchMLP.wrappedValue = SwitchGLU(
@@ -131,16 +157,7 @@ class PhiMoESparseMoeBlock: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gates = gate(x)
-
-        let k = self.topK
-        let inds = MLX.stopGradient(
-            MLX.argPartition(
-                -gates,
-                kth: k - 1,
-                axis: -1
-            )[.ellipsis, ..<k])
-        let scores = MLX.softmax(MLX.takeAlong(gates, inds, axis: -1), axis: -1, precise: true)
+        let (inds, scores) = phiMoESparseMixer(gate(x), topK: topK, jitter: routerJitterNoise)
 
         let y = switchMLP(x, inds)
         return weightedExpertSum(y, scores)
