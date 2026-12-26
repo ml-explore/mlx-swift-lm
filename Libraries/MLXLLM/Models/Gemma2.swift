@@ -173,12 +173,20 @@ public class Gemma2ModelInner: Module {
         h = h * hiddenScale
 
         // mlx-lm gemma2.py gives every layer the full mask. The sliding layers follow transformers.
+        let first = cache?.first
+        let fullMask = createAttentionMask(h: h, cache: first, returnArray: true)
         // `maxKVSize` can make the cache shorter than the window.
-        let window = min(slidingWindow, cache?.first?.maxSize ?? slidingWindow)
-        let slidingMask = createAttentionMask(
-            h: h, cache: cache?.first, windowSize: window, returnArray: true)
-        let fullMask = createAttentionMask(
-            h: h, cache: cache?.dropFirst().first, returnArray: true)
+        let window = min(slidingWindow, first?.maxSize ?? slidingWindow)
+        var slidingMask = createAttentionMask(
+            h: h, cache: first, windowSize: window, returnArray: true)
+        // A cache without a size limit still holds the tokens before the window, but gives no mask
+        // for a single token.
+        if case .none = slidingMask, let first, first.maxSize == nil,
+            first.offset + h.dim(1) > window
+        {
+            slidingMask = .array(
+                createCausalMask(n: h.dim(1), offset: first.offset, windowSize: window))
+        }
 
         for (i, layer) in layers.enumerated() {
             h = layer(
@@ -211,15 +219,6 @@ public class Gemma2Model: Module, LLMModel, KVCacheDimensionProvider {
         out = model.embedTokens.asLinear(out)
         out = tanh(out / logitSoftCap) * logitSoftCap
         return out
-    }
-
-    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        try kvHeads.indices.map { layer in
-            try makeHybridAttentionKVCache(
-                parameters: parameters, slidingWindow: model.slidingWindow,
-                usesSlidingWindow: Gemma2ModelInner.usesSlidingWindow(layer: layer),
-                start: kvCacheStart)
-        }
     }
 
     public func messageGenerator(tokenizer: any Tokenizer) -> any MessageGenerator {
