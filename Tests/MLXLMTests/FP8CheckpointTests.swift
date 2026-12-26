@@ -121,6 +121,17 @@ struct FP8CheckpointTests {
         let reference = try logits(decoded)
         let range = (reference.max() - reference.min()).item(Float.self)
         #expect(abs(try logits(loaded) - reference).max().item(Float.self) < 0.03 * range)
+
+        // A folder saved from this model has the parameters of the packed layers: the codes
+        // as uint32, the group scales and one output scale.
+        let saved = Dictionary(
+            uniqueKeysWithValues: loaded.parameters().flattened().map {
+                (vision ? $0 : "language_model.\($0)", $1)
+            })
+        #expect(saved.keys.filter { $0.hasSuffix(".output_scale") }.count == packed.count)
+        let again = try model()
+        try await load(saved, into: again)
+        #expect(abs(try logits(again) - logits(loaded)).max().item(Float.self) < 1e-6)
     }
 
     /// One scale for each block of 128 by 128, and a tensor for each expert.

@@ -45,6 +45,9 @@ package final class FP8Linear: QuantizedLinear {
 /// `weights` holds the codes of a layer under `weight` and its scale under `weight_scale_inv`.
 /// Weights that ``FP8Linear`` cannot hold are decoded to `bfloat16`.
 ///
+/// The parameters of ``FP8Linear`` itself are read as well, with the scale under `output_scale`:
+/// a model that was loaded and saved has them.
+///
 /// - Returns: `weights` with the parameters of the new layers.
 package func useFP8Linears(
     in model: Module, weights: [String: MLXArray]
@@ -74,6 +77,23 @@ package func useFP8Linears(
             // Safetensors files load FP8 as the codes, in uint8.
             result["\(path).weight"] = fromFP8(weight, dtype: .bfloat16) * scale
         }
+    }
+
+    let saved = ".output_scale"
+    for (key, scale) in weights where key.hasSuffix(saved) {
+        let path = String(key.dropLast(saved.count))
+        let components = path.split(separator: ".")
+        guard let weight = weights["\(path).weight"], weights["\(path).scales"] != nil,
+            let linear = modules[path] as? Linear, type(of: linear) == Linear.self,
+            let parent = modules[components.dropLast().joined(separator: ".")],
+            linear.bias == nil, weight.dtype == .uint32, scale.ndim == 0,
+            linear.weight.dim(1) % 32 == 0,
+            weight.shape == [linear.weight.dim(0), linear.weight.dim(1) / 4]
+        else { continue }
+        let layer = FP8Linear(codes: weight.view(dtype: .uint8), outputScale: scale)
+        try parent.update(
+            modules: .unflattened([(String(components[components.count - 1]), layer)]),
+            verify: .none)
     }
     return result
 }
