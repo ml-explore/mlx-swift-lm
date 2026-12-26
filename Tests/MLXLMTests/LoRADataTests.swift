@@ -18,11 +18,14 @@ struct LoRADataTests {
     @Test func `text lines load in order and blank lines are skipped`() throws {
         let samples = try Self.load([#"{"text": "one"}"#, "", #"{"text": "two", "id": 2}"#, ""])
         #expect(samples == ["one", "two"])
+        #expect(try Self.load([#"  {"text": "one"}"#, "  "]) == ["one"])
     }
 
     @Test(arguments: [
         #"{"messages": [{"role": "user", "content": "hi"}]}"#,
         #"{"prompt": "hi", "completion": "hello"}"#,
+        #"["text"]"#,
+        #"{"text": "two""#,
     ])
     func `a line in another format throws with its number`(line: String) throws {
         for separator in ["\n", "\r\n"] {

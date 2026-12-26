@@ -65,9 +65,9 @@ func loadJSONL(url: URL) throws -> [String] {
     return try String(contentsOf: url)
         .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         .enumerated()
-        .filter { $0.element.first == "{" }
+        .filter { !$0.element.allSatisfy(\.isWhitespace) }
         .map { index, line in
-            guard let text = try JSONDecoder().decode(Line.self, from: Data(line.utf8)).text else {
+            guard let text = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)).text else {
                 throw LoRADataError.missingText(url, line: index + 1)
             }
             return text
