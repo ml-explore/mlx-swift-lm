@@ -5,6 +5,22 @@ import MLXNN
 
 // port of https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/cohere.py
 
+/// Normalizes over the head dimension, with a separate weight row for every head.
+class CohereHeadNorm: Module, UnaryLayer {
+    let weight: MLXArray
+    let eps: Float
+
+    init(heads: Int, headDim: Int, eps: Float) {
+        self.weight = MLXArray.ones([heads, headDim])
+        self.eps = eps
+    }
+
+    /// - Parameter x: `[batch, length, heads, headDim]`
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        weight * MLXFast.layerNorm(x, eps: eps)
+    }
+}
+
 class CohereAttention: Module {
 
     let args: CohereConfiguration
@@ -14,6 +30,9 @@ class CohereAttention: Module {
     @ModuleInfo(key: "k_proj") var wk: Linear
     @ModuleInfo(key: "v_proj") var wv: Linear
     @ModuleInfo(key: "o_proj") var wo: Linear
+
+    @ModuleInfo(key: "q_norm") var qNorm: CohereHeadNorm?
+    @ModuleInfo(key: "k_norm") var kNorm: CohereHeadNorm?
 
     let rope: RoPE
 
@@ -32,6 +51,13 @@ class CohereAttention: Module {
         self._wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: false)
         self._wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
 
+        if args.useQKNorm {
+            self._qNorm.wrappedValue = CohereHeadNorm(
+                heads: heads, headDim: headDim, eps: args.layerNormEps)
+            self._kNorm.wrappedValue = CohereHeadNorm(
+                heads: kvHeads, headDim: headDim, eps: args.layerNormEps)
+        }
+
         self.rope = RoPE(
             dimensions: headDim, traditional: args.ropeTraditional, base: args.ropeTheta)
     }
@@ -46,8 +72,14 @@ class CohereAttention: Module {
         var values = wv(x)
 
         // prepare the queries, keys and values for the attention computation
-        queries = queries.reshaped(B, L, args.attentionHeads, -1).transposed(0, 2, 1, 3)
-        keys = keys.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
+        queries = queries.reshaped(B, L, args.attentionHeads, -1)
+        keys = keys.reshaped(B, L, args.kvHeads, -1)
+        if let qNorm, let kNorm {
+            queries = qNorm(queries)
+            keys = kNorm(keys)
+        }
+        queries = queries.transposed(0, 2, 1, 3)
+        keys = keys.transposed(0, 2, 1, 3)
         values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
 
         let offset = cache?.ropeOffset
@@ -116,7 +148,7 @@ public class CohereModelInner: Module {
 
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
-    fileprivate let layers: [CohereTransformerBlock]
+    let layers: [CohereTransformerBlock]
     let norm: LayerNorm
 
     public init(_ args: CohereConfiguration) {
@@ -178,6 +210,7 @@ public struct CohereConfiguration: Codable, Sendable {
     var attentionHeads: Int
     var layerNormEps: Float
     var layerNormBias: Bool = false
+    var useQKNorm: Bool = false
     var vocabularySize: Int
     var kvHeads: Int
     var ropeTheta: Float = 8000000.0
@@ -195,6 +228,7 @@ public struct CohereConfiguration: Codable, Sendable {
         case vocabularySize = "vocab_size"
         case layerNormEps = "layer_norm_eps"
         case layerNormBias = "layer_norm_bias"
+        case useQKNorm = "use_qk_norm"
         case logitScale = "logit_scale"
         case ropeTraditional = "rope_traditional"
         case ropeScaling = "rope_scaling"
@@ -219,6 +253,9 @@ public struct CohereConfiguration: Codable, Sendable {
         self.layerNormBias =
             try container.decodeIfPresent(
                 Bool.self, forKey: CohereConfiguration.CodingKeys.layerNormBias) ?? false
+        self.useQKNorm =
+            try container.decodeIfPresent(
+                Bool.self, forKey: CohereConfiguration.CodingKeys.useQKNorm) ?? false
         self.vocabularySize = try container.decode(
             Int.self, forKey: CohereConfiguration.CodingKeys.vocabularySize)
         self.kvHeads = try container.decode(
