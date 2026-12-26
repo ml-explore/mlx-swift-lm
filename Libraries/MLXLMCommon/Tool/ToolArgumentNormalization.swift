@@ -42,6 +42,14 @@ enum ToolArgumentNormalization {
         return normalize(.string(text), schema: schema, defs: defs)
     }
 
+    /// Whether the schema allows null.
+    static func admitsNull(
+        _ schema: [String: any Sendable]?, defs: [String: any Sendable]? = nil
+    ) -> Bool {
+        resolve(schema, defs: defs).flatMap { declaredTypes($0, depth: 0) }?.contains("null")
+            == true
+    }
+
     /// Whether the schema allows a string or null and nothing else.
     static func isNullableString(
         _ schema: [String: any Sendable]?, defs: [String: any Sendable]? = nil
@@ -148,6 +156,8 @@ enum ToolArgumentNormalization {
             // Integer is a subtype of number, so intersections such as
             // allOf(number, integer) still describe an integer.
             if result?.contains("number") == true { result?.insert("integer") }
+            // The OpenAPI spelling of a type or null.
+            if schema["nullable"] as? Bool == true { result?.insert("null") }
         }
         for key in ["anyOf", "oneOf", "allOf"] where schema[key] != nil {
             guard let branches = schema[key] as? [[String: any Sendable]], !branches.isEmpty else {

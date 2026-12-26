@@ -73,7 +73,9 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
 
             let (schema, defs) = parameterSchema(key, funcName: funcName, tools: tools)
 
-            if isStringType(funcName: funcName, argName: key, tools: tools) {
+            if value == "null", ToolArgumentNormalization.admitsNull(schema, defs: defs) {
+                arguments[key] = JSONValue.null.sendableValue
+            } else if isStringType(funcName: funcName, argName: key, tools: tools) {
                 arguments[key] = value
             } else if ToolArgumentNormalization.isNullableString(schema, defs: defs) {
                 arguments[key] =

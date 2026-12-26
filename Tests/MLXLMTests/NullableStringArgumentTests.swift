@@ -80,9 +80,25 @@ struct NullableStringArgumentTests {
         }
     }
 
-    @Test(arguments: [Dialect.qwen, .glm, .gemma4])
+    @Test(arguments: Dialect.allCases)
     func `null is null for a type from the definitions`(dialect: Dialect) {
         #expect(Self.path(dialect, dialect.call("null"), schema: Self.nullable[2]) == .null)
+    }
+
+    @Test(arguments: Dialect.allCases)
+    func `null is null next to a string and a number`(dialect: Dialect) {
+        let schema: [String: any Sendable] = ["type": ["string", "integer", "null"]]
+        #expect(Self.path(dialect, dialect.call("null"), schema: schema) == .null)
+        let text = Self.path(dialect, dialect.call("notes.txt", isString: true), schema: schema)
+        #expect(text == .string("notes.txt"))
+    }
+
+    @Test(arguments: Dialect.allCases)
+    func `null is null for a nullable string`(dialect: Dialect) {
+        let schema: [String: any Sendable] = ["type": "string", "nullable": true]
+        #expect(Self.path(dialect, dialect.call("null"), schema: schema) == .null)
+        let text = Self.path(dialect, dialect.call("notes.txt", isString: true), schema: schema)
+        #expect(text == .string("notes.txt"))
     }
 
     @Test(

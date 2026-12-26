@@ -36,7 +36,6 @@ public struct MiniCPM5ToolCallParser: ToolCallParser, Sendable {
         else { return nil }
         let paramSection = String(content[nameEnd.upperBound ..< functionEnd.lowerBound])
 
-        let paramConfig = getParameterConfig(funcName: funcName, tools: tools)
         var arguments: [String: any Sendable] = [:]
 
         // Walk each `<param name="...">value</param>` pair in order.
@@ -72,11 +71,13 @@ public struct MiniCPM5ToolCallParser: ToolCallParser, Sendable {
             }
 
             // Coerce the value using the tool schema (e.g. string -> number/bool).
-            let paramSchema = paramConfig[paramName] as? [String: any Sendable]
+            let (paramSchema, defs) = parameterSchema(paramName, funcName: funcName, tools: tools)
             let value =
                 isQuoted
-                ? ToolArgumentNormalization.normalize(.string(rawValue), schema: paramSchema)
-                : ToolArgumentNormalization.normalizeUnquoted(rawValue, schema: paramSchema)
+                ? ToolArgumentNormalization.normalize(
+                    .string(rawValue), schema: paramSchema, defs: defs)
+                : ToolArgumentNormalization.normalizeUnquoted(
+                    rawValue, schema: paramSchema, defs: defs)
             arguments[paramName] = value.sendableValue
 
             searchRange = paramEnd.upperBound ..< paramSection.endIndex

@@ -33,9 +33,6 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
 
         guard !funcName.isEmpty else { return nil }
 
-        // Get parameter config from tools schema
-        let paramConfig = getParameterConfig(funcName: funcName, tools: tools)
-
         var arguments: [String: any Sendable] = [:]
         let paramSection = String(invokeContent[invokeContent.index(after: nameEnd)...])
 
@@ -69,9 +66,11 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
             }
 
             // Get types from schema for this parameter
-            let paramSchema = paramConfig[paramName] as? [String: any Sendable]
+            let (paramSchema, defs) = parameterSchema(paramName, funcName: funcName, tools: tools)
             arguments[paramName] =
-                ToolArgumentNormalization.normalizeUnquoted(paramValue, schema: paramSchema)
+                ToolArgumentNormalization.normalizeUnquoted(
+                    paramValue, schema: paramSchema, defs: defs
+                )
                 .sendableValue
 
             searchRange = paramEnd.upperBound ..< paramSection.endIndex
