@@ -205,4 +205,16 @@ struct GrammarInputLimitTests {
         }
         _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: arrays(64))
     }
+
+    /// Inlining the repeated rule never ended, also for a rule the root does not use.
+    @Test(arguments: [
+        "root ::= \"a\"\nr ::= r{0,2}",
+        "root ::= r \"a\" | \"a\"\nr ::= r{1,2}",
+        "root ::= r \"a\"\nr ::= s{0,2}\ns ::= r{0,2}",
+    ])
+    func ruleThatRepeatsItselfCompiles(grammar: String) throws {
+        let constraint = try GrammarConstraint(tokenizer: makeTokenizer(), grammar: grammar)
+        let a = Int(UInt8(ascii: "a"))
+        #expect(try constraint.computeMask().mask[a / 32] >> (a % 32) & 1 == 1)
+    }
 }
