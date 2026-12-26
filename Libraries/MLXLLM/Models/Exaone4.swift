@@ -140,6 +140,9 @@ public class Exaone4ModelInner: Module {
 
     fileprivate let layers: [Exaone4TransformerBlock]
     let norm: RMSNorm
+    let slidingWindow: Int?
+    let slidingIndex: Int?
+    let fullIndex: Int?
 
     public init(_ args: Exaone4Configuration) {
         precondition(args.vocabularySize > 0)
@@ -161,14 +164,23 @@ public class Exaone4ModelInner: Module {
                 return Exaone4TransformerBlock(args, isLocal: isLocal)
             }
         self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.slidingWindow = args.slidingWindow
+        self.slidingIndex = layers.firstIndex { $0.attention.isLocal }
+        self.fullIndex = layers.firstIndex { !$0.attention.isLocal }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         var h = embedTokens(inputs)
 
-        let mask = createAttentionMask(h: h, cache: cache?.first)
+        let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] })
+        let slidingCache = slidingIndex.flatMap { cache?[$0] }
+        // `maxKVSize` can make the cache shorter than the window.
+        let window = slidingWindow.map { min($0, slidingCache?.maxSize ?? $0) }
+        let slidingWindowMask = createAttentionMask(
+            h: h, cache: slidingCache, windowSize: window)
 
         for (i, layer) in layers.enumerated() {
+            let mask = layer.attention.isLocal ? slidingWindowMask : fullMask
             h = layer(h, mask: mask, cache: cache?[i])
         }
 
