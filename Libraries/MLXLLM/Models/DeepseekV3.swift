@@ -90,7 +90,15 @@ private func clippedSilu(_ x: MLXArray) -> MLXArray {
     clip(x * sigmoid(x), min: -100, max: 100)
 }
 
+/// Multi-head latent attention. The cache holds the compressed keys and values that all heads
+/// share, not the per-head ones.
 class DeepseekV3Attention: Module {
+    /// Query length from which it is faster to expand the cached latents into per-head keys and
+    /// values than to attend in the latent space. Measured with DeepSeek-V3 (128 heads) and
+    /// GigaChat 3.1 (32 heads) shapes on M4 Max: the two cross between 128 and 256 queries at
+    /// 1k, 4k and 16k cached tokens.
+    static let expandedMinimumLength = 192
+
     var config: DeepseekV3Configuration
     var hiddenSize: Int
     var numHeads: Int
@@ -112,7 +120,8 @@ class DeepseekV3Attention: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: RMSNorm
-    @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear
+    @ModuleInfo(key: "embed_q") var embedQ: Module  // MultiLinear or QuantizedMultiLinear
+    @ModuleInfo(key: "unembed_out") var unembedOut: Module  // MultiLinear or QuantizedMultiLinear
 
     init(config: DeepseekV3Configuration) {
         self.config = config
@@ -133,7 +142,7 @@ class DeepseekV3Attention: Module {
             self._qAProj.wrappedValue = Linear(
                 hiddenSize, qLoraRank, bias: config.attentionBias
             )
-            self._qALayerNorm.wrappedValue = RMSNorm(dimensions: qLoraRank)
+            self._qALayerNorm.wrappedValue = RMSNorm(dimensions: qLoraRank, eps: 1e-6)
             self._qBProj.wrappedValue = Linear(
                 qLoraRank, numHeads * qHeadDim, bias: false
             )
@@ -146,12 +155,11 @@ class DeepseekV3Attention: Module {
             kvLoraRank + qkRopeHeadDim,
             bias: config.attentionBias
         )
-        self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank)
-        self._kvBProj.wrappedValue = Linear(
-            kvLoraRank,
-            numHeads * (qHeadDim - qkRopeHeadDim + vHeadDim),
-            bias: false
-        )
+        self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank, eps: 1e-6)
+        self._embedQ.wrappedValue = MultiLinear(
+            inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
+        self._unembedOut.wrappedValue = MultiLinear(
+            inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         self._oProj.wrappedValue = Linear(
             numHeads * vHeadDim, hiddenSize, bias: config.attentionBias)
 
@@ -171,6 +179,12 @@ class DeepseekV3Attention: Module {
             scalingConfig: config.ropeScaling, maxPositionEmbeddings: maxPositionEmbeddings)
     }
 
+    /// Whether `cache` returns plain keys and values from ``KVCache/update(keys:values:)``.
+    private func returnsPlainState(_ cache: KVCache) -> Bool {
+        usesPlainAttentionCacheRoute(cache)
+            && (!(cache is KVCacheAttentionProtocol) || cache is RotatingKVCache)
+    }
+
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
@@ -185,38 +199,47 @@ class DeepseekV3Attention: Module {
 
         q = q.reshaped(B, L, self.numHeads, self.qHeadDim).transposed(0, 2, 1, 3)
         let splitQ = split(q, indices: [qkNopeHeadDim], axis: -1)
-        var (qNope, qPe) = (splitQ[0], splitQ[1])
+        let qNope = splitQ[0]
+        var qPe = splitQ[1]
         var compressedKv = self.kvAProjWithMqa(x)
         let splitCompressedKv = split(compressedKv, indices: [kvLoraRank], axis: -1)
         compressedKv = splitCompressedKv[0]
         var kPe = splitCompressedKv[1]
         kPe = kPe.reshaped(B, L, 1, self.qkRopeHeadDim).transposed(0, 2, 1, 3)
-        var kv = self.kvBProj(kvALayerNorm(compressedKv))
-        kv = kv.reshaped(B, L, self.numHeads, -1).transposed(0, 2, 1, 3)
-        let splitKv = split(kv, indices: [self.qkNopeHeadDim], axis: -1)
-
-        let (kNope, values) = (splitKv[0], splitKv[1])
+        let kvLatent = expandedDimensions(kvALayerNorm(compressedKv), axis: 1)
 
         let offset = cache?.ropeOffset
         qPe = applyRotaryPosition(rope, to: qPe, offset: offset)
         kPe = applyRotaryPosition(rope, to: kPe, offset: offset)
-        kPe = repeated(kPe, count: numHeads, axis: 1)
 
-        let keys = concatenated([kNope, kPe], axis: -1)
-        let queries = concatenated([qNope, qPe], axis: -1)
+        let latentKeys = concatenated([kvLatent, kPe], axis: -1)
+        let output: MLXArray
+        if L >= Self.expandedMinimumLength, cache.map(returnsPlainState) ?? true {
+            let (cachedKeys, latent) =
+                cache?.update(keys: latentKeys, values: kvLatent) ?? (latentKeys, kvLatent)
+            let cachedPe = cachedKeys[.ellipsis, kvLoraRank...]
+            let keys = concatenated(
+                [
+                    callMultiLinear(embedQ, latent, transpose: false),
+                    broadcast(cachedPe, to: [B, numHeads, cachedPe.dim(2), qkRopeHeadDim]),
+                ], axis: -1)
+            output = MLXFast.scaledDotProductAttention(
+                queries: concatenated([qNope, qPe], axis: -1), keys: keys,
+                values: callMultiLinear(unembedOut, latent), scale: scale, mask: mask)
+        } else {
+            output = callMultiLinear(
+                unembedOut,
+                attentionWithCacheUpdate(
+                    queries: concatenated([callMultiLinear(embedQ, qNope), qPe], axis: -1),
+                    keys: latentKeys,
+                    values: kvLatent,
+                    cache: cache,
+                    scale: scale,
+                    mask: mask
+                ))
+        }
 
-        let output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
-
-        return self.oProj(output)
+        return self.oProj(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
     }
 }
 
@@ -444,6 +467,69 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         else { return false }
 
         return layerIndex >= args.numHiddenLayers
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        for l in 0 ..< args.numHiddenLayers {
+            splitKVProjection(attention: "model.layers.\(l).self_attn", in: &checkpoint)
+        }
+        return checkpoint
+    }
+
+    /// Splits `kv_b_proj` into `embed_q` and `unembed_out`, the names mlx-lm converts to.
+    ///
+    /// The two are quantized along other axes than `kv_b_proj`, so a quantized projection is
+    /// quantized a second time. That uses 8 bits to add next to no error to the first one.
+    private func splitKVProjection(attention: String, in checkpoint: inout ModelCheckpoint) {
+        let name = "\(attention).kv_b_proj"
+        guard var weight = checkpoint.weights["\(name).weight"] else { return }
+        let headDim = args.qkNopeHeadDim + args.vHeadDim
+        let shape = [args.numAttentionHeads * headDim, args.kvLoraRank]
+
+        // An incomplete or misshaped projection keeps its name, and the loader reports it.
+        var quantization: BaseConfiguration.Quantization?
+        if let scales = checkpoint.weights["\(name).scales"] {
+            let biases = checkpoint.weights["\(name).biases"]
+            guard let stored = checkpoint.perLayerQuantization?.quantization(layer: name),
+                weight.dtype == .uint32, weight.ndim == 2, weight.dim(0) == shape[0],
+                weight.dim(1) * 32 == shape[1] * stored.bits,
+                scales.ndim == 2, scales.dim(0) == shape[0],
+                scales.dim(1) * stored.groupSize == shape[1],
+                stored.mode == .affine ? biases?.shape == scales.shape : biases == nil
+            else { return }
+            weight = dequantized(
+                weight, scales: scales, biases: biases,
+                groupSize: stored.groupSize, bits: stored.bits, mode: stored.mode)
+            if args.qkNopeHeadDim % stored.groupSize == 0 {
+                quantization = .init(groupSize: stored.groupSize, bits: 8)
+            }
+        }
+        guard weight.shape == shape else { return }
+
+        for part in ["weight", "scales", "biases"] {
+            checkpoint.weights["\(name).\(part)"] = nil
+        }
+        weight = weight.reshaped(args.numAttentionHeads, headDim, args.kvLoraRank)
+        for (part, projection) in [
+            ("embed_q", weight[0..., ..<args.qkNopeHeadDim, 0...].swappedAxes(-1, -2)),
+            ("unembed_out", weight[0..., args.qkNopeHeadDim..., 0...]),
+        ] {
+            let path = "\(attention).\(part)"
+            guard let quantization else {
+                checkpoint.weights["\(path).weight"] = contiguous(projection)
+                continue
+            }
+            let (packed, scales, biases) = MLX.quantized(
+                contiguous(projection), groupSize: quantization.groupSize,
+                bits: quantization.bits)
+            checkpoint.weights["\(path).weight"] = packed
+            checkpoint.weights["\(path).scales"] = scales
+            checkpoint.weights["\(path).biases"] = biases
+            checkpoint.perLayerQuantization?.perLayerQuantization[path] = .quantize(quantization)
+        }
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
