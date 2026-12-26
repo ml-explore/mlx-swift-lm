@@ -479,12 +479,56 @@ constexpr size_t kMaxSchemaDepth = 256;
 // property name, up to 3.8 seconds at 4,096 bytes in a debug build on an M4 Max.
 constexpr size_t kMaxSchemaKeyBytes = 4096;
 
+// What a value inside a schema is: a schema, a map from names to schemas, or a
+// value that xgrammar compiles only if a `$ref` points into it.
+enum class SchemaPart { kSchema, kNames, kAnnotation };
+
+struct PendingSchemaValue {
+    const picojson::value *value;
+    size_t depth;
+    SchemaPart part;
+};
+
+// The part a member of an object is, given the part of the object.
+SchemaPart PartOfMember(SchemaPart part, const std::string &key) {
+    if (part == SchemaPart::kNames) return SchemaPart::kSchema;
+    if (part == SchemaPart::kAnnotation) return part;
+    for (const char *names :
+         {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}) {
+        if (key == names) return SchemaPart::kNames;
+    }
+    return key == "examples" || key == "default" ? SchemaPart::kAnnotation : part;
+}
+
+// Whether `ref` can only point to the whole schema or to a named definition.
+// xgrammar percent-decodes a reference before it splits it, so one with a `%`
+// may have more parts than it shows.
+bool PointsToDefinition(const std::string &ref) {
+    if (ref == "#") return true;
+    for (const char *prefix : {"#/$defs/", "#/definitions/"}) {
+        const std::string start = prefix;
+        if (ref.compare(0, start.size(), start) == 0) {
+            return ref.find_first_of("/%", start.size()) == std::string::npos;
+        }
+    }
+    return false;
+}
+
 // Throws UnsupportedSchemaError when `schema` nests objects and arrays deeper
-// than `kMaxSchemaDepth` or has a key longer than `kMaxSchemaKeyBytes`.
+// than `kMaxSchemaDepth` or has a key longer than `kMaxSchemaKeyBytes`. The
+// keys of an example or a default value are no property names, so they count
+// only when the schema has a `$ref` that may point to them.
 void RejectDeepSchema(const picojson::value &schema) {
-    std::vector<std::pair<const picojson::value *, size_t>> pending{{&schema, 1}};
+    const auto reject_long_key = [] {
+        throw UnsupportedSchemaError(
+            "The schema has a key longer than " + std::to_string(kMaxSchemaKeyBytes) + " bytes"
+        );
+    };
+    bool has_long_annotation_key = false;
+    bool has_other_ref = false;
+    std::vector<PendingSchemaValue> pending{{&schema, 1, SchemaPart::kSchema}};
     while (!pending.empty()) {
-        const auto [value, depth] = pending.back();
+        const auto [value, depth, part] = pending.back();
         pending.pop_back();
         const bool is_array = value->is<picojson::array>();
         if (!is_array && !value->is<picojson::object>()) continue;
@@ -495,20 +539,22 @@ void RejectDeepSchema(const picojson::value &schema) {
         }
         if (is_array) {
             for (const auto &item : value->get<picojson::array>()) {
-                pending.emplace_back(&item, depth + 1);
+                pending.push_back({&item, depth + 1, part});
             }
         } else {
             for (const auto &member : value->get<picojson::object>()) {
                 if (member.first.size() > kMaxSchemaKeyBytes) {
-                    throw UnsupportedSchemaError(
-                        "The schema has a key longer than " + std::to_string(kMaxSchemaKeyBytes)
-                        + " bytes"
-                    );
+                    if (part != SchemaPart::kAnnotation) reject_long_key();
+                    has_long_annotation_key = true;
                 }
-                pending.emplace_back(&member.second, depth + 1);
+                if (member.first == "$ref" && member.second.is<std::string>()) {
+                    has_other_ref |= !PointsToDefinition(member.second.get<std::string>());
+                }
+                pending.push_back({&member.second, depth + 1, PartOfMember(part, member.first)});
             }
         }
     }
+    if (has_long_annotation_key && has_other_ref) reject_long_key();
 }
 
 // What a JSON schema must pass before xgrammar compiles it.

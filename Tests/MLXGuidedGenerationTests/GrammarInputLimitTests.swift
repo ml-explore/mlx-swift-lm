@@ -236,4 +236,46 @@ struct GrammarInputLimitTests {
         }
         _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: object(4096))
     }
+
+    /// The keys of an example or a default value are no property names, unless a reference makes
+    /// a schema of that value.
+    @Test
+    func longKeyInAnExampleCompiles() throws {
+        let tokenizer = try makeTokenizer()
+        let name = String(repeating: "p", count: 5000)
+        let annotated = """
+            {"type":"object","properties":{"a":{"type":"string"}},\
+            "examples":[{"\(name)":1}],"default":{"\(name)":{"\(name)":2}}}
+            """
+        _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: annotated)
+        // A property that is called `examples` is a schema like any other.
+        let property = """
+            {"type":"object","properties":{"examples":{"type":"object",\
+            "properties":{"\(name)":{"type":"string"}},"additionalProperties":true}}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: property)
+        }
+    }
+
+    @Test(arguments: [
+        ("#/default", false), ("#/%64efault", false), ("#/examples/0", false),
+        ("#/$defs/a%2Fdefault", false), ("#/$defs/a/default", false), ("#/$defs/b", true),
+    ])
+    func longKeyInAnExampleCountsWhenAReferenceReachesIt(ref: String, compiles: Bool) throws {
+        let tokenizer = try makeTokenizer()
+        let name = String(repeating: "p", count: 5000)
+        let object = #"{"type":"object","properties":{"\#(name)":{"type":"string"}}}"#
+        let schema = """
+            {"type":"object","properties":{"x":{"$ref":"\(ref)"}},\
+            "$defs":{"a":{"type":"string","default":\(object)},"b":{"type":"string"}},\
+            "default":\(object),"examples":[\(object)]}
+            """
+        let compile = { _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: schema) }
+        if compiles {
+            try compile()
+        } else {
+            #expect(throws: GrammarError.self) { try compile() }
+        }
+    }
 }
