@@ -119,7 +119,7 @@ class MiMoV2FlashAttention: Module {
     @ModuleInfo(key: "k_proj") var wk: Linear
     @ModuleInfo(key: "v_proj") var wv: Linear
     @ModuleInfo(key: "o_proj") var wo: Linear
-    @ParameterInfo(key: "attention_sink_bias") var attentionSinkBias: MLXArray
+    @ParameterInfo(key: "attention_sink_bias") var attentionSinkBias: MLXArray?
 
     let rope: RoPE
 
@@ -152,7 +152,9 @@ class MiMoV2FlashAttention: Module {
         _wo.wrappedValue = Linear(
             numAttentionHeads * vHeadDim, args.hiddenSize, bias: false)
 
-        _attentionSinkBias.wrappedValue = MLXArray.ones([numAttentionHeads])
+        if hasSinks {
+            _attentionSinkBias.wrappedValue = MLXArray.ones([numAttentionHeads])
+        }
 
         let ropeTheta = isSlidingWindow ? args.swaRopeTheta : args.ropeTheta
         let rotaryDims = Int(Float(args.partialRotaryFactor) * Float(headDim))
@@ -187,7 +189,7 @@ class MiMoV2FlashAttention: Module {
             cache: cache,
             scale: scale,
             mask: mask,
-            sinks: hasSinks ? attentionSinkBias : nil
+            sinks: attentionSinkBias
         )
         .transposed(0, 2, 1, 3)
         .reshaped(B, L, -1)
@@ -458,6 +460,17 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
                             MLX.stacked(toJoin)
                     }
                 }
+            }
+        }
+
+        // A folder converted while every layer had the parameter holds it for the layers
+        // without a sink as well. It was never read there.
+        for (index, sliding) in configuration.hybridLayerPattern.enumerated() {
+            let hasSinks =
+                sliding == 1
+                ? configuration.addSwaAttentionSinkBias : configuration.addFullAttentionSinkBias
+            if !hasSinks {
+                sanitizedWeights["model.layers.\(index).self_attn.attention_sink_bias"] = nil
             }
         }
 
