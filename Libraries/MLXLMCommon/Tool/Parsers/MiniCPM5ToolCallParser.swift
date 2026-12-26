@@ -36,7 +36,6 @@ public struct MiniCPM5ToolCallParser: ToolCallParser, Sendable {
         else { return nil }
         let paramSection = String(content[nameEnd.upperBound ..< functionEnd.lowerBound])
 
-        let paramConfig = getParameterConfig(funcName: funcName, tools: tools)
         var arguments: [String: any Sendable] = [:]
 
         // Walk each `<param name="...">value</param>` pair in order.
@@ -61,19 +60,25 @@ public struct MiniCPM5ToolCallParser: ToolCallParser, Sendable {
             // Trim a plain value, in case the model adds spaces or newlines around it.
             let valueSlice = paramSection[paramNameEnd.upperBound ..< paramEnd.lowerBound]
             let rawValue: String
+            let isQuoted: Bool
             if valueSlice.hasPrefix(Self.cdataOpen), valueSlice.hasSuffix(Self.cdataClose) {
                 rawValue = String(
                     valueSlice.dropFirst(Self.cdataOpen.count).dropLast(Self.cdataClose.count))
+                isQuoted = true
             } else {
                 rawValue = String(valueSlice.trimmingWhitespace())
+                isQuoted = false
             }
 
             // Coerce the value using the tool schema (e.g. string -> number/bool).
-            let paramSchema = paramConfig[paramName] as? [String: any Sendable]
-            arguments[paramName] =
-                ToolArgumentNormalization.normalize(
-                    .string(rawValue), schema: paramSchema
-                ).sendableValue
+            let (paramSchema, defs) = parameterSchema(paramName, funcName: funcName, tools: tools)
+            let value =
+                isQuoted
+                ? ToolArgumentNormalization.normalize(
+                    .string(rawValue), schema: paramSchema, defs: defs)
+                : ToolArgumentNormalization.normalizeUnquoted(
+                    rawValue, schema: paramSchema, defs: defs)
+            arguments[paramName] = value.sendableValue
 
             searchRange = paramEnd.upperBound ..< paramSection.endIndex
         }
