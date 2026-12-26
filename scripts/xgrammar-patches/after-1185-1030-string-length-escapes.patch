@@ -1,0 +1,318 @@
+Accept escapes and refuse raw control characters in a string with minLength or maxLength.
+https://github.com/mlc-ai/xgrammar/pull/1030, ported to the patches above it: 1102 and 1185 change
+the same code, so this one is named to be applied last.
+
+diff --git a/cpp/compiled_grammar.cc b/cpp/compiled_grammar.cc
+index cdf238c..4914a53 100644
+--- a/cpp/compiled_grammar.cc
++++ b/cpp/compiled_grammar.cc
+@@ -65,31 +65,15 @@ bool HasRuleSemantics(const Grammar& grammar, int32_t rule_id) {
+          grammar->GetSuffixStopInfo(rule_id) != nullptr;
+ }
+ 
+-/*!
+- * \brief Whether rule `rule_id` matches exactly one codepoint of a character class, or one match
+- * of a regex, through a deterministic byte FSM whose accepting states have no outgoing edges and
+- * whose start state has no incoming edges, with no rule-level semantics attached. Sets
+- * `first_bytes` to the bytes such a match can start with.
+- */
+-bool IsSingleMatchByteRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
+-  const auto& rule = grammar->GetRule(rule_id);
+-  if (rule_id == grammar->GetRootRuleId() || rule.lookahead_assertion_id != -1 ||
+-      HasRuleSemantics(grammar, rule_id)) {
+-    return false;
+-  }
+-  const auto body = UnwrapSingleElement(grammar, grammar->GetGrammarExpr(rule.body_expr_id));
+-  const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
+-  if ((body.type != Grammar::Impl::GrammarExprType::kCharacterClass &&
+-       body.type != Grammar::Impl::GrammarExprType::kRegex) ||
+-      !rule_fsm.has_value()) {
+-    return false;
+-  }
+-  const auto& fsm = rule_fsm->GetFsm();
++}  // namespace
++
++std::optional<std::bitset<256>> SingleMatchFirstBytes(const CompactFSMWithStartEnd& fsm) {
+   if (fsm.IsEndState(fsm.GetStart())) {
+-    return false;
++    return std::nullopt;
+   }
+   std::unordered_set<int> reachable_states;
+   fsm.GetReachableStates(&reachable_states);
++  ByteSet first_bytes;
+   for (int state : reachable_states) {
+     ByteSet seen;
+     for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+@@ -97,20 +81,50 @@ bool IsSingleMatchByteRule(const Grammar& grammar, int32_t rule_id, ByteSet* fir
+       // ClassifyRepetitionToken (e.g. `a*b` looping on `a`).
+       if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state) ||
+           edge.target == fsm.GetStart()) {
+-        return false;
++        return std::nullopt;
+       }
+       for (int byte = edge.min; byte <= edge.max; ++byte) {
+         if (seen[byte]) {
+-          return false;
++          return std::nullopt;
+         }
+         seen.set(byte);
+       }
+     }
+     if (state == fsm.GetStart()) {
+-      *first_bytes = seen;
++      first_bytes = seen;
+     }
+   }
+-  return first_bytes->any();
++  if (first_bytes.none()) {
++    return std::nullopt;
++  }
++  return first_bytes;
++}
++
++namespace {
++
++/*!
++ * \brief Whether rule `rule_id` matches exactly one codepoint of a character class, or one match
++ * of a regex (SingleMatchFirstBytes), with no rule-level semantics attached. Sets `first_bytes` to
++ * the bytes such a match can start with.
++ */
++bool IsSingleMatchByteRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
++  const auto& rule = grammar->GetRule(rule_id);
++  if (rule_id == grammar->GetRootRuleId() || rule.lookahead_assertion_id != -1 ||
++      HasRuleSemantics(grammar, rule_id)) {
++    return false;
++  }
++  const auto body = UnwrapSingleElement(grammar, grammar->GetGrammarExpr(rule.body_expr_id));
++  const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
++  if ((body.type != Grammar::Impl::GrammarExprType::kCharacterClass &&
++       body.type != Grammar::Impl::GrammarExprType::kRegex) ||
++      !rule_fsm.has_value()) {
++    return false;
++  }
++  const auto bytes = SingleMatchFirstBytes(rule_fsm->GetFsm());
++  if (bytes.has_value()) {
++    *first_bytes = *bytes;
++  }
++  return bytes.has_value();
+ }
+ 
+ /*!
+@@ -124,7 +138,7 @@ struct RepetitionFollowBytes {
+ };
+ 
+ /*!
+- * \brief The rules whose start state gets the counted-repetition fast path.
++ * \brief The rules whose states get the counted-repetition fast path.
+  *
+  * A rule qualifies when it matches one codepoint of a character class or one match of a regex
+  * (IsSingleMatchByteRule) and every reference to it is a repeat edge followed only by character
+@@ -299,7 +313,9 @@ struct RepetitionTokenClass {
+ };
+ 
+ /*!
+- * \brief Classify `token` in the start state of a counted-repetition body rule whose FSM is `fsm`.
++ * \brief Classify `token` in state `from_state` of a counted-repetition body rule whose FSM is
++ * `fsm`. Inside a match, the parent has not counted the match in progress yet: finishing it
++ * consumes one repetition.
+  *
+  * A token stays inside the body until it encounters a byte outside the body or a follow byte at a
+  * match boundary (after at least one completed match). It is decided by the repetition bounds
+@@ -310,11 +326,12 @@ struct RepetitionTokenClass {
+  */
+ RepetitionTokenClass ClassifyRepetitionToken(
+     const CompactFSMWithStartEnd& fsm,
++    int from_state,
+     const RepetitionFollowBytes& follow_bytes,
+     const std::string& token
+ ) {
+   int32_t num_repetitions = 0;
+-  int state = fsm.GetStart();
++  int state = from_state;
+   for (size_t i = 0; i < token.size(); ++i) {
+     const auto byte = static_cast<uint8_t>(token[i]);
+     const int next_state = NextStateOnByte(fsm.GetFsm(), state, byte);
+@@ -369,7 +386,9 @@ void PopulateRepeatInteriorBitsets(
+       continue;
+     }
+     const auto& fsm = grammar->per_rule_fsms[state.rule_id]->GetFsm();
+-    if (state.element_id != fsm.GetStart()) {
++    // Every state of the match, not only its start: a token may end inside a match, e.g. on the
++    // backslash of an escape, and the next mask is filled there.
++    if (fsm.IsEndState(state.element_id)) {
+       continue;
+     }
+     // Bucket the budget-decided tokens by the repetitions they consume, keeping the
+@@ -378,7 +397,10 @@ void PopulateRepeatInteriorBitsets(
+     std::vector<int32_t> decided_indices;
+     for (int32_t index = 0; index < static_cast<int32_t>(sorted_vocab.size()); ++index) {
+       const auto token_class = ClassifyRepetitionToken(
+-          fsm, *counted_repetition_bodies[state.rule_id], sorted_vocab[index].second
++          fsm,
++          state.element_id,
++          *counted_repetition_bodies[state.rule_id],
++          sorted_vocab[index].second
+       );
+       if (token_class.kind == RepetitionTokenClass::kBudget) {
+         tokens_by_repetitions[token_class.num_repetitions].push_back(index);
+diff --git a/cpp/compiled_grammar_impl.h b/cpp/compiled_grammar_impl.h
+index ff119e9..491e020 100644
+--- a/cpp/compiled_grammar_impl.h
++++ b/cpp/compiled_grammar_impl.h
+@@ -8,10 +8,12 @@
+ 
+ #include <xgrammar/grammar.h>
+ 
++#include <bitset>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
+@@ -64,13 +66,13 @@ struct AdaptiveTokenMask {
+   std::vector<int32_t> uncertain_indices;
+ 
+   /*!
+-   * \brief Fast path for the body state of a counted repetition of a single character class or
++   * \brief Fast path for a body state of a counted repetition of a single character class or
+    * regex match.
+    *
+    * `repeat_interior_bitsets[i]` holds every token whose legality in this state is decided by the
+    * repetition budget alone, and that consumes at most `repeat_interior_char_counts[i]`
+-   * repetitions; the counts are strictly increasing. Such a token stays inside the class, possibly
+-   * ending inside a codepoint. It is legal exactly when the repetition budget left in the parent
++   * repetitions; the counts are strictly increasing. Such a token stays inside the repetition,
++   * possibly ending inside a match. It is legal exactly when the repetition budget left in the parent
+    * state covers it. That budget is not part of the compiled state, so the matcher reads it from
+    * the parse history and picks the matching bitset; the mask itself stays count-independent.
+    *
+@@ -186,10 +188,17 @@ class CompiledGrammar::Impl {
+   friend std::size_t MemorySize(const Impl& impl);
+ };
+ 
++/*!
++ * \brief The bytes that can start a match of `fsm` when `fsm` is a deterministic byte FSM whose
++ * accepting states have no outgoing edges and whose start state has no incoming edges, else
++ * nullopt. A byte scan then counts one match at each end state unambiguously.
++ */
++std::optional<std::bitset<256>> SingleMatchFirstBytes(const CompactFSMWithStartEnd& fsm);
++
+ /*!
+  * \brief Compute the counted-repetition fast path data for every mask in `cache`.
+  *
+- * Applies to the start state of a rule that matches one codepoint of a character class or one
++ * Applies to every state of a rule that matches one codepoint of a character class or one
+  * match of a regex, when every reference to the rule is a repeat edge with known follow bytes.
+  * For those states, record the tokens decided by the repetition bounds alone, with the
+  * repetitions they consume, and take them out of the mask's own classes so that the matcher can
+diff --git a/cpp/grammar_functor.cc b/cpp/grammar_functor.cc
+index f941d7e..5f4d2b1 100644
+--- a/cpp/grammar_functor.cc
++++ b/cpp/grammar_functor.cc
+@@ -2410,10 +2410,10 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
+   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
+   // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
+   // the rule's content would erase the rule that the runtime semantics apply to.
+-  if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
+-      base_grammar_->GetSuffixStopInfo(rule_id) == nullptr && !ref_rule.is_lazy &&
+-      !ref_rule.temperature.has_value() &&
+-      ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
++  const bool plain_rule = ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
++                          base_grammar_->GetSuffixStopInfo(rule_id) == nullptr &&
++                          !ref_rule.is_lazy && !ref_rule.temperature.has_value();
++  if (plain_rule && ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
+       ref_rule_body.size() == 1 && inlining_rule_ids_.count(rule_id) == 0) {
+     const auto& ref_choice = base_grammar_->GetGrammarExpr(ref_rule_body[0]);
+     if (ref_choice.size() == 1) {
+@@ -2450,6 +2450,16 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
+     }
+     counted = excluded;
+   }
++  // So is a repetition of a regex rule with one match per repetition (SingleMatchFirstBytes), such
++  // as a JSON string character with its escapes, when the byte after it cannot start a match.
++  if (!counted && plain_rule && repeated_expr.type == GrammarBuilder::GrammarExprType::kRuleRef &&
++      ref_rule_body.type == GrammarBuilder::GrammarExprType::kRegex && follow_byte_.has_value() &&
++      !HasCharBudgetRules() && ((lower == 0 && upper != -1) || !HasLazyRules()) &&
++      ref_rule.lookahead_assertion_id == -1 && ref_rule.capture_name.empty()) {
++    auto fsm = GrammarFSMBuilder::Choices(ref_rule_body, base_grammar_);
++    const auto first_bytes = fsm ? SingleMatchFirstBytes(fsm->ToCompact()) : std::nullopt;
++    counted = first_bytes.has_value() && !(*first_bytes)[*follow_byte_];
++  }
+   counted_repetition_ = counted;
+ 
+   // Memoize on (content of the repeated expr, lower, upper, and the byte after a counted one) so
+@@ -2491,14 +2501,17 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
+   // repeat edge, so the token data of PopulateRepeatInteriorBitsets is built once.
+   if (counted) {
+     const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
+-    std::vector<int32_t> body_key(repeated_expr.begin(), repeated_expr.end());
++    std::vector<int32_t> body_key{static_cast<int32_t>(repeated_expr.type)};
++    body_key.insert(body_key.end(), repeated_expr.begin(), repeated_expr.end());
+     body_key.push_back(*follow_byte_);
+     auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(body_key), -1);
+     if (inserted) {
+-      it->second = builder_->AddRuleWithHint(
+-          cur_rule_name + "_repeat",
+-          builder_->AddChoices({builder_->AddSequence({grammar_expr_id})})
+-      );
++      // A regex rule is copied, not referenced: a reference would leave the fast path.
++      const int32_t body_expr_id =
++          repeated_expr.type == GrammarBuilder::GrammarExprType::kRuleRef
++              ? VisitExpr(base_grammar_->GetRule(repeated_expr[0]).body_expr_id)
++              : builder_->AddChoices({builder_->AddSequence({grammar_expr_id})});
++      it->second = builder_->AddRuleWithHint(cur_rule_name + "_repeat", body_expr_id);
+     }
+     return builder_->AddRepeat(
+         it->second,
+diff --git a/cpp/grammar_matcher.cc b/cpp/grammar_matcher.cc
+index 048e1ea..9da6bc8 100644
+--- a/cpp/grammar_matcher.cc
++++ b/cpp/grammar_matcher.cc
+@@ -1998,7 +1998,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
+         tmp_accepted_bitset_.Set(sorted_decoded_vocab[idx].first, true);
+       }
+     }
+-    // In the body state of a counted repetition of a character class, most tokens are legal
++    // In a body state of a counted repetition of a character class, most tokens are legal
+     // exactly when the budget left in the repetition state that predicted this body state covers
+     // the repetitions they consume, and a token that leaves the repetition also needs them to
+     // complete its lower bound (see PopulateRepeatInteriorBitsets). The compiled mask is shared by
+diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
+index ded6b07..36c9639 100644
+--- a/cpp/json_schema_converter.cc
++++ b/cpp/json_schema_converter.cc
+@@ -2007,6 +2007,11 @@ void JSONSchemaConverter::AddBasicRules(const std::vector<std::string>& addition
+ // The content of a JSON string, escapes included, as RegexExpression parses it.
+ static constexpr const char kJSONStringBodyRegex[] =
+     R"(([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*)";
++// One character of a string body: an unescaped code point, an escape, or a surrogate pair (one
++// code point; a lone surrogate matches nothing). A counted repetition of it counts characters of
++// the decoded string, as minLength/maxLength do.
++static constexpr const char kJSONStringCharacterRegex[] =
++    R"([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u([0-9a-cA-Ce-fE-F][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2}|[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})))";
+ 
+ void JSONSchemaConverter::AddHelperRules() {
+   if (max_whitespace_cnt_.has_value()) {
+@@ -2791,9 +2796,16 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
+     if (!excludes_.empty()) {
+       WarnDroppedLengthConstraints(spec, rule_name);
+     } else {
+-      int32_t character =
+-          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
+-      int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
++      // One rule per schema, shared by every bounded string: its fast-path data is built once.
++      int32_t character_rule_id = builder_.GetRuleId("basic_string_character");
++      if (character_rule_id == -1) {
++        character_rule_id = builder_.AddRule(
++            "basic_string_character", builder_.AddRegex(kJSONStringCharacterRegex)
++        );
++      }
++      int32_t body = Repeat(
++          rule_name + "_characters", RuleRef(character_rule_id), spec.min_length, spec.max_length
++      );
+       return Sequence({ByteString("\""), body, ByteString("\"")});
+     }
+   }

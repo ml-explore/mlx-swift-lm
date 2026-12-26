@@ -19,6 +19,9 @@
 #
 # The 3rdparty/dlpack/ submodule is auto-initialized if missing.
 #
+# The patches in scripts/xgrammar-patches/ are then applied: fixes that are open
+# upstream but not in the pinned release. Delete a patch once the release has it.
+#
 # After syncing, the pinned sha is written to Libraries/MLXCXGrammar/xgrammar/VERSION
 # so reviewers can see at a glance which upstream commit is vendored.
 
@@ -35,6 +38,7 @@ SOURCE_DIR="${2:-$HOME/src/xgrammar}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEST_ROOT="$REPO_ROOT/Libraries/MLXCXGrammar/xgrammar"
+PATCH_DIR="$SCRIPT_DIR/xgrammar-patches"
 
 if [[ ! -d "$SOURCE_DIR/.git" ]]; then
     echo "error: $SOURCE_DIR is not a git checkout." >&2
@@ -95,6 +99,16 @@ echo "==> Copying LICENSE, NOTICE"
 cp "$SOURCE_DIR/LICENSE" "$DEST_ROOT/LICENSE"
 cp "$SOURCE_DIR/NOTICE" "$DEST_ROOT/NOTICE"
 
+for patch in "$PATCH_DIR"/*.patch; do
+    [[ -e "$patch" ]] || continue
+    echo "==> Applying $(basename "$patch")"
+    if ! git -C "$REPO_ROOT" apply --directory="Libraries/MLXCXGrammar/xgrammar" "$patch"; then
+        echo "error: $patch does not apply to $REQUESTED_REV." >&2
+        echo "       delete it if the release has the fix, or refresh it." >&2
+        exit 1
+    fi
+done
+
 echo "==> Writing VERSION"
 cat > "$DEST_ROOT/VERSION" <<EOF
 $REQUESTED_REV
@@ -106,7 +120,8 @@ This directory is a vendored snapshot of https://github.com/mlc-ai/xgrammar.
 Refresh with: scripts/sync-xgrammar-source.sh <sha-or-tag>
 
 Do not edit files under this directory by hand -- changes will be overwritten
-at the next sync. Patches against upstream belong upstream.
+at the next sync. Patches against upstream belong upstream; the ones a release
+does not have yet are in scripts/xgrammar-patches/, and the sync applies them.
 EOF
 
 cc_count="$(find "$DEST_ROOT/cpp" -name '*.cc' | wc -l | tr -d ' ')"
