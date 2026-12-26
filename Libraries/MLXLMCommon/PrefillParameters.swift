@@ -144,9 +144,10 @@ public struct PrefillParameters: Sendable {
     /// the caller's final forward takes the whole prompt.
     ///
     /// No chunk ends inside one of `spans`, which are in order and do not overlap: an image
-    /// whose tokens attend to each other must reach the model in one forward. The chunk ends
-    /// before the span, or after it when the span is longer than a chunk. A span that reaches
-    /// the reserved positions is left for the caller's final forward.
+    /// whose tokens attend to each other must reach the model in one forward. A chunk that
+    /// would end inside a span ends before it, and a span longer than a chunk then gets a
+    /// chunk of its own. A span that reaches the reserved positions is left for the caller's
+    /// final forward.
     public func forEachChunk(
         total: Int,
         reserving: Int = 1,
