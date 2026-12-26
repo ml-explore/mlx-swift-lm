@@ -34,8 +34,8 @@ class MultiLinear: Module, Quantizable {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return x.matmul(weight.swappedAxes(-1, -2))
+    func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
+        return x.matmul(transpose ? weight.swappedAxes(-1, -2) : weight)
     }
 
     // MARK: - Quantizable conformance
@@ -106,7 +106,7 @@ class QuantizedMultiLinear: Module, Quantized {
         self.freeze()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
         // Use quantizedMM for efficient quantized matrix multiplication
         // The weight is in shape [numHeads, outputDims, inputDims(packed)]
         return quantizedMM(
@@ -114,11 +114,22 @@ class QuantizedMultiLinear: Module, Quantized {
             weight,
             scales: scales,
             biases: biases,
-            transpose: true,
+            transpose: transpose,
             groupSize: groupSize,
             bits: bits,
             mode: mode
         )
+    }
+}
+
+/// Helper to call a MultiLinear or QuantizedMultiLinear module
+func callMultiLinear(_ module: Module, _ x: MLXArray, transpose: Bool = true) -> MLXArray {
+    if let multiLinear = module as? MultiLinear {
+        return multiLinear(x, transpose: transpose)
+    } else if let quantized = module as? QuantizedMultiLinear {
+        return quantized(x, transpose: transpose)
+    } else {
+        fatalError("Module must be MultiLinear or QuantizedMultiLinear")
     }
 }
 
@@ -217,17 +228,6 @@ class GLM4MoELiteAttention: Module {
             scalingConfig: ropeScaling,
             maxPositionEmbeddings: maxPositionEmbeddings
         )
-    }
-
-    /// Helper to call a MultiLinear or QuantizedMultiLinear module
-    private func callMultiLinear(_ module: Module, _ x: MLXArray) -> MLXArray {
-        if let multiLinear = module as? MultiLinear {
-            return multiLinear(x)
-        } else if let quantized = module as? QuantizedMultiLinear {
-            return quantized(x)
-        } else {
-            fatalError("Module must be MultiLinear or QuantizedMultiLinear")
-        }
     }
 
     func callAsFunction(
