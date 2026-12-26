@@ -475,8 +475,12 @@ void RejectLookaroundPatterns(const picojson::value &root) {
 // recursion limit of 10,000.
 constexpr size_t kMaxSchemaDepth = 256;
 
+// The most bytes a key may have. The compile time grows with the length of a
+// property name, up to 3.8 seconds at 4,096 bytes in a debug build on an M4 Max.
+constexpr size_t kMaxSchemaKeyBytes = 4096;
+
 // Throws UnsupportedSchemaError when `schema` nests objects and arrays deeper
-// than `kMaxSchemaDepth`.
+// than `kMaxSchemaDepth` or has a key longer than `kMaxSchemaKeyBytes`.
 void RejectDeepSchema(const picojson::value &schema) {
     std::vector<std::pair<const picojson::value *, size_t>> pending{{&schema, 1}};
     while (!pending.empty()) {
@@ -495,6 +499,12 @@ void RejectDeepSchema(const picojson::value &schema) {
             }
         } else {
             for (const auto &member : value->get<picojson::object>()) {
+                if (member.first.size() > kMaxSchemaKeyBytes) {
+                    throw UnsupportedSchemaError(
+                        "The schema has a key longer than " + std::to_string(kMaxSchemaKeyBytes)
+                        + " bytes"
+                    );
+                }
                 pending.emplace_back(&member.second, depth + 1);
             }
         }

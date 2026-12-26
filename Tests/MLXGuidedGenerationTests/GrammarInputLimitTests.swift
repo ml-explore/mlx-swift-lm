@@ -217,4 +217,23 @@ struct GrammarInputLimitTests {
         let a = Int(UInt8(ascii: "a"))
         #expect(try constraint.computeMask().mask[a / 32] >> (a % 32) & 1 == 1)
     }
+
+    @Test
+    func schemaKeyPastTheLengthLimitThrows() throws {
+        let tokenizer = try makeTokenizer()
+        func object(_ length: Int) -> String {
+            let name = String(repeating: "p", count: length)
+            return #"{"type":"object","properties":{"\#(name)":{"type":"string"}}}"#
+        }
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: object(4097))
+        }
+        let tag = """
+            {"type":"structural_tag","format":{"type":"json_schema","json_schema":\(object(4097))}}
+            """
+        #expect(throws: GrammarError.self) {
+            _ = try GrammarConstraint(tokenizer: tokenizer, structuralTag: tag)
+        }
+        _ = try GrammarConstraint(tokenizer: tokenizer, jsonSchema: object(4096))
+    }
 }
