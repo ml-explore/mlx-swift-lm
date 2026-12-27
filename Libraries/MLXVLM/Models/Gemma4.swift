@@ -1081,12 +1081,6 @@ final class Gemma4TextBackbone: Module {
             let tokenTypeIds = tokenTypeIds.map {
                 $0.ndim == 1 ? $0.expandedDimensions(axis: 0) : $0
             }
-            let hasAudioTokens =
-                if let tokenTypeIds {
-                    (tokenTypeIds .== 3).asType(.int32).sum().item(Int.self) > 0
-                } else {
-                    false
-                }
             let hasVisualTokens =
                 if let tokenTypeIds {
                     ((tokenTypeIds .== 1) | (tokenTypeIds .== 2))
@@ -1098,15 +1092,14 @@ final class Gemma4TextBackbone: Module {
                 config.useBidirectionalAttention == "vision"
                 && tokenTypeIds != nil
                 && hasVisualTokens
-                && !hasAudioTokens
                 && h0.dim(1) > 1
 
             let fullCache =
                 firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil
             let slidingCache =
                 firstSlidingCacheIdx < localCache.count ? localCache[firstSlidingCacheIdx] : nil
-            fullMask = createAttentionMask(
-                h: h0, cache: fullCache, returnArray: useBidirectionalVision)
+            // Only the sliding layers see an image in both directions.
+            fullMask = createAttentionMask(h: h0, cache: fullCache)
             slidingMask = createAttentionMask(
                 h: h0,
                 cache: slidingCache,
@@ -1114,13 +1107,6 @@ final class Gemma4TextBackbone: Module {
                 returnArray: useBidirectionalVision
             )
             if useBidirectionalVision, let tokenTypeIds {
-                fullMask = gemma4ApplyBlockwiseBidirectionalOverlay(
-                    fullMask,
-                    tokenTypeIds: tokenTypeIds,
-                    sequenceLength: h0.dim(1),
-                    cacheOffset: fullCache?.offset ?? 0,
-                    windowSize: nil
-                )
                 slidingMask = gemma4ApplyBlockwiseBidirectionalOverlay(
                     slidingMask,
                     tokenTypeIds: tokenTypeIds,
