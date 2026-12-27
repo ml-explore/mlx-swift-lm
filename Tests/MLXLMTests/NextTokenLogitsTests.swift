@@ -16,7 +16,7 @@ final class NextTokenLogitsTests: XCTestCase {
         let configuration = Data(
             """
             {"hidden_size":64,"num_hidden_layers":2,"intermediate_size":128,
-             "num_attention_heads":2,"num_key_value_heads":1,"rms_norm_eps":0.000001,
+             "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"rms_norm_eps":0.000001,
              "vocab_size":256,"max_position_embeddings":2048,
              "original_max_position_embeddings":2048,"logits_scaling":8.0,
              "attention_multiplier":0.015625,"embedding_multiplier":12.0,
@@ -30,6 +30,7 @@ final class NextTokenLogitsTests: XCTestCase {
             Qwen2Model(try decoder.decode(Qwen2Configuration.self, from: configuration)),
             Phi3Model(try decoder.decode(Phi3Configuration.self, from: configuration)),
             GraniteModel(try decoder.decode(GraniteConfiguration.self, from: configuration)),
+            Cohere2Model(try decoder.decode(Cohere2Configuration.self, from: configuration)),
         ]
         for model in models {
             if let bits {

@@ -44,6 +44,7 @@ The following models have been tried:
 Currently supported model types are:
 
 - Cohere
+- Cohere2
 - Gemma
 - Gemma2
 - InternLM2

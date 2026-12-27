@@ -113,6 +113,7 @@ public enum LLMTypeRegistry {
             "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
             "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
             "cohere": create(CohereConfiguration.self, CohereModel.init),
+            "cohere2": create(Cohere2Configuration.self, Cohere2Model.init),
             "openelm": create(OpenElmConfiguration.self, OpenELMModel.init),
             "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
             "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
