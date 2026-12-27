@@ -231,6 +231,26 @@ public class MediaProcesingTests: XCTestCase {
         XCTAssertEqual(frames.timestamps.count, 6)
     }
 
+    func testVideoFramesKeepTheirSamplesWhateverTheStartTime() async throws {
+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+        // The last one is a camera clock in nanoseconds.
+        for start in [
+            CMTime.zero, CMTime(value: 1, timescale: 1), CMTime(value: 10, timescale: 1),
+            CMTime(value: 123_456_789_012_345, timescale: 1_000_000_000),
+        ] {
+            let times = (0 ..< 3).map { start + CMTime(value: $0, timescale: 1) }
+            let video = UserInput.Video.frames(
+                times.map { VideoFrame(image: .ciImage(image), timeStamp: $0) })
+
+            let sampled = try await MediaProcessing.asProcessedSequence(
+                video, processing: .init(targetFrames: 3))
+
+            XCTAssertEqual(sampled.frames.count, 3, "start \(start.seconds)")
+            XCTAssertEqual(sampled.timestamps, times)
+            XCTAssertEqual(sampled.totalDuration.seconds, 2)
+        }
+    }
+
     func testVideoFramesAsProcessedSequenceWithTargetFramesPerSecond() async throws {
         func testImage() -> CIImage {
             let inputFilter = CIFilter(name: "CIConstantColorGenerator")!
