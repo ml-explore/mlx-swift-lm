@@ -624,7 +624,9 @@ public enum MediaProcessing {
         // for rationalle for the follwing timing code
 
         var frameIndex = videoFrames.startIndex
-        for targetTime in sampledTimes {
+        for sampledTime in sampledTimes {
+            // The sampled times start at zero, the frames keep the caller's clock.
+            let targetTime = startTime + sampledTime
             // find the last frame <= the targetTime
             var targetIndex: Int?
             while frameIndex < videoFrames.endIndex {
