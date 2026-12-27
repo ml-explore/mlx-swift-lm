@@ -211,6 +211,40 @@ struct Gemma4WarmImagePrefillTests {
         }
     }
 
+    /// Image tokens see later ones only in sliding layers, whatever else the prompt holds.
+    @Test(arguments: ["sliding_attention", "full_attention"], [false, true])
+    func onlySlidingLayersSeeLaterImageTokens(layerType: String, audio: Bool) throws {
+        let json = """
+            {
+              "model_type": "gemma4_text", "use_bidirectional_attention": "vision",
+              "layer_types": ["\(layerType)"],
+              "hidden_size": 32, "num_hidden_layers": 1, "intermediate_size": 64,
+              "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16,
+              "global_head_dim": 32, "vocab_size": 200, "vocab_size_per_layer_input": 200,
+              "num_kv_shared_layers": 0, "hidden_size_per_layer_input": 0, "sliding_window": 8
+            }
+            """
+        let config = try JSONDecoder().decode(Gemma4TextConfiguration.self, from: Data(json.utf8))
+        let (model, embeddings, other) = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            (
+                Gemma4TextBackbone(config), MLXRandom.normal([1, 8, 32]),
+                MLXRandom.normal([1, 1, 32])
+            )
+        }
+        let tokenTypeIds = MLXArray([0, 1, 1, 1, 0, 0, 0, 0].map { Int32($0) }).reshaped(1, 8)
+        if audio { tokenTypeIds[0, 5 ..< 7] = MLXArray(Int32(3)) }
+        let changed = embeddings[.ellipsis]
+        changed[0..., 3 ..< 4] = other
+
+        let before = model(inputsEmbeds: embeddings, tokenTypeIds: tokenTypeIds).hidden
+        let after = model(inputsEmbeds: changed, tokenTypeIds: tokenTypeIds).hidden
+        let drift = abs(before - after).max(axis: -1).reshaped(-1).asArray(Float.self)
+
+        #expect(drift[0] == 0)
+        #expect((drift[1] > 1e-3) == (layerType == "sliding_attention"))
+        #expect(drift[3] > 1e-3)
+    }
+
     /// `.causal` from a warm cache spans the cached keys too.
     @Test func overlayBuildsCausalBaseFromCacheOffset() {
         let tokenTypeIds = MLXArray([1, 1, 0].map { Int32($0) }).reshaped(1, 3)
