@@ -51,12 +51,16 @@ package func prepareInferenceState(
 ///
 /// It also clears the MLX buffer cache. Tensors the load read and dropped, or that
 /// preparation replaced, would otherwise stay there until generation clears it.
+///
+/// The initializers of the model drew their keys from the global random state. Each draw
+/// adds a pending split to it, so evaluating the state releases the splits. Generation
+/// samples from a state of its own and would never evaluate them.
 @discardableResult
 package func materializeModelForInference(
     _ model: BaseLanguageModel
 ) -> InferenceStatePreparationReport {
     let report = prepareInferenceState(in: model)
-    eval(model)
+    eval(model, MLXRandom.globalState)
     Memory.clearCache()
     return report
 }
