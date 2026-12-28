@@ -126,6 +126,43 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             temporalPatchSize: config.temporalPatchSize)
     }
 
+    /// Replace the placeholder of each video with one vision block per temporal patch,
+    /// after the time it shows: `<0.2 seconds><|vision_start|>...<|vision_end|>`.
+    ///
+    /// - Parameter timestamps: The seconds from the start of its video of each sampled frame.
+    private func expandVideoPlaceholders(
+        in promptTokens: [Int], grids: [THW], timestamps: [[Double]]
+    ) throws -> [Int] {
+        let placeholder = tokenizer.encode(
+            text: "<|vision_start|><|video_pad|><|vision_end|>", addSpecialTokens: false)
+        let ranges = promptTokens.ranges(of: placeholder)
+        guard ranges.count == grids.count else {
+            throw VLMError.processing(
+                "Number of placeholder tokens does not match number of videos")
+        }
+        var result: [Int] = []
+        var currentIndex = promptTokens.startIndex
+        for (range, (grid, times)) in zip(ranges, zip(grids, timestamps)) {
+            result += promptTokens[currentIndex ..< range.lowerBound]
+            let padding = Array(
+                repeating: "<|video_pad|>",
+                count: grid.h * grid.w / (config.mergeSize * config.mergeSize)
+            ).joined()
+            for patch in 0 ..< grid.t {
+                // The last frame fills up an incomplete patch.
+                let first = times[min(patch * config.temporalPatchSize, times.count - 1)]
+                let last = times[min((patch + 1) * config.temporalPatchSize, times.count) - 1]
+                let time = (first + last) / 2
+                let seconds = String(format: "%.1f", time.isFinite ? time : 0)
+                result += tokenizer.encode(
+                    text: "<\(seconds) seconds><|vision_start|>\(padding)<|vision_end|>",
+                    addSpecialTokens: false)
+            }
+            currentIndex = range.upperBound
+        }
+        return result + promptTokens[currentIndex...]
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         let messages = Qwen3VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
@@ -161,6 +198,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
             var accumulatedFrames: [[MLXArray]] = []
+            var timestamps: [[Double]] = []
 
             for video in input.videos {
                 var resizedSize: CGSize = .zero
@@ -194,6 +232,8 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
                 }
                 accumulatedFrames.append(sequence.frames)
+                let start = sequence.timestamps.first?.seconds ?? 0
+                timestamps.append(sequence.timestamps.map { $0.seconds - start })
             }
 
             let videoFrames = try accumulatedFrames.map {
@@ -204,17 +244,14 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     temporalPatchSize: config.temporalPatchSize)
             }
 
-            let concatenated = concatenated(videoFrames.map { $0.0 })
-            processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
-
-            if let frames = processedVideo?.frames {
-                promptTokens = try QwenVL.replacePaddingTokens(
-                    in: promptTokens,
-                    frames: frames,
-                    paddingToken: "<|video_pad|>",
-                    mergeSize: config.mergeSize,
-                    tokenizer: tokenizer)
-            }
+            promptTokens = try expandVideoPlaceholders(
+                in: promptTokens, grids: videoFrames.map { $0.1 }, timestamps: timestamps)
+            // Each temporal patch stands alone in the prompt, so it takes its positions alone.
+            processedVideo = .init(
+                pixels: concatenated(videoFrames.map { $0.0 }),
+                frames: videoFrames.flatMap { _, grid in
+                    Array(repeating: THW(1, grid.h, grid.w), count: grid.t)
+                })
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
