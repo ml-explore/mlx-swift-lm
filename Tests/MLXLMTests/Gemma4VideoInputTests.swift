@@ -105,32 +105,118 @@ struct Gemma4VideoInputTests {
     }
 
     /// `Gemma4Processor.processVideos` samples/preprocesses frames into a
-    /// `[totalFrames, C, H, W]` tensor at the video frame size, with per-video counts
-    /// that sum to the frame axis.
-    @Test("Processor extracts video frames to [F, C, 432, 432]")
+    /// `[totalFrames, C, H, W]` tensor, with per-video counts that sum to the frame axis.
+    @Test("Processor extracts video frames to [F, C, H, W]")
     func processorExtractsFrames() async throws {
         let processor = Gemma4Processor(
             try Self.makeProcessorConfig(), tokenizer: VideoTestTokenizer())
 
-        // Four synthetic 64x64 frames at 1s spacing.
-        let frames = (0 ..< 4).map { i in
-            UserInput.VideoFrame(
-                image: .ciImage(
-                    CIImage(color: CIColor(red: 0.3, green: 0.5, blue: 0.7))
-                        .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))),
-                timeStamp: CMTime(value: Int64(i), timescale: 1))
-        }
         let (pixels, frameCounts) = try await processor.processVideos(
-            [.frames(frames)], processing: nil)
+            [Self.clip(seconds: 0 ..< 4, width: 64, height: 64)], processing: nil)
         eval(pixels)
 
         #expect(frameCounts.count == 1)
         #expect(pixels.dim(0) == frameCounts.reduce(0, +))
         #expect(pixels.dim(0) >= 1)
-        #expect(Array(pixels.shape.dropFirst()) == [3, 432, 432])
+        #expect(Array(pixels.shape.dropFirst()) == [3, 384, 384])
+    }
+
+    /// Every soft token of a frame reaches the prompt: 1280x720 becomes 528x288, 11x6
+    /// tokens. A square of 9x9 tokens lost its last row to the budget of 70.
+    @Test("Frames keep their aspect ratio within the budget")
+    func framesFitTheBudget() async throws {
+        let config = try Self.makeProcessorConfig()
+        let processor = Gemma4Processor(config, tokenizer: VideoTestTokenizer())
+        for (width, height) in [(1280, 720), (720, 1280), (64, 64), (1920, 200)] {
+            let (pixels, _) = try await processor.processVideos(
+                [Self.clip(seconds: 0 ..< 2, width: width, height: height)], processing: nil)
+            let count = config.softTokenCount(height: pixels.dim(2), width: pixels.dim(3))
+            #expect(count <= config.videoSoftTokensPerFrame, "\(width)x\(height)")
+            if width == 1280 {
+                #expect(Array(pixels.shape.dropFirst()) == [3, 288, 528])
+            }
+        }
+    }
+
+    /// The prompt names the time of each frame, counted from the start of its video.
+    @Test("Each frame follows its time in the prompt")
+    func framesFollowTheirTime() async throws {
+        let video = 258_884
+        let processor = Gemma4Processor(
+            try Self.makeProcessorConfig(),
+            tokenizer: VideoTestTokenizer(promptTokens: [7, video, 8, video, 9]))
+        var input = UserInput(
+            prompt: "",
+            videos: [
+                Self.clip(seconds: 0 ..< 3, width: 1280, height: 720),
+                Self.clip(seconds: 0 ..< 2, width: 64, height: 64),
+            ])
+        input.processing = .init(resize: CGSize(width: 32, height: 32))
+        input.processing.video = .init(targetFrames: 3)
+
+        let prepared = try await processor.prepare(input: input)
+
+        var expected = [7]
+        func append(_ label: String, tokens: Int) {
+            expected += label.unicodeScalars.map { Int($0.value) }
+            expected += [255_999] + Array(repeating: video, count: tokens) + [258_882]
+        }
+        append("00:00 ", tokens: 66)
+        append(" 00:01 ", tokens: 66)
+        append(" 00:02 ", tokens: 66)
+        expected.append(8)
+        append("00:00 ", tokens: 64)
+        append(" 00:01 ", tokens: 64)
+        expected.append(9)
+        #expect(prepared.text.tokens.asArray(Int.self) == expected)
+    }
+
+    /// Videos of different sizes share one padded array, and only the real part of a
+    /// frame reaches the model.
+    @Test("Padding of a smaller frame does not reach the model")
+    func paddingIsIgnored() throws {
+        let model = Gemma4(try Self.makeTinyConfig(videoSoftTokens: 4))
+        eval(model)
+        let tokens = MLXArray([5, 101, 101, 101, 101, 6, 101, 101, 7] as [Int32])[.newAxis, 0...]
+        let large = MLXArray(0 ..< 192).reshaped([1, 3, 8, 8]).asType(.float32) / 192
+        let small = large[0..., 0..., 0..., ..<4]
+
+        func logits(_ pixels: MLXArray, _ frames: [THW]?) throws -> MLXArray {
+            let result = try model.prepare(
+                LMInput(text: .init(tokens: tokens), video: .init(pixels: pixels, frames: frames)),
+                cache: try model.newCache(parameters: nil), state: nil,
+                prefill: .init(stepSize: 1024))
+            guard case .logits(let out) = result else {
+                Issue.record("Expected .logits from Gemma4.prepare")
+                return MLXArray(0)
+            }
+            return out.logits
+        }
+        func padded(with value: Float) -> MLXArray {
+            concatenated([
+                large, MLX.padded(small, widths: [0, 0, 0, [0, 4]], value: MLXArray(value)),
+            ])
+        }
+
+        let sizes = [THW(1, 8, 8), THW(1, 8, 4)]
+        #expect(
+            allClose(try logits(padded(with: 0), sizes), try logits(padded(with: 1), sizes))
+                .item(Bool.self))
     }
 
     // MARK: - Helpers
+
+    /// One frame per second of `seconds`.
+    private static func clip(seconds: Range<Int>, width: Int, height: Int) -> UserInput.Video {
+        .frames(
+            seconds.map {
+                UserInput.VideoFrame(
+                    image: .ciImage(
+                        CIImage(color: CIColor(red: 0.3, green: 0.5, blue: 0.7))
+                            .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))),
+                    timeStamp: CMTime(value: Int64($0), timescale: 1))
+            })
+    }
 
     private static func makeTinyConfig(videoSoftTokens: Int) throws -> Gemma4Configuration {
         try decodeConfig(
@@ -181,9 +267,10 @@ struct Gemma4VideoInputTests {
     }
 }
 
-/// Minimal tokenizer so `Gemma4Processor` can be constructed; `processVideos` never
-/// touches it, and the pixel-shape tests don't exercise the chat template.
+/// Minimal tokenizer for `Gemma4Processor`: the chat template gives `promptTokens`, and
+/// text becomes one token per character.
 private struct VideoTestTokenizer: Tokenizer {
+    var promptTokens: [Int] = []
     let vocabularySize: Int = 8
     let bosToken: String? = nil
     let eosToken: String? = nil
@@ -191,7 +278,9 @@ private struct VideoTestTokenizer: Tokenizer {
     let unknownToken: String? = nil
     let unknownTokenId: Int? = 0
 
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.unicodeScalars.map { Int($0.value) }
+    }
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
     func convertTokenToId(_ token: String) -> Int? { Int(token) }
     func convertIdToToken(_ id: Int) -> String? { String(id) }
@@ -199,5 +288,5 @@ private struct VideoTestTokenizer: Tokenizer {
         messages: [[String: any Sendable]],
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
-    ) throws -> [Int] { [] }
+    ) throws -> [Int] { promptTokens }
 }
