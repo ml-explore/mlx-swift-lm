@@ -108,6 +108,7 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `apertus` | Apertus |
 | `nanochat` | NanoChat |
 | `nemotron_h` | Nemotron H |
+| `dory2` | Nemotron-Labs Dory 2.0; the config's `n_recurrent_loops` sets the loop count |
 | `afmoe` | AfMoE |
 | `bailing_moe` | Bailing MoE |
 | `gpt_oss` | GPT OSS |

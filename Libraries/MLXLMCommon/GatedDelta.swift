@@ -385,8 +385,31 @@ public func gatedDeltaUpdate(
     mask: MLXArray? = nil,
     useKernel: Bool = true
 ) -> (MLXArray, MLXArray) {
-    let beta = sigmoid(b).asType(.float32)
-    let g = computeGatedDeltaG(aLog, a, dtBias)
+    gatedDeltaUpdate(
+        q: q, k: k, v: v, g: gatedDeltaDecay(a: a, aLog: aLog, dtBias: dtBias), beta: sigmoid(b),
+        state: state, mask: mask, useKernel: useKernel)
+}
+
+/// Decay per value head, `exp(-exp(aLog) * softplus(a + dtBias))`, in float32.
+package func gatedDeltaDecay(a: MLXArray, aLog: MLXArray, dtBias: MLXArray) -> MLXArray {
+    computeGatedDeltaG(aLog, a, dtBias)
+}
+
+/// The same rule with the decay `g` and step size `beta`, both `[B, T, Hv]`, already computed.
+///
+/// For models that take several delta steps per token and decay only on the first.
+package func gatedDeltaUpdate(
+    q: MLXArray,
+    k: MLXArray,
+    v: MLXArray,
+    g: MLXArray,
+    beta: MLXArray,
+    state: MLXArray? = nil,
+    mask: MLXArray? = nil,
+    useKernel: Bool = true
+) -> (MLXArray, MLXArray) {
+    let g = g.asType(.float32)
+    let beta = beta.asType(.float32)
 
     let B = q.dim(0)
     let Dk = q.dim(3)

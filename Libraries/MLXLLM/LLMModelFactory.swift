@@ -147,6 +147,7 @@ public enum LLMTypeRegistry {
             "nanochat": create(NanoChatConfiguration.self, NanoChatModel.init),
             "nemotron_h": create(NemotronHConfiguration.self, NemotronHModel.init),
             "nemotron_h_puzzle": create(NemotronHConfiguration.self, NemotronHModel.init),
+            "dory2": create(Dory2Configuration.self, Dory2Model.init),
             "afmoe": create(AfMoEConfiguration.self, AfMoEModel.init),
             "jamba": create(JambaConfiguration.self, JambaModel.init),
             "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),

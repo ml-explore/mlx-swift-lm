@@ -66,6 +66,7 @@ Currently supported model types are:
 - GLM4MOE
 - AceReason
 - NemotronH
+- Nemotron-Labs Dory 2.0
 
 See [llm-tool](../../Tools/llm-tool)
 
