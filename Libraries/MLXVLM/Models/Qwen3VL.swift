@@ -40,11 +40,26 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     /// unchecked multiply, so bad model metadata degrades to the config ceiling
     /// rather than crashing preprocess.
     private static func defaultVisionTokenBudgetPixels(factor: Int, ceiling: Int) -> Int {
+        visionBudgetPixels(areas: 1280, factor: factor, ceiling: ceiling)
+    }
+
+    private static func visionBudgetPixels(areas: Int, factor: Int, ceiling: Int) -> Int {
         let (squared, squaredOverflow) = factor.multipliedReportingOverflow(by: factor)
         guard !squaredOverflow else { return ceiling }
-        let (budget, budgetOverflow) = squared.multipliedReportingOverflow(by: 1280)
+        let (budget, budgetOverflow) = squared.multipliedReportingOverflow(by: areas)
         guard !budgetOverflow else { return ceiling }
         return min(ceiling, budget)
+    }
+
+    /// Each frame's share of the pixels of a whole video: 24,576 `factor²` areas, the
+    /// `longest_edge` of the published `video_preprocessor_config.json` files.
+    private static func videoFramePixels(
+        factor: Int, frameCount: Int, temporalPatchSize: Int
+    ) -> Int {
+        // An incomplete temporal patch is filled up with copies of the last frame.
+        let patchSize = max(temporalPatchSize, 1)
+        let paddedCount = (max(frameCount, 1) + patchSize - 1) / patchSize * patchSize
+        return visionBudgetPixels(areas: 24_576, factor: factor, ceiling: .max) / paddedCount
     }
 
     /// Match the decision processor's Pillow resize and keep the Qwen vision budget.
@@ -168,25 +183,30 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     video,
                     processing: input.processing.video,
                     targetFPS: { _ in Double(2) }
-                ) { frame in
+                ) { frame, frameCount in
                     let processed = MediaProcessing.apply(
                         try frame.image.asCIImage(), processing: input.processing)
                     if resizedSize == .zero {
                         let size = processed.extent.size
                         // Same per-frame vision-token budget cap as the image
                         // path: the global ViT is just as O(patches²) on a
-                        // video frame. Override-able via
-                        // `processing.maxPixels`.
+                        // video frame. The frames also share the budget of the
+                        // whole video. Override-able via `processing.maxPixels`.
                         let factor = config.patchSize * config.mergeSize
                         let maxPixels =
                             input.processing.maxPixels
-                            ?? Self.defaultVisionTokenBudgetPixels(
-                                factor: factor, ceiling: config.maxPixels)
+                            ?? min(
+                                Self.defaultVisionTokenBudgetPixels(
+                                    factor: factor, ceiling: config.maxPixels),
+                                Self.videoFramePixels(
+                                    factor: factor, frameCount: frameCount,
+                                    temporalPatchSize: config.temporalPatchSize))
                         let (height, width) = try QwenVL.targetSize(
                             height: Int(size.height),
                             width: Int(size.width),
                             factor: factor,
-                            minPixels: input.processing.minPixels ?? config.minPixels,
+                            minPixels: input.processing.minPixels
+                                ?? min(config.minPixels, maxPixels),
                             maxPixels: maxPixels)
                         resizedSize = CGSize(width: width, height: height)
                     }

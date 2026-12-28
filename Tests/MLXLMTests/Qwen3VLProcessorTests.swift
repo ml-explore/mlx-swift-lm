@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import CoreImage
+import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -117,5 +118,51 @@ final class Qwen3VLProcessorTests: XCTestCase {
             XCTAssertNotNil(prepared.image, name)
             XCTAssertNil(prepared.video, name)
         }
+    }
+
+    /// The frames of a video share 24,576 areas of `patch_size * merge_size` squared, so a
+    /// longer video gets smaller frames.
+    func testVideoFramesShareOneBudget() async throws {
+        let json = """
+            {
+              "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+              "min_pixels": 4096, "max_pixels": 1048576, "merge_size": 2,
+              "patch_size": 4, "temporal_patch_size": 2,
+              "image_processor_type": "Qwen2VLImageProcessor"
+            }
+            """
+        let processor = Qwen3VLProcessor(
+            try JSONDecoder().decode(
+                Qwen3VLProcessorConfiguration.self, from: Data(json.utf8)),
+            tokenizer: ProcessorTokenizer(promptTokens: [90, 91, 92]))
+
+        /// The size of a frame, and the pixels of all frames.
+        func pixels(frames count: Int, maxPixels: Int? = nil) async throws -> (Int, Int) {
+            let frame = CIImage(color: .gray).cropped(
+                to: CGRect(x: 0, y: 0, width: 640, height: 360))
+            let video = UserInput.Video.frames(
+                (0 ..< count).map {
+                    .init(image: .ciImage(frame), timeStamp: CMTime(value: Int64($0), timescale: 2))
+                })
+            var input = UserInput(prompt: "describe", videos: [video])
+            input.processing = .init(video: .init(targetFrames: count), maxPixels: maxPixels)
+            let prepared = try await processor.prepare(input: input)
+            let grids = try XCTUnwrap(prepared.video?.frames)
+            let size = grids[0].h * grids[0].w * 16
+            return (size, grids.map(\.t).reduce(0, +) * 2 * size)
+        }
+
+        let budget = 24_576 * 64
+        let (shortFrame, _) = try await pixels(frames: 4)
+        XCTAssertGreaterThan(shortFrame, 70_000)
+        XCTAssertLessThanOrEqual(shortFrame, 1280 * 64)
+        for count in [59, 60, 480] {
+            let (_, total) = try await pixels(frames: count)
+            XCTAssertLessThanOrEqual(total, budget, "\(count) frames")
+            XCTAssertGreaterThan(total, budget / 2, "\(count) frames")
+        }
+        // A limit from the caller is for each frame, as before.
+        let (chosenFrame, _) = try await pixels(frames: 60, maxPixels: 1280 * 64)
+        XCTAssertEqual(chosenFrame, shortFrame)
     }
 }
