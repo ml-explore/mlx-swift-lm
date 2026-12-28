@@ -1536,35 +1536,42 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
 
         // Gemma 4 has no separate video encoder — each video frame runs through the
         // same vision tower as images (producing `visionSoftTokensPerImage` pooled
-        // tokens per frame) and is then truncated to the smaller per-frame video
-        // budget before scattering onto the `<video>` soft-token positions. Video
-        // frames come from the processor at a uniform size, so they don't need the
-        // per-image aspect-preserving slicing above.
+        // tokens per frame), at a size that fits the smaller per-frame video budget.
         if let video, let videoTokenId = config.videoTokenId {
             inputsEmbeds = try scatterVideoFeatures(
-                into: inputsEmbeds, inputIds: inputIds, videoPixelValues: video.pixels,
+                into: inputsEmbeds, inputIds: inputIds, video: video,
                 tokenId: videoTokenId, softTokensPerFrame: config.visionSoftTokensPerVideoFrame)
         }
 
         return (inputsEmbeds, perLayerInputs)
     }
 
-    /// Encode video frames (`[numFrames, C, H, W]`) through the shared vision tower,
-    /// keep the first `softTokensPerFrame` pooled tokens of each frame, and scatter the
-    /// resulting `numFrames * softTokensPerFrame` soft tokens onto the `tokenId`
-    /// positions. Gemma 4 gives video frames a smaller token budget than full images;
-    /// the processor resizes frames so those leading tokens carry the frame's content.
+    /// Encode video frames (`[numFrames, C, H, W]`) through the shared vision tower and
+    /// scatter their soft tokens onto the `tokenId` positions. The processor resizes
+    /// frames to at most `softTokensPerFrame` tokens; pixels from elsewhere are cut there.
     private func scatterVideoFeatures(
         into inputsEmbeds: MLXArray,
         inputIds: MLXArray,
-        videoPixelValues: MLXArray,
+        video: LMInput.ProcessedVideo,
         tokenId: Int,
         softTokensPerFrame: Int
     ) throws -> MLXArray {
-        var features = visionTower(videoPixelValues)
-        features = embedVision(features)
-        let cap = min(softTokensPerFrame, features.dim(1))
-        features = features[0..., 0 ..< cap, 0...]
+        let pixels = video.pixels
+        let frames = video.frames ?? [THW(pixels.dim(0), pixels.dim(2), pixels.dim(3))]
+        var frameFeatures: [MLXArray] = []
+        var start = 0
+        var remaining = frames[...]
+        while let size = remaining.first {
+            // Frames of one size, usually a whole video, go through the tower together.
+            let run = remaining.prefix { $0.h == size.h && $0.w == size.w }
+            remaining = remaining.dropFirst(run.count)
+            let end = start + run.map(\.t).reduce(0, +)
+            let pooled = visionTower(pixels[start ..< end, 0..., ..<size.h, ..<size.w])
+            let kept = pooled[0..., 0 ..< min(softTokensPerFrame, pooled.dim(1)), 0...]
+            frameFeatures.append(embedVision(kept).reshaped(1, -1, inputsEmbeds.dim(-1)))
+            start = end
+        }
+        var features = concatenated(frameFeatures, axis: 1)
         features = features.asType(inputsEmbeds.dtype)
 
         let producedTokens = features.dim(0) * features.dim(1)
@@ -2289,59 +2296,85 @@ public struct Gemma4Processor: UserInputProcessor {
     public func preprocess(image: CIImage, processing: UserInput.Processing?) throws -> (
         MLXArray, THW
     ) {
+        let pixelValues = MediaProcessing.asMLXArray(
+            resizedAndNormalized(image, processing: processing))
+        return (pixelValues, THW(1, pixelValues.dim(2), pixelValues.dim(3)))
+    }
+
+    /// - Parameter budget: Soft tokens to fit; defaults to the image budget.
+    private func resizedAndNormalized(
+        _ image: CIImage, processing: UserInput.Processing?, budget: Int? = nil
+    ) -> CIImage {
         let processedImage = MediaProcessing.apply(image, processing: processing)
         let srgbImage = MediaProcessing.inSRGBToneCurveSpace(processedImage)
-        let targetSize = config.aspectPreservingTargetSize(for: srgbImage.extent.size)
+        let targetSize = config.aspectPreservingTargetSize(
+            for: srgbImage.extent.size, budget: budget)
         let resizedImage =
             srgbImage.extent.size == targetSize
             ? srgbImage
             : MediaProcessing.resampleBicubic(srgbImage, to: targetSize)
-        let finalImage =
-            if config.doNormalize {
-                MediaProcessing.normalize(
-                    resizedImage, mean: config.imageMeanTuple, std: config.imageStdTuple)
-            } else {
-                resizedImage
-            }
-        let pixelValues = MediaProcessing.asMLXArray(finalImage)
+        guard config.doNormalize else { return resizedImage }
+        return MediaProcessing.normalize(
+            resizedImage, mean: config.imageMeanTuple, std: config.imageStdTuple)
+    }
 
-        return (pixelValues, THW(1, Int(targetSize.height), Int(targetSize.width)))
+    /// Zero-pad images of different sizes onto the largest canvas, since one array carries
+    /// them all. The model slices the real regions back out using the returned sizes.
+    private static func canvas(_ images: [MLXArray]) -> (pixels: MLXArray, frames: [THW]) {
+        let frames = images.map { THW(1, $0.dim(2), $0.dim(3)) }
+        let height = frames.map(\.h).max() ?? 0
+        let width = frames.map(\.w).max() ?? 0
+        let padded = zip(images, frames).map { pixels, frame in
+            frame.h == height && frame.w == width
+                ? pixels
+                : MLX.padded(
+                    pixels,
+                    widths: [0, 0, .init((0, height - frame.h)), .init((0, width - frame.w))])
+        }
+        return (concatenated(padded), frames)
     }
 
     /// Sample and preprocess the frames of each video into a single
     /// `[totalFrames, C, H, W]` pixel tensor (frames from all videos concatenated),
     /// plus the per-video frame count used to expand the `<video>` placeholders.
-    /// Frames are resized to `config.videoFixedSize` so the vision tower's leading
-    /// pooled tokens fit the per-frame video budget.
+    /// Frames keep their aspect ratio within the per-frame video budget. Smaller ones are
+    /// padded with zeros at the bottom and right to the size of the largest.
     public func processVideos(_ videos: [UserInput.Video], processing: UserInput.Processing?)
         async throws -> (pixels: MLXArray, frameCounts: [Int])
     {
-        let targetSize = config.videoFixedSize
+        let (video, timestamps) = try await sampleVideos(videos, processing: processing)
+        return (video.pixels, timestamps.map(\.count))
+    }
+
+    /// The frames of all videos as one input, and the seconds from the start of its video
+    /// at which each frame is shown.
+    func sampleVideos(_ videos: [UserInput.Video], processing: UserInput.Processing?)
+        async throws -> (video: LMInput.ProcessedVideo, timestamps: [[Double]])
+    {
+        var processing = processing ?? UserInput.Processing()
+        processing.resize = nil
         var allFrames: [MLXArray] = []
-        var frameCounts: [Int] = []
+        var timestamps: [[Double]] = []
         for video in videos {
             let sequence = try await MediaProcessing.asProcessedSequence(
                 video,
-                processing: processing?.video ?? .init(),
+                processing: processing.video,
                 targetFPS: { _ in 1.0 },
                 maxFrames: config.videoMaxFrames
             ) { frame in
-                var userProcessing = processing ?? UserInput.Processing()
-                userProcessing.resize = targetSize
-                var image = MediaProcessing.apply(
-                    try frame.image.asCIImage(), processing: userProcessing)
-                image = MediaProcessing.inSRGBToneCurveSpace(image)
-                image = MediaProcessing.resampleBicubic(image, to: targetSize)
-                if config.doNormalize {
-                    image = MediaProcessing.normalize(
-                        image, mean: config.imageMeanTuple, std: config.imageStdTuple)
-                }
-                return VideoFrame(image: .ciImage(image), timeStamp: frame.timeStamp)
+                VideoFrame(
+                    image: .ciImage(
+                        resizedAndNormalized(
+                            try frame.image.asCIImage(), processing: processing,
+                            budget: config.videoSoftTokensPerFrame)),
+                    timeStamp: frame.timeStamp)
             }
             allFrames.append(contentsOf: sequence.frames)
-            frameCounts.append(sequence.frames.count)
+            let start = sequence.timestamps.first?.seconds ?? 0
+            timestamps.append(sequence.timestamps.map { $0.seconds - start })
         }
-        return (concatenated(allFrames), frameCounts)
+        let (pixels, frames) = Self.canvas(allFrames)
+        return (LMInput.ProcessedVideo(pixels: pixels, frames: frames), timestamps)
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
@@ -2359,28 +2392,11 @@ public struct Gemma4Processor: UserInputProcessor {
 
         var processedImage: LMInput.ProcessedImage?
         if !input.images.isEmpty {
-            let imagePixelsAndFrames = try input.images.map {
-                try preprocess(image: $0.asCIImage(), processing: input.processing)
-            }
-            let frames = imagePixelsAndFrames.map { $0.1 }
-
-            // Each image keeps its own aspect-preserving size. ProcessedImage
-            // carries one array, so zero-pad every image onto the largest
-            // canvas in the request; the model slices the real regions back
-            // out using frames.
-            let maxHeight = frames.map(\.h).max() ?? 0
-            let maxWidth = frames.map(\.w).max() ?? 0
-            let paddedPixels = imagePixelsAndFrames.map { pixels, frame in
-                frame.h == maxHeight && frame.w == maxWidth
-                    ? pixels
-                    : MLX.padded(
-                        pixels,
-                        widths: [
-                            0, 0, .init((0, maxHeight - frame.h)), .init((0, maxWidth - frame.w)),
-                        ])
-            }
-            processedImage = LMInput.ProcessedImage(
-                pixels: concatenated(paddedPixels), frames: frames)
+            let (pixels, frames) = Self.canvas(
+                try input.images.map {
+                    try preprocess(image: $0.asCIImage(), processing: input.processing).0
+                })
+            processedImage = LMInput.ProcessedImage(pixels: pixels, frames: frames)
 
             // Expand the i-th image placeholder to that image's soft token
             // count: numPatches / poolingKernelSize².
@@ -2411,23 +2427,29 @@ public struct Gemma4Processor: UserInputProcessor {
 
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty, let videoTokenId = config.videoTokenId {
-            let (videoPixels, frameCounts) = try await processVideos(
+            let (video, timestamps) = try await sampleVideos(
                 input.videos, processing: input.processing)
-            processedVideo = LMInput.ProcessedVideo(pixels: videoPixels)
+            processedVideo = video
+            var softTokenCounts = (video.frames ?? []).map {
+                config.softTokenCount(height: $0.h, width: $0.w)
+            }[...]
 
-            // Expand the i-th `<video>` placeholder into one block per sampled frame:
-            // BOI + video_token * videoSoftTokensPerFrame + EOI. The model produces the
-            // matching count (frames * videoSoftTokensPerFrame) from `videoPixels`.
+            // Expand the i-th `<video>` placeholder into one block per sampled frame: the
+            // time as mm:ss, BOI, the frame's soft tokens and EOI, with a space in between.
             var expandedTokens: [Int] = []
             var videoIndex = 0
             for token in promptTokens {
                 if token == videoTokenId {
-                    let frames = videoIndex < frameCounts.count ? frameCounts[videoIndex] : 0
-                    for _ in 0 ..< frames {
+                    let times = videoIndex < timestamps.count ? timestamps[videoIndex] : []
+                    for (index, time) in times.enumerated() {
+                        let seconds = time.isFinite ? Int(max(0, time)) : 0
+                        let label = String(format: "%02d:%02d ", seconds / 60, seconds % 60)
+                        expandedTokens += tokenizer.encode(
+                            text: index == 0 ? label : " " + label, addSpecialTokens: false)
                         expandedTokens.append(config.boiTokenId)
                         expandedTokens.append(
                             contentsOf: Array(
-                                repeating: videoTokenId, count: config.videoSoftTokensPerFrame))
+                                repeating: videoTokenId, count: softTokenCounts.removeFirst()))
                         if let eoiTokenId = config.eoiTokenId {
                             expandedTokens.append(eoiTokenId)
                         }
@@ -2622,10 +2644,10 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
             width: targetWidth * sideMultiple, height: targetHeight * sideMultiple)
     }
 
-    /// Video frames use a smaller square (a multiple of patch_size * pooling_kernel_size
-    /// = 48) so the vision tower's leading pooled tokens cover the frame within the
-    /// ~70-token video budget: 432 → 27x27 patches → 81 pooled tokens, trimmed to
-    /// `visionSoftTokensPerVideoFrame` (70) in the model.
+    @available(
+        *, deprecated,
+        message: "Video frames keep their aspect ratio, see aspectPreservingTargetSize(for:budget:)"
+    )
     public var videoFixedSize: CGSize { CGSize(width: 432, height: 432) }
 }
 
