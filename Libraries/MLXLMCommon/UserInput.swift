@@ -224,7 +224,9 @@ public struct UserInput: Sendable {
                 return image
 
             case .url(let url):
-                if let image = CIImage(contentsOf: url) {
+                // Photos are often stored sideways, with their orientation beside the pixels.
+                if let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
+                {
                     return image
                 }
                 throw UserInputError.unableToLoad(url)

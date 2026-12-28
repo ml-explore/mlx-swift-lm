@@ -2,6 +2,7 @@
 
 import CoreImage
 import Foundation
+import ImageIO
 import MLX
 import MLXLMCommon
 import Testing
@@ -58,6 +59,38 @@ struct UserInputImageTests {
             return url.path
         }
         #expect(paths == ["/tmp/a.png", "/tmp/b.png"])
+    }
+
+    @Test("A photo stored sideways is read upright")
+    func urlImageIsUpright() throws {
+        // Orientation 6, as a phone writes a portrait photo: the left edge is the top.
+        let stored = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 32))
+        let top = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+        let photo = try #require(
+            CIContext().createCGImage(top.composited(over: stored), from: stored.extent))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try #require(
+            CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(
+            file, photo, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(file))
+
+        let image = try UserInput.Image.url(url).asCIImage()
+
+        let extent = CGRect(x: 0, y: 0, width: 32, height: 64)
+        #expect(image.extent == extent)
+        // Rows from the top, four bytes per pixel, red first.
+        var bitmap = [UInt8](repeating: 0, count: 64 * 32 * 4)
+        CIContext().render(
+            image, toBitmap: &bitmap, rowBytes: 32 * 4, bounds: extent, format: .RGBA8,
+            colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        #expect(bitmap[8 * 32 * 4] > 200)
+        #expect(bitmap[56 * 32 * 4] < 50)
+        // Nothing is left for a second rotation.
+        let orientation = image.properties[kCGImagePropertyOrientation as String] as? Int
+        #expect(orientation == nil || orientation == 1)
     }
 
     @Test("A label can be set after construction")
