@@ -191,8 +191,10 @@ public enum LoRATrain {
         let model = model as! any LLMModel
         let logits = model(inputs, cache: nil).asType(.float32)
 
-        // mask padding tokens
-        let lengthMask = MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< lengths[0..., .newAxis]
+        // A sample of n tokens has n - 1 targets: mask the padding, and the token that follows the
+        // last one.
+        let lengthMask =
+            MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< (lengths - 1)[0..., .newAxis]
 
         // calculate the loss
         let ntoks = lengthMask.sum()
