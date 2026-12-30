@@ -39,7 +39,7 @@ private struct ListTokenizer: MLXLMCommon.Tokenizer {
 @Suite
 struct ClosingTokenBiasTests {
 
-    @Test("Tier-2 closing characters get +100 bias")
+    @Test("Tier-2 closing characters get +100 bias; digits and non-closing tokens get 0")
     func tier2CharactersGetHundredBias() {
         let tok = ListTokenizer(tokens: [
             "\"",  // 0
@@ -56,10 +56,26 @@ struct ClosingTokenBiasTests {
         #expect(values[0] == 100.0)  // "
         #expect(values[1] == 100.0)  // }
         #expect(values[2] == 100.0)  // ]
-        #expect(values[3] == 100.0)  // 0
-        #expect(values[4] == 100.0)  // 5
-        #expect(values[5] == 100.0)  // 9
+        #expect(values[3] == 0.0)  // 0
+        #expect(values[4] == 0.0)  // 5
+        #expect(values[5] == 0.0)  // 9
         #expect(values[6] == 0.0)  // abc
+    }
+
+    @Test("Digits 0-9 receive 0.0 bias so they never compete with closing delimiters")
+    func digitsGetZeroBias() {
+        let digits = (0 ... 9).map(String.init)
+        let tok = ListTokenizer(tokens: digits + ["\"", "}", "]", ","])
+        let bias = ClosingTokenBias.compute(tokenizer: tok, eosTokenId: nil)
+        let values = bias.asArray(Float.self)
+
+        for i in 0 ..< 10 {
+            #expect(values[i] == 0.0)
+        }
+        #expect(values[10] == 100.0)  // "
+        #expect(values[11] == 100.0)  // }
+        #expect(values[12] == 100.0)  // ]
+        #expect(values[13] == 0.0)  // ,
     }
 
     @Test("EOS token gets +200 bias overriding any tier-2 setting")

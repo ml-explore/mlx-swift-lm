@@ -255,7 +255,7 @@ public enum GuidedGenerationLoop {
             //
             //   Hard zone (hardReserve tokens left):
             //     Penalize all non-closing tokens (-10000) AND EOS (-10000).
-            //     Forces the model to select closing tokens (}, ], ", digits)
+            //     Forces the model to select closing tokens (}, ], ")
             //     that build up JSON structure. The grammar reaches a natural
             //     stop state when JSON is complete. EOS is penalized because
             //     the grammar may allow it at intermediate valid states before
