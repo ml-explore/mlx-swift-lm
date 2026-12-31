@@ -185,7 +185,8 @@ package func quantizedCacheAttention(
     mask: MLXFast.ScaledDotProductAttentionMaskMode,
     groupSize: Int,
     bits: Int,
-    mode: QuantizationMode
+    mode: QuantizationMode,
+    sinks: MLXArray? = nil
 ) -> MLXArray {
     // Scales carry one entry per group, so they recover the value head dim for any mode.
     let valueHeadDim = quantizedValues.1.dim(-1) * groupSize
@@ -199,11 +200,11 @@ package func quantizedCacheAttention(
             quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
             groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
         return MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+            queries: queries, keys: keys, values: values, scale: scale, mask: mask, sinks: sinks)
     }
     return quantizedScaledDotProductAttention(
         queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
-        scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
+        scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode, sinks: sinks)
 }
 
 /// Query length from which a quantized cache attends through the fused SDPA kernel over

@@ -730,8 +730,19 @@ public typealias ModelRegistry = LLMRegistry
 private struct LLMUserInputProcessor: UserInputProcessor {
 
     let tokenizer: Tokenizer
+    let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
     let flintPrompt: FlintPrompt?
+
+    internal init(
+        tokenizer: any Tokenizer, configuration: ModelConfiguration,
+        messageGenerator: MessageGenerator, flintPrompt: FlintPrompt?
+    ) {
+        self.tokenizer = tokenizer
+        self.configuration = configuration
+        self.messageGenerator = messageGenerator
+        self.flintPrompt = flintPrompt
+    }
 
     func prepare(input: UserInput) throws -> LMInput {
         let messages = messageGenerator.generate(from: input)
@@ -933,7 +944,8 @@ public final class LLMModelFactory: GenericModelFactory {
             embeddingStorage: configuration.embeddingStorage)
 
         let processor = LLMUserInputProcessor(
-            tokenizer: tokenizer, messageGenerator: messageGenerator,
+            tokenizer: tokenizer, configuration: modelConfig,
+            messageGenerator: messageGenerator,
             flintPrompt: model is FlintModel
                 ? FlintPrompt(tokenizer: tokenizer, reasoning: modelConfig.reasoningConfig) : nil)
 

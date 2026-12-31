@@ -10,10 +10,12 @@ import XCTest
 @testable import MLXLMCommon
 
 final class FlintTests: XCTestCase {
-    private let configJSON = """
+    private func configJSON(hiddenSize: Int = 64, intermediateSize: Int = 96) -> String {
+        """
         {
-            "model_type": "flint", "hidden_size": 64, "num_hidden_layers": 2,
-            "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "model_type": "flint", "hidden_size": \(hiddenSize), "num_hidden_layers": 2,
+            "intermediate_size": \(intermediateSize),
+            "num_attention_heads": 4, "num_key_value_heads": 2,
             "head_dim": 64, "num_experts": 4, "num_experts_per_tok": 2,
             "moe_intermediate_size": 64, "shared_expert_intermediate_size": 64,
             "mlp_only_layers": [0], "layer_types": ["full_attention", "sliding_attention"],
@@ -21,9 +23,14 @@ final class FlintTests: XCTestCase {
             "rope_theta": 10000, "rope_parameters": {"rope_theta": 20000}
         }
         """
+    }
 
-    private func configuration() throws -> FlintConfiguration {
-        try JSONDecoder().decode(FlintConfiguration.self, from: Data(configJSON.utf8))
+    private func configuration(
+        hiddenSize: Int = 64, intermediateSize: Int = 96
+    ) throws -> FlintConfiguration {
+        try JSONDecoder().decode(
+            FlintConfiguration.self,
+            from: Data(configJSON(hiddenSize: hiddenSize, intermediateSize: intermediateSize).utf8))
     }
 
     func testRegistrationAndCacheLayout() async throws {
@@ -48,19 +55,101 @@ final class FlintTests: XCTestCase {
         XCTAssertTrue(names.contains("model.layers.1.mlp.switch_mlp.gate_proj.weight"))
     }
 
-    func testDecodeAndChunkedPrefillAfterWrap() throws {
+    func testSlidingWindowMatchesSingleTokenSteps() throws {
         MLXRandom.seed(7)
         let model = FlintModel(try configuration())
-        model.train(false)
-        let tokens = MLXArray(Int32(0) ..< 16).reshaped(1, 16)
-        let reference = model(tokens, cache: nil)
-        let cache = try model.newCache(parameters: nil)
-        let parts = [0 ..< 6, 6 ..< 7, 7 ..< 8, 8 ..< 16].map {
-            model(tokens[0..., $0], cache: cache)
+        let tokens = MLXArray((0 ..< 48).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
+        func logits(_ chunks: [Range<Int>], maxSize: Int) -> MLXArray {
+            let cache: [KVCache] = [DirectAttentionKVCache(), RotatingKVCache(maxSize: maxSize)]
+            return concatenated(chunks.map { model(tokens[0..., $0], cache: cache) }, axis: 1)
         }
-        XCTAssertEqual(cache.map(\.offset), [16, 16])
-        assertClose(
-            concatenated(parts, axis: 1), reference, rtol: 1e-4, atol: 1e-4, reducedAtol: 2e-2)
+        // `maxKVSize` can make the cache smaller than the window of 5.
+        for maxSize in [5, 3] {
+            // A single token reads the whole ring, so these steps use neither a mask nor a window.
+            let expected = logits((0 ..< 48).map { $0 ..< $0 + 1 }, maxSize: maxSize)
+            let actual = logits(
+                [0 ..< 6, 6 ..< 7, 7 ..< 8, 8 ..< 16, 16 ..< 48], maxSize: maxSize)
+            assertClose(
+                actual, expected, rtol: 1e-4, atol: 1e-4, reducedAtol: 2e-2, "cache of \(maxSize)")
+            if maxSize == 5 {
+                assertClose(
+                    model(tokens, cache: nil), expected, rtol: 1e-4, atol: 1e-4,
+                    reducedAtol: 2e-2, "no cache")
+            }
+        }
+    }
+
+    /// Hides the type of a rotating cache, so the model gets the window as an array mask.
+    private final class MaskedCache: BaseKVCache {
+        let ring: RotatingKVCache
+
+        init(_ ring: RotatingKVCache) {
+            self.ring = ring
+            super.init()
+        }
+
+        override var maxSize: Int? { ring.maxSize }
+
+        override func innerState() -> [MLXArray] { ring.innerState() }
+
+        override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+            defer { offset = ring.offset }
+            return ring.update(keys: keys, values: values)
+        }
+
+        override func makeMask(
+            n: Int, windowSize: Int?, returnArray: Bool
+        ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+            ring.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+        }
+    }
+
+    func testSlidingWindowMatchesArrayMask() throws {
+        MLXRandom.seed(23)
+        let model = FlintModel(try configuration())
+        let caches: [(String, () -> RotatingKVCache)] = [
+            ("window", { RotatingKVCache(maxSize: 5) }),
+            ("smaller than the window", { RotatingKVCache(maxSize: 3) }),
+            ("larger than the window", { RotatingKVCache(maxSize: 40) }),
+            ("pinned prefix", { RotatingKVCache(maxSize: 5, keep: 2) }),
+            ("rewind reserve", { RotatingKVCache(maxSize: 5, rewindCapacity: 6) }),
+        ]
+        for (name, makeRing) in caches {
+            let actual: [KVCache] = [DirectAttentionKVCache(), makeRing()]
+            let masked: [KVCache] = [DirectAttentionKVCache(), MaskedCache(makeRing())]
+            var start = 0
+            // Around the vector kernel limit of 8 queries and the kernel tiles of 16 and 32.
+            for count in [6, 1, 1, 8, 9, 2, 33, 1, 64, 40] {
+                let row = (start ..< start + count).map { Int32($0 * 7 % 64) }
+                let batch = MLXArray(row + row.reversed()).reshaped(2, count)
+                assertClose(
+                    model(batch, cache: actual), model(batch, cache: masked),
+                    rtol: 1e-5, atol: 1e-5, reducedAtol: 2e-2, "\(name), \(count) at \(start)")
+                start += count
+            }
+        }
+    }
+
+    func testTrainingThroughTheSlidingWindow() throws {
+        MLXRandom.seed(3)
+        let model = FlintModel(try configuration())
+        model.train()
+        let tokens = MLXArray((0 ..< 40).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
+        func gradients(_ cache: [KVCache]?) -> [(String, MLXArray)] {
+            let (_, grads) = valueAndGrad(model: model) { model, tokens, _ in
+                model(tokens, cache: cache).square().mean()
+            }(model, tokens, tokens)
+            return grads.flattened()
+        }
+        let masked = [DirectAttentionKVCache(), MaskedCache(RotatingKVCache(maxSize: 5))]
+        let expected = Dictionary(uniqueKeysWithValues: gradients(masked))
+        let actual = gradients(nil)
+        XCTAssertFalse(actual.isEmpty)
+        for (name, gradient) in actual {
+            assertClose(
+                gradient, try XCTUnwrap(expected[name]), rtol: 1e-4, atol: 1e-6,
+                reducedAtol: 2e-2, name)
+        }
     }
 
     private struct FlintTokenizerLoader: TokenizerLoader {
@@ -74,7 +163,7 @@ final class FlintTests: XCTestCase {
             UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        try Data(configJSON.utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data(configJSON().utf8).write(to: folder.appendingPathComponent("config.json"))
         let model = FlintModel(try configuration())
         try save(
             arrays: Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
@@ -170,6 +259,141 @@ final class FlintTests: XCTestCase {
         let neutral = try logits(sink: -100, quantized: true)
         XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 0.03)
         XCTAssertGreaterThan(abs(actual - neutral).max().item(Float.self), 0.05)
+    }
+
+    func testPrefillOverQuantizedCacheMatchesPlainCache() throws {
+        // Chunks of 64 tokens or more go through the fused kernel, shorter ones do not.
+        for count in [63, 64, 100] {
+            MLXRandom.seed(11)
+            let model = FlintModel(try configuration())
+            model.update(
+                parameters: ModuleParameters.unflattened([
+                    "model.layers.0.self_attn.softmax_offset": MLXArray.ones([4]) * 4
+                ]))
+            let tokens = MLXArray((0 ..< Int32(count + 10)).map { $0 * 7 % 64 })
+                .reshaped(1, -1)
+            func logits(quantized: Bool) throws -> MLXArray {
+                var cache = try model.newCache(parameters: nil)
+                eval(model(tokens[0..., ..<10], cache: cache))
+                if quantized {
+                    maybeQuantizeKVCache(
+                        cache: &cache, kvBits: 8, kvGroupSize: 64, quantizedKVStart: 0)
+                    XCTAssertTrue(cache[0] is QuantizedKVCache)
+                }
+                return model(tokens[0..., 10...], cache: cache)
+            }
+            let difference = abs(try logits(quantized: true) - logits(quantized: false)).max()
+            XCTAssertLessThan(difference.item(Float.self), 0.05, "\(count) tokens")
+        }
+    }
+
+    func testPrefillOverQuantizedCacheAvoidsTheScoreMatrix() throws {
+        let model = FlintModel(try configuration())
+        eval(model.parameters())
+        let (heads, count, context) = (4, 512, 4096)
+        var cache = try model.newCache(parameters: nil)
+        eval(model(MLXArray.zeros([1, context], dtype: .int32), cache: cache))
+        maybeQuantizeKVCache(cache: &cache, kvBits: 8, kvGroupSize: 64, quantizedKVStart: 0)
+        XCTAssertTrue(cache[0] is QuantizedKVCache)
+        eval(cache)
+        Memory.clearCache()
+        Memory.peakMemory = 0
+        let base = Memory.activeMemory
+        eval(model(MLXArray.zeros([1, count], dtype: .int32), cache: cache))
+        let scores = heads * count * (context + count) * DType.float32.size
+        XCTAssertLessThan(Memory.peakMemory - base, scores)
+    }
+
+    func testPreparedModelKeepsTheSameLogits() throws {
+        MLXRandom.seed(5)
+        let model = FlintModel(try configuration())
+        quantize(model: model, groupSize: 32, bits: 4) { path, _ in !path.hasSuffix("mlp.gate") }
+        model.update(
+            parameters: model.mapParameters { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 })
+        let tokens = MLXArray((0 ..< 24).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
+        func logits() throws -> MLXArray {
+            let cache = try model.newCache(parameters: nil)
+            // Prompt chunks, a draft of 3 tokens and single tokens.
+            let parts = [0 ..< 12, 12 ..< 18, 18 ..< 21, 21 ..< 22, 22 ..< 23, 23 ..< 24]
+            let output = concatenated(
+                parts.map { model(tokens[0..., $0], cache: cache) }, axis: 1)
+            eval(output)
+            return output
+        }
+        func assertSame(_ expected: MLXArray, fused: Int, line: UInt = #line) throws {
+            XCTAssertEqual(model.fusedProjectionCount, fused, line: line)
+            XCTAssertTrue(arrayEqual(try logits(), expected).item(Bool.self), line: line)
+        }
+
+        let names = Set(model.parameters().flattened().map(\.0))
+        let expected = try logits()
+        XCTAssertEqual(model.fusedProjectionCount, 0)
+        try model.prepare()
+        try assertSame(expected, fused: 4)
+        XCTAssertEqual(Set(model.parameters().flattened().map(\.0)), names)
+        let router = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        XCTAssertEqual(router["model.layers.1.mlp.gate.weight"]?.dtype, .float32)
+
+        // New weights must not meet the fused copy of the old ones.
+        let changed = [
+            "model.layers.0.self_attn.q_proj.scales", "model.layers.0.mlp.up_proj.scales",
+        ].map { ($0, router[$0]! * 2) }
+        model.update(parameters: ModuleParameters.unflattened(changed))
+        let updated = try logits()
+        XCTAssertFalse(arrayEqual(updated, expected).item(Bool.self))
+        XCTAssertEqual(model.fusedProjectionCount, 2)
+        try model.prepare()
+        try assertSame(updated, fused: 4)
+    }
+
+    /// The fused MLP is wide enough here for MLX to pick another kernel than for its two halves.
+    func testPreparedModelKeepsTheSameLogitsForSeveralRows() throws {
+        MLXRandom.seed(5)
+        let model = FlintModel(try configuration(hiddenSize: 512, intermediateSize: 1024))
+        quantize(model: model, groupSize: 32, bits: 4) { path, _ in !path.hasSuffix("mlp.gate") }
+        let inputs = (1 ... 16).map { rows in
+            MLXArray((0 ..< rows).map { Int32($0 * 7 % 64) }).reshaped(1, -1)
+        }
+        let expected = inputs.map { model($0, cache: nil) }
+        eval(expected)
+        try model.prepare()
+        XCTAssertEqual(model.fusedProjectionCount, 4)
+        for (input, expected) in zip(inputs, expected) {
+            XCTAssertTrue(
+                arrayEqual(model(input, cache: nil), expected).item(Bool.self),
+                "\(input.size) rows")
+        }
+    }
+
+    func testAdapterReplacesFusedProjections() throws {
+        MLXRandom.seed(5)
+        let model = FlintModel(try configuration())
+        quantize(model: model, groupSize: 32, bits: 4) { path, _ in !path.hasSuffix("mlp.gate") }
+        try model.prepare()
+        XCTAssertEqual(model.fusedProjectionCount, 4)
+        let tokens = MLXArray([Int32(3)]).reshaped(1, 1)
+        let before = model(tokens, cache: nil)
+        eval(before)
+        let path = "model.layers.0.self_attn.q_proj"
+        let q = try XCTUnwrap(
+            Dictionary(uniqueKeysWithValues: model.leafModules().flattened())[path] as? Linear)
+        let adapter = try XCTUnwrap(LoRALinear.from(linear: q, rank: 4, scale: 1) as? Linear)
+        adapter.update(
+            parameters: ModuleParameters(values: ["lora_b": .value(MLXArray.ones([4, 256]))]))
+        try model.update(modules: ModuleChildren.unflattened([(path, adapter)]), verify: [])
+        XCTAssertEqual(model.fusedProjectionCount, 3)
+        XCTAssertFalse(arrayEqual(model(tokens, cache: nil), before).item(Bool.self))
+    }
+
+    func testConversionKeepsRoutersDense() throws {
+        let model = FlintModel(try configuration())
+        func dense(_ options: ModelConversionOptions) throws -> [String] {
+            try modelConversionQuantizationDecisions(model: model, options: options)
+                .filter { $0.2 == .skip }.map(\.0)
+        }
+        XCTAssertEqual(try dense(.init()), ["model.layers.1.mlp.gate"])
+        // The caller's predicate still decides.
+        XCTAssertEqual(try dense(.init(quantizationPredicate: { _, _ in .quantize() })), [])
     }
 
     func testWrappedFlintPreservesRouterPrecisionAndRejectsAliases() throws {
@@ -284,60 +508,6 @@ final class FlintTests: XCTestCase {
             var incomplete = weights
             incomplete.removeValue(forKey: "\(prefix).experts.\(missing).up_proj.weight")
             XCTAssertThrowsError(try model.sanitize(weights: incomplete))
-        }
-    }
-
-    func testBandedModelPrefillMatchesUncachedLogits() throws {
-        MLXRandom.seed(23)
-        let model = FlintModel(try configuration())
-        model.train(false)
-        let tokens = MLXArray((0 ..< 1024).map { Int32($0 % 64) }).reshaped(1, -1)
-        let expected = model(tokens, cache: nil)
-        let actual = model(tokens, cache: try model.newCache(parameters: nil))
-        assertClose(actual, expected, rtol: 1e-5, atol: 1e-5, reducedAtol: 2e-2)
-    }
-
-    func testBandedPrefillMatchesSingleSDPA() throws {
-        MLXRandom.seed(0)
-        for (dim, window, prior, length) in [
-            (64, 513, 0, 1024), (128, 513, 700, 2048),
-            (128, 300, 700, 785), (64, 1024, 2048, 1024),
-        ] {
-            let cache = RotatingKVCache(maxSize: 513)
-            func rows(_ n: Int, heads: Int = 2) -> MLXArray {
-                MLXRandom.normal([1, heads, n, dim]).asType(.bfloat16)
-            }
-            if prior > 0 {
-                _ = cache.update(keys: rows(prior), values: rows(prior))
-                for _ in 0 ..< 5 {
-                    _ = cache.update(keys: rows(1), values: rows(1))
-                }
-            }
-            let mask = cache.makeMask(n: length, windowSize: window, returnArray: true)
-            let (k, v) = cache.update(keys: rows(length), values: rows(length))
-            let q = rows(length, heads: 8)
-            let scale = pow(Float(dim), -0.5)
-            let sinks = MLXRandom.normal([8]).asType(.bfloat16)
-            let expected = MLXFast.scaledDotProductAttention(
-                queries: q, keys: k, values: v, scale: scale, mask: mask, sinks: sinks)
-            let actual = try XCTUnwrap(
-                FlintAttention.banded(
-                    queries: q, keys: k, values: v, cache: cache, scale: scale,
-                    mask: mask, sinks: sinks, window: window))
-            XCTAssertTrue(
-                arrayEqual(actual, expected).item(Bool.self), "dim \(dim), window \(window)")
-        }
-    }
-
-    func testUnsupportedShapesKeepSingleSDPA() {
-        for (dim, n, keep) in [(256, 1024, 0), (64, 1032, 0), (128, 1024, 1), (64, 512, 0)] {
-            let x = MLXArray.zeros([1, 1, n, dim])
-            let cache = RotatingKVCache(maxSize: 32, keep: keep)
-            XCTAssertNil(
-                FlintAttention.banded(
-                    queries: x, keys: x, values: x, cache: cache, scale: 1,
-                    mask: cache.makeMask(n: n, windowSize: 32, returnArray: true),
-                    sinks: MLXArray.zeros([1]), window: 32))
         }
     }
 }

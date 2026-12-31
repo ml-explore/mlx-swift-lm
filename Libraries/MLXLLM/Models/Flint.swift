@@ -7,42 +7,55 @@ import MLXNN
 
 // Port of https://github.com/ml-explore/mlx-lm/tree/main/mlx_lm/models/flint
 
+// MARK: - Fused projections
+
+/// Quantized projections of one input, run as one matmul while decoding.
+///
+/// The registered projections become views of the fused weights, so the checkpoint names and
+/// the memory stay the same.
+private final class FlintFusedProjections {
+    private let cache = FusedQuantizedLinearProjectionCache()
+    private var views: [Linear] = []
+
+    func prepare(_ linears: [Linear], install: ([Linear]) throws -> Void) throws {
+        if !isReady(linears) { cache.invalidate() }
+        try cache.prepare(enabled: true, linears: linears) {
+            try install($0)
+            views = $0
+        }
+    }
+
+    func invalidate() {
+        cache.invalidate()
+    }
+
+    /// Whether `linears` are still the installed views. An adapter replaces them.
+    func isReady(_ linears: [Linear]) -> Bool {
+        cache.isPrepared && zip(linears, views).allSatisfy { $0 === $1 }
+    }
+
+    /// The outputs of `linears`, or `nil` when they have to run one by one.
+    ///
+    /// MLX runs 1 or 2 rows through its matrix-vector kernel, where a result does not depend on
+    /// the output size. More rows can take a matrix kernel, chosen by size and GPU, that rounds
+    /// differently.
+    func callAsFunction(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
+        guard x.size / x.dim(-1) < 3, isReady(linears), let fused = cache.fused else { return nil }
+        let output = fused(x)
+        var end = 0
+        return linears.map {
+            let start = end
+            end += $0.weight.dim(0)
+            return output[.ellipsis, start ..< end]
+        }
+    }
+}
+
 // MARK: - Attention
 
-enum FlintAttention {
-    // Keep the fused SDPA tile grid. Tails of eight queries or fewer switch to
-    // the vector kernel and can change the softmax reduction order.
-    static func banded(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, cache: KVCache?,
-        scale: Float, mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        sinks: MLXArray, window: Int
-    ) -> MLXArray? {
-        let length = queries.dim(2)
-        let keyCount = keys.dim(2)
-        let band = 256
-        let tail = length % band
-        // On M4 Max smaller chunks cost more to split than they save in attention.
-        guard length >= 3 * band, keyCount >= 4 * band,
-            let cache = cache as? RotatingKVCache, cache.preservedPrefixTokens == 0,
-            case .array(let mask) = mask, mask.shape == [length, keyCount],
-            queries.dim(3) == 64 || queries.dim(3) == 128,
-            tail == 0 || tail > 8, keyCount - band > window
-        else { return nil }
-
-        // A multi-token cache write returns retained rows in time order before the chunk.
-        let prior = keyCount - length
-        let outputs = stride(from: 0, to: length, by: band).map { start in
-            let end = min(start + band, length)
-            let first = max(0, prior + start - window + 1)
-            let columns = (first - first % 64) ..< (prior + end)
-            return MLXFast.scaledDotProductAttention(
-                queries: queries[.ellipsis, start ..< end, 0...],
-                keys: keys[.ellipsis, columns, 0...],
-                values: values[.ellipsis, columns, 0...],
-                scale: scale, mask: .array(mask[start ..< end, columns]), sinks: sinks)
-        }
-        return concatenated(outputs, axis: 2)
-    }
+/// A chunk must not see more keys than single tokens do through a cache smaller than the window.
+private func visibleWindow(_ window: Int, _ cache: KVCache?) -> Int {
+    min(window, cache?.maxSize ?? window)
 }
 
 private final class Attention: Module {
@@ -58,6 +71,7 @@ private final class Attention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ParameterInfo(key: "softmax_offset") var sinks: MLXArray
+    private let fusedProjections = FlintFusedProjections()
 
     init(_ args: FlintConfiguration, sliding: Bool) {
         let dim = args.hiddenSize
@@ -75,13 +89,37 @@ private final class Attention: Module {
         _sinks.wrappedValue = MLXArray.zeros([args.attentionHeads])
     }
 
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        // The fused projection holds a copy of the weights.
+        defer { fusedProjections.invalidate() }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    var isFused: Bool { fusedProjections.isReady([qProj, kProj, vProj]) }
+
+    func prepare() throws {
+        try fusedProjections.prepare([qProj, kProj, vProj]) { views in
+            try update(
+                modules: ModuleChildren(values: [
+                    "q_proj": .value(views[0]), "k_proj": .value(views[1]),
+                    "v_proj": .value(views[2]),
+                ]), verify: [])
+        }
+    }
+
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
         let (b, n) = (x.dim(0), x.dim(1))
-        var q = qNorm(qProj(x).reshaped(b, n, -1, headDim)).swappedAxes(1, 2)
-        var k = kNorm(kProj(x).reshaped(b, n, -1, headDim)).swappedAxes(1, 2)
-        var v = vProj(x).reshaped(b, n, -1, headDim).swappedAxes(1, 2)
+        let fused = fusedProjections(x, [qProj, kProj, vProj])
+        var q = qNorm((fused?[0] ?? qProj(x)).reshaped(b, n, -1, headDim)).swappedAxes(1, 2)
+        var k = kNorm((fused?[1] ?? kProj(x)).reshaped(b, n, -1, headDim)).swappedAxes(1, 2)
+        var v = (fused?[2] ?? vProj(x)).reshaped(b, n, -1, headDim).swappedAxes(1, 2)
         if let rope {
             let offset = cache?.ropeOffset
             q = applyRotaryPosition(rope, to: q, offset: offset)
@@ -91,7 +129,7 @@ private final class Attention: Module {
         let output: MLXArray
         if let cache = cache as? QuantizedKVCacheProtocol {
             let (keys, values) = cache.updateQuantized(keys: k, values: v)
-            output = quantizedScaledDotProductAttention(
+            output = quantizedCacheAttention(
                 queries: q, quantizedKeys: keys, quantizedValues: values,
                 scale: scale, mask: mask, groupSize: cache.groupSize,
                 bits: cache.bits, mode: cache.mode, sinks: sinks)
@@ -99,16 +137,12 @@ private final class Attention: Module {
             if let cache {
                 (k, v) = cache.update(keys: k, values: v)
             }
-            if let window, n > 1,
-                let result = FlintAttention.banded(
-                    queries: q, keys: k, values: v, cache: cache, scale: scale,
-                    mask: mask, sinks: sinks, window: window)
-            {
-                output = result
-            } else {
-                output = MLXFast.scaledDotProductAttention(
-                    queries: q, keys: k, values: v, scale: scale, mask: mask, sinks: sinks)
-            }
+            // An array mask already holds the window.
+            let windowSize =
+                if case .causal = mask, let window { visibleWindow(window, cache) } else { -1 }
+            output = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, windowSize: windowSize, mask: mask,
+                sinks: sinks)
         }
         return oProj(output.swappedAxes(1, 2).reshaped(b, n, -1))
     }
@@ -128,6 +162,7 @@ private final class MLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+    private let fusedProjections = FlintFusedProjections()
 
     init(_ dim: Int, _ hidden: Int) {
         _gateProj.wrappedValue = Linear(dim, hidden, bias: false)
@@ -135,8 +170,31 @@ private final class MLP: Module, UnaryLayer {
         _downProj.wrappedValue = Linear(hidden, dim, bias: false)
     }
 
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        defer { fusedProjections.invalidate() }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    var isFused: Bool { fusedProjections.isReady([gateProj, upProj]) }
+
+    func prepare() throws {
+        try fusedProjections.prepare([gateProj, upProj]) { views in
+            try update(
+                modules: ModuleChildren(values: [
+                    "gate_proj": .value(views[0]), "up_proj": .value(views[1]),
+                ]), verify: [])
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(flintSwiGLU(gateProj(x), upProj(x))).asType(x.dtype)
+        let fused = fusedProjections(x, [gateProj, upProj])
+        let product = flintSwiGLU(fused?[0] ?? gateProj(x), fused?[1] ?? upProj(x))
+        return downProj(product).asType(x.dtype)
     }
 }
 
@@ -172,6 +230,16 @@ private final class SparseMoE: Module, UnaryLayer {
         _sharedExpert.wrappedValue = MLP(args.hiddenSize, args.sharedExpertIntermediateSize)
     }
 
+    func prepare() throws {
+        try sharedExpert.prepare()
+        // The router input is float32, which would promote the weight again on every call.
+        if type(of: gate) == Linear.self, gate.weight.dtype != .float32 {
+            let weight = gate.weight.asType(.float32)
+            eval(weight)
+            gate.update(parameters: ModuleParameters(values: ["weight": .value(weight)]))
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let scores = sigmoid(gate(x.asType(.float32)))
         // The bias selects experts. Their weights come from the original scores.
@@ -187,8 +255,11 @@ private final class SparseMoE: Module, UnaryLayer {
             let selected = takeAlong(scores, indices, axis: -1)
             weights = selected / selected.sum(axis: -1, keepDims: true)
         }
-        let routed = experts(x, indices)
-        return weightedExpertSum(routed, weights).asType(x.dtype) + sharedExpert(x)
+        let tokens = x.size / x.dim(-1)
+        let routed = experts.callAndWeightedReduce(
+            x.reshaped(tokens, -1), indices.reshaped(tokens, topK),
+            weights: weights.reshaped(tokens, topK), fuseSortedReduction: true)
+        return routed.asType(x.dtype).reshaped(x.shape) + sharedExpert(x)
     }
 }
 
@@ -207,6 +278,17 @@ private final class DecoderLayer: Module {
         } else {
             mlp = SparseMoE(args)
         }
+    }
+
+    var fusedProjectionCount: Int {
+        let dense = mlp as? MLP ?? (mlp as? SparseMoE)?.sharedExpert
+        return [attention.isFused, dense?.isFused == true].count { $0 }
+    }
+
+    func prepare() throws {
+        try attention.prepare()
+        try (mlp as? MLP)?.prepare()
+        try (mlp as? SparseMoE)?.prepare()
     }
 
     func callAsFunction(
@@ -238,14 +320,26 @@ private final class FlintModelInner: Module {
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var h = embedTokens(inputs)
         let full = fullIndex.map { createAttentionMask(h: h, cache: cache?[$0]) }
-        let sliding = slidingIndex.map {
-            createAttentionMask(h: h, cache: cache?[$0], windowSize: window)
-        }
+        let sliding = slidingIndex.map { slidingMask(h, cache: cache?[$0]) }
         for (i, layer) in layers.enumerated() {
             let mask = layer.attention.window == nil ? full : sliding
             h = layer(h, mask: mask ?? .none, cache: cache?[i])
         }
         return norm(h)
+    }
+
+    /// SDPA skips the keys outside `windowSize`, but it needs them oldest first. A rotating cache
+    /// returns them so after a write of several tokens, unless it pins a prefix.
+    private func slidingMask(
+        _ h: MLXArray, cache: KVCache?
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        if h.dim(1) > 1,
+            cache == nil || (cache as? RotatingKVCache)?.preservedPrefixTokens == 0
+        {
+            return .causal
+        }
+        return createAttentionMask(
+            h: h, cache: cache, windowSize: visibleWindow(window, cache))
     }
 }
 
@@ -315,6 +409,12 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         return .init(
             logits: nextTokenVocabularyProjection(
                 hidden, head: lmHead, embedding: model.embedTokens))
+    }
+
+    var fusedProjectionCount: Int { model.layers.map(\.fusedProjectionCount).reduce(0, +) }
+
+    public func prepare() throws {
+        for layer in model.layers { try layer.prepare() }
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -426,6 +526,11 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
 
 extension FlintModel: InputOnlyEmbeddingsProviding {
     public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+}
+
+extension FlintModel: DenseLayerConversionProviding {
+    // Rounding the router weights changes which experts run.
+    package func keepsLayerDense(_ path: String) -> Bool { path.hasSuffix(".mlp.gate") }
 }
 
 extension FlintModel: HiddenStateLanguageModel {
