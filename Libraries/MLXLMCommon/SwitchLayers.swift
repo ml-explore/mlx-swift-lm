@@ -508,6 +508,13 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
     override open func callAsFunction(
         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
     ) -> MLXArray {
+        project(x, indices, sortedIndices: sortedIndices, globalScale: nil)
+    }
+
+    package func project(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool, globalScale: MLXArray?
+    ) -> MLXArray {
+        let fused = globalScale != nil && Device.defaultDevice().deviceType == .gpu
         var result = MLX.gatherQuantizedMM(
             x,
             self.weight,
@@ -518,8 +525,14 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
             groupSize: self.groupSize,
             bits: self.bits,
             mode: mode,
+            globalScale: fused ? globalScale : nil,
             sortedIndices: sortedIndices
         )
+
+        if let globalScale, !fused {
+            let scale = (globalScale[indices] / (448 * 6))[.ellipsis, .newAxis, .newAxis]
+            result = (result * scale).asType(result.dtype)
+        }
 
         if let bias = self.bias {
             result = result + MLX.expandedDimensions(bias[indices], axis: -2)

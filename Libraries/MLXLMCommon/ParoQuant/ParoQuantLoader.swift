@@ -237,8 +237,8 @@ func checkpointFloatDType(_ weights: [String: MLXArray]) -> DType {
 /// No-op for dense checkpoints (no `…experts.{e}.…` keys). Idempotent: an
 /// existing destination key is never overwritten.
 ///
-/// Internal (not private) so the pass contract is unit-testable.
-func stackMoEExpertWeights(_ weights: inout [String: MLXArray]) {
+/// Pass the configured count to reject a missing final expert as well as gaps.
+package func stackMoEExpertWeights(_ weights: inout [String: MLXArray], expertCount: Int? = nil) {
     let stackable = ["weight", "scales", "biases"]
 
     // group key "{base}.switch_mlp.{proj}" → expert index → suffix → source key
@@ -255,7 +255,8 @@ func stackMoEExpertWeights(_ weights: inout [String: MLXArray]) {
     }
 
     for (groupKey, experts) in groups {
-        let numExperts = experts.keys.max()! + 1
+        let numExperts = experts.count
+        guard expertCount == nil || expertCount == numExperts else { continue }
         for suffix in stackable {
             let dest = "\(groupKey).\(suffix)"
             guard weights[dest] == nil else { continue }
