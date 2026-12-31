@@ -58,22 +58,27 @@ private let weightedExpertUnsortKernel = MLXFast.metalKernel(
             uint feature = thread_position_in_grid.x;
             uint token = thread_position_in_grid.y;
 
-            T accumulator = (T)0;
+            W accumulator = (W)0;
             const uint assignment_base = token * (uint)K;
             for (uint slot = 0; slot < (uint)K; ++slot) {
                 const uint assignment = assignment_base + slot;
                 const uint sorted_row = (uint)inverse_order[assignment];
-                // Match the legacy bfloat16 multiply-then-reduce rounding.
-                const T weighted = (T)(
+                // Match the legacy multiply-then-reduce rounding.
+                const W weighted = (W)(
                     (float)sorted_outputs[sorted_row * threads_per_grid.x + feature]
                     * (float)weights[assignment]);
                 accumulator = accumulator + weighted;
             }
-            output[token * threads_per_grid.x + feature] = accumulator;
+            output[token * threads_per_grid.x + feature] = (T)accumulator;
         """,
     ensureRowContiguous: true)
 
-/// Reduce sorted top-8 bfloat16 expert rows without materializing their
+/// The top-k sizes and weight types measured with ``weightedExpertUnsort``.
+private func supportsWeightedUnsort(topK: Int, weights: DType) -> Bool {
+    (topK == 8 && weights == .bfloat16) || (topK == 6 && weights == .float32)
+}
+
+/// Reduce sorted bfloat16 expert rows to bfloat16 without materializing their
 /// unsorted assignment tensor. Callers must retain the established path for
 /// every unsupported dtype, shape, or training topology.
 package func weightedExpertUnsort(
@@ -90,9 +95,9 @@ package func weightedExpertUnsort(
         inverseOrder.ndim == 1 && inverseOrder.dtype == .uint32,
         "weightedExpertUnsort requires flat uint32 inverse order")
     precondition(
-        weights.ndim == 2 && weights.dim(1) == 8 && weights.size >= 64
-            && weights.dtype == .bfloat16,
-        "weightedExpertUnsort requires sorted-prefill bfloat16 [tokens, 8]")
+        weights.ndim == 2 && weights.size >= 64
+            && supportsWeightedUnsort(topK: weights.dim(1), weights: weights.dtype),
+        "weightedExpertUnsort requires sorted-prefill bfloat16 [tokens, 8] or float32 [tokens, 6]")
     precondition(
         sortedOutputs.dim(0) == weights.size && inverseOrder.size == weights.size,
         "weightedExpertUnsort assignment counts must match")
@@ -100,7 +105,9 @@ package func weightedExpertUnsort(
     let tokens = weights.dim(0)
     return weightedExpertUnsortKernel(
         [sortedOutputs, inverseOrder, weights],
-        template: [("T", sortedOutputs.dtype), ("K", 8)],
+        template: [
+            ("T", sortedOutputs.dtype), ("W", weights.dtype), ("K", weights.dim(1)),
+        ],
         grid: (hidden, tokens, 1),
         threadGroup: (64, 4, 1),
         outputShapes: [[tokens, hidden]],
@@ -245,10 +252,9 @@ open class SwitchGLU: Module {
             && x.dtype == .bfloat16
             && indices.ndim == 2
             && indices.dim(0) == x.dim(0)
-            && indices.dim(1) == 8
             && indices.dtype == .uint32
             && weights.shape == indices.shape
-            && weights.dtype == .bfloat16
+            && supportsWeightedUnsort(topK: indices.dim(1), weights: weights.dtype)
             && indices.size >= 64
             && projections.allSatisfy {
                 ObjectIdentifier(type(of: $0)) == ObjectIdentifier(QuantizedSwitchLinear.self)
@@ -508,6 +514,13 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
     override open func callAsFunction(
         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
     ) -> MLXArray {
+        project(x, indices, sortedIndices: sortedIndices, globalScale: nil)
+    }
+
+    package func project(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool, globalScale: MLXArray?
+    ) -> MLXArray {
+        let fused = globalScale != nil && Device.defaultDevice().deviceType == .gpu
         var result = MLX.gatherQuantizedMM(
             x,
             self.weight,
@@ -518,8 +531,14 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
             groupSize: self.groupSize,
             bits: self.bits,
             mode: mode,
+            globalScale: fused ? globalScale : nil,
             sortedIndices: sortedIndices
         )
+
+        if let globalScale, !fused {
+            let scale = (globalScale[indices] / (448 * 6))[.ellipsis, .newAxis, .newAxis]
+            result = (result * scale).asType(result.dtype)
+        }
 
         if let bias = self.bias {
             result = result + MLX.expandedDimensions(bias[indices], axis: -2)

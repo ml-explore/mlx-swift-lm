@@ -79,6 +79,11 @@ public typealias ModelConversionQuantizationPredicate =
         _ path: String, _ module: Module
     ) -> ModelConversionQuantizationDecision
 
+/// A model with layers that conversion leaves dense unless the caller's predicate says otherwise.
+package protocol DenseLayerConversionProviding {
+    func keepsLayerDense(_ path: String) -> Bool
+}
+
 /// Options controlling model conversion.
 public struct ModelConversionOptions: Sendable {
     /// Default quantization settings.
@@ -699,7 +704,10 @@ func modelConversionQuantizationDecisions(
 ) throws -> [(String, Module, ModelConversionQuantizationDecision)] {
     var resolved = [(String, Module, ModelConversionQuantizationDecision)]()
     for (path, module) in model.leafModules().flattened() {
-        let decision = options.quantizationPredicate?(path, module) ?? .quantize()
+        let keepsDense =
+            (model as? DenseLayerConversionProviding)?.keepsLayerDense(path) ?? false
+        let decision =
+            options.quantizationPredicate?(path, module) ?? (keepsDense ? .skip : .quantize())
         if case .quantize(let override) = decision, let override {
             try validateModelConversionCalibration(override)
         }

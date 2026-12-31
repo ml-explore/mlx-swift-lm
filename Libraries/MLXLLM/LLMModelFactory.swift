@@ -129,6 +129,7 @@ public enum LLMTypeRegistry {
             "glm4_moe_lite": create(GLM4MoELiteConfiguration.self, GLM4MoELiteModel.init),
             "acereason": create(Qwen2Configuration.self, Qwen2Model.init),
             "falcon_h1": create(FalconH1Configuration.self, FalconH1Model.init),
+            "flint": create(FlintConfiguration.self, FlintModel.init),
             "bitnet": create(BitnetConfiguration.self, BitnetModel.init),
             "smollm3": create(SmolLM3Configuration.self, SmolLM3Model.init),
             "ernie4_5": create(Ernie45Configuration.self, Ernie45Model.init),
@@ -731,21 +732,24 @@ private struct LLMUserInputProcessor: UserInputProcessor {
     let tokenizer: Tokenizer
     let configuration: ModelConfiguration
     let messageGenerator: MessageGenerator
+    let flintPrompt: FlintPrompt?
 
     internal init(
         tokenizer: any Tokenizer, configuration: ModelConfiguration,
-        messageGenerator: MessageGenerator
+        messageGenerator: MessageGenerator, flintPrompt: FlintPrompt?
     ) {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.messageGenerator = messageGenerator
+        self.flintPrompt = flintPrompt
     }
 
     func prepare(input: UserInput) throws -> LMInput {
         let messages = messageGenerator.generate(from: input)
         do {
-            let promptTokens = try tokenizer.applyChatTemplate(
+            var promptTokens = try tokenizer.applyChatTemplate(
                 messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+            flintPrompt?.prime(&promptTokens, context: input.additionalContext)
 
             return LMInput(tokens: MLXArray(promptTokens))
         } catch TokenizerError.missingChatTemplate {
@@ -941,7 +945,9 @@ public final class LLMModelFactory: GenericModelFactory {
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
-            messageGenerator: messageGenerator)
+            messageGenerator: messageGenerator,
+            flintPrompt: model is FlintModel
+                ? FlintPrompt(tokenizer: tokenizer, reasoning: modelConfig.reasoningConfig) : nil)
 
         try pipeline?.synchronize()
 

@@ -33,6 +33,29 @@ final class DirectExpertReductionTests: XCTestCase {
         }
     }
 
+    func testTopSixWithFloat32WeightsMatchesLegacyExactly() {
+        MLXRandom.seed(31)
+        let layer = SwitchGLU(inputDims: 128, hiddenDims: 64, numExperts: 16)
+        layer.update(parameters: layer.mapParameters { $0.asType(.bfloat16) })
+        quantize(model: layer, groupSize: 32, bits: 4)
+
+        for tokens in [11, 64, 513] {
+            let input = MLXRandom.normal([tokens, 128]).asType(.bfloat16)
+            let indices = argSort(MLXRandom.normal([tokens, 16]), axis: -1)[0..., ..<6]
+            let scores = sigmoid(MLXRandom.normal([tokens, 6]))
+            let weights = scores / scores.sum(axis: -1, keepDims: true)
+            XCTAssertTrue(layer.supportsDirectWeightedReduction(input, indices, weights: weights))
+
+            let expected = layer.callAndWeightedReduce(
+                input, indices, weights: weights, fuseSortedReduction: false)
+            let actual = layer.callAndWeightedReduce(
+                input, indices, weights: weights, fuseSortedReduction: true)
+            XCTAssertEqual(actual.dtype, .bfloat16)
+            XCTAssertTrue(
+                arrayEqual(actual, expected.asType(.bfloat16)).item(Bool.self), "\(tokens) tokens")
+        }
+    }
+
     func testQuantizedSwitchGLUDirectReductionMatchesLegacyExactly() {
         MLXRandom.seed(23)
 
@@ -79,5 +102,9 @@ final class DirectExpertReductionTests: XCTestCase {
             quantized.supportsDirectWeightedReduction(
                 input.asType(.float32), indices, weights: weights),
             "non-bfloat16 calls must stay on the established path")
+        XCTAssertFalse(
+            quantized.supportsDirectWeightedReduction(
+                input, indices, weights: weights.asType(.float32)),
+            "float32 weights are measured only for the top 6")
     }
 }
