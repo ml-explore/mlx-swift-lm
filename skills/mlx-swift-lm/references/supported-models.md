@@ -105,6 +105,7 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `olmo2`, `olmo3`, `olmoe` | OLMo |
 | `falcon_h1` | Falcon H1 |
 | `jamba` | Jamba |
+| `kimi_linear` | Kimi Linear |
 | `apertus` | Apertus |
 | `nanochat` | NanoChat |
 | `nemotron_h` | Nemotron H |
