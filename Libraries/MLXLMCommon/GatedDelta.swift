@@ -122,15 +122,94 @@ private func makeGatedDeltaKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
     )
 }
 
+/// The recurrence with a decay for each key dimension (`g` is `[B, T, Hv, Dk]`).
+///
+/// Each SIMD group carries four rows of the state, which share the loads of `q`, `k` and `g`.
+private func makeVectorDecayKernel(hasMask: Bool) -> MLXFast.MLXFastKernel? {
+    let source = """
+            constexpr int n_per_t = Dk / 32;
+            uint n = thread_position_in_grid.z;
+            uint b_idx = n / Hv;
+            uint hv_idx = n % Hv;
+            uint hk_idx = hv_idx / (Hv / Hk);
+            uint dk_idx = thread_position_in_threadgroup.x * n_per_t;
+            uint dv_idx = thread_position_in_grid.y * 4;
+
+            auto q_ = q + (b_idx * T * Hk + hk_idx) * Dk + dk_idx;
+            auto k_ = k + (b_idx * T * Hk + hk_idx) * Dk + dk_idx;
+            auto g_ = g + (b_idx * T * Hv + hv_idx) * Dk + dk_idx;
+            auto v_ = v + (b_idx * T * Hv + hv_idx) * Dv + dv_idx;
+            auto y_ = y + (b_idx * T * Hv + hv_idx) * Dv + dv_idx;
+            auto beta_ = beta + b_idx * T * Hv + hv_idx;
+            auto i_state = state_in + (n * Dv + dv_idx) * Dk + dk_idx;
+            auto o_state = state_out + (n * Dv + dv_idx) * Dk + dk_idx;
+
+            float4 state[n_per_t];
+            for (int i = 0; i < n_per_t; ++i) {
+              for (int r = 0; r < 4; ++r) {
+                state[i][r] = i_state[r * Dk + i];
+              }
+            }
+
+            for (int t = 0; t < T; ++t) {
+              float4 out = 0.0f;
+              if (\(hasMask ? "mask[b_idx * T + t]" : "true")) {
+                float key[n_per_t];
+                float4 kv_mem = 0.0f;
+                for (int i = 0; i < n_per_t; ++i) {
+                  key[i] = k_[i];
+                  state[i] *= g_[i];
+                  kv_mem += state[i] * key[i];
+                }
+                kv_mem = simd_sum(kv_mem);
+
+                float4 value = float4(v_[0], v_[1], v_[2], v_[3]);
+                float4 delta = (value - kv_mem) * beta_[0];
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[i] += key[i] * delta;
+                  out += state[i] * static_cast<float>(q_[i]);
+                }
+                out = simd_sum(out);
+              }
+              if (thread_index_in_simdgroup == 0) {
+                for (int r = 0; r < 4; ++r) {
+                  y_[r] = static_cast<InT>(out[r]);
+                }
+              }
+              q_ += Hk * Dk;
+              k_ += Hk * Dk;
+              g_ += Hv * Dk;
+              v_ += Hv * Dv;
+              y_ += Hv * Dv;
+              beta_ += Hv;
+            }
+            for (int i = 0; i < n_per_t; ++i) {
+              for (int r = 0; r < 4; ++r) {
+                o_state[r * Dk + i] = static_cast<StT>(state[i][r]);
+              }
+            }
+        """
+    return MLXFast.metalKernel(
+        name: "gated_delta_vector_step" + (hasMask ? "_mask" : ""),
+        inputNames: ["q", "k", "v", "g", "beta", "state_in", "T"] + (hasMask ? ["mask"] : []),
+        outputNames: ["y", "state_out"],
+        source: source
+    )
+}
+
 private final class GatedDeltaKernelManager: Sendable {
     static let shared = GatedDeltaKernelManager()
 
     let kernel: MLXFast.MLXFastKernel?
     let kernelMasked: MLXFast.MLXFastKernel?
+    let kernelVector: MLXFast.MLXFastKernel?
+    let kernelVectorMasked: MLXFast.MLXFastKernel?
 
     private init() {
         kernel = makeGatedDeltaKernel(hasMask: false)
         kernelMasked = makeGatedDeltaKernel(hasMask: true)
+        kernelVector = makeVectorDecayKernel(hasMask: false)
+        kernelVectorMasked = makeVectorDecayKernel(hasMask: true)
     }
 }
 
@@ -156,11 +235,18 @@ func gatedDeltaKernel(
 
     let selectedKernel: MLXFast.MLXFastKernel?
     var inputs: [MLXArray] = [q, k, v, g, beta, state, MLXArray(T)]
+    let vectorGate = g.ndim == 4
     if let mask {
-        selectedKernel = GatedDeltaKernelManager.shared.kernelMasked
+        selectedKernel =
+            vectorGate
+            ? GatedDeltaKernelManager.shared.kernelVectorMasked
+            : GatedDeltaKernelManager.shared.kernelMasked
         inputs.append(mask)
     } else {
-        selectedKernel = GatedDeltaKernelManager.shared.kernel
+        selectedKernel =
+            vectorGate
+            ? GatedDeltaKernelManager.shared.kernelVector
+            : GatedDeltaKernelManager.shared.kernel
     }
 
     guard let kernel = selectedKernel else {
@@ -177,7 +263,7 @@ func gatedDeltaKernel(
             ("Hk", Hk),
             ("Hv", Hv),
         ],
-        grid: (32, Dv, B * Hv),
+        grid: (32, vectorGate ? Dv / 4 : Dv, B * Hv),
         threadGroup: (32, 4, 1),
         outputShapes: [[B, T, Hv, Dv], state.shape],
         outputDTypes: [inputType, stateType]
@@ -414,10 +500,13 @@ public func gatedDeltaUpdate(
     //
     // The MLXFast kernel has a gradient and is faster than both, so the
     // layouts it supports take it in training and in inference.
-    if hasFastGatedDelta(q: q, v: v, mask: mask) {
+    if g.ndim != 4, hasFastGatedDelta(q: q, v: v, mask: mask) {
         return fastGatedDelta(q: q, k: k, v: v, g: g, beta: beta, state: state)
     }
-    if useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
+    // The kernel for vector gates also takes the value dimension four rows at a time.
+    if useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0,
+        g.ndim != 4 || Dv % 4 == 0
+    {
         return gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
     }
 

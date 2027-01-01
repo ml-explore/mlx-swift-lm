@@ -34,8 +34,11 @@ class MultiLinear: Module, Quantizable {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return x.matmul(weight.swappedAxes(-1, -2))
+    func callAsFunction(
+        _ x: MLXArray, heads: Range<Int>? = nil, transpose: Bool = true
+    ) -> MLXArray {
+        let weight = heads.map { weight[$0] } ?? weight
+        return x.matmul(transpose ? weight.swappedAxes(-1, -2) : weight)
     }
 
     // MARK: - Quantizable conformance
@@ -106,19 +109,34 @@ class QuantizedMultiLinear: Module, Quantized {
         self.freeze()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, heads: Range<Int>? = nil, transpose: Bool = true
+    ) -> MLXArray {
         // Use quantizedMM for efficient quantized matrix multiplication
         // The weight is in shape [numHeads, outputDims, inputDims(packed)]
         return quantizedMM(
             x,
-            weight,
-            scales: scales,
-            biases: biases,
-            transpose: true,
+            heads.map { weight[$0] } ?? weight,
+            scales: heads.map { scales[$0] } ?? scales,
+            biases: heads.map { biases?[$0] } ?? biases,
+            transpose: transpose,
             groupSize: groupSize,
             bits: bits,
             mode: mode
         )
+    }
+}
+
+/// Helper to call a MultiLinear or QuantizedMultiLinear module
+func callMultiLinear(
+    _ module: Module, _ x: MLXArray, heads: Range<Int>? = nil, transpose: Bool = true
+) -> MLXArray {
+    if let multiLinear = module as? MultiLinear {
+        return multiLinear(x, heads: heads, transpose: transpose)
+    } else if let quantized = module as? QuantizedMultiLinear {
+        return quantized(x, heads: heads, transpose: transpose)
+    } else {
+        fatalError("Module must be MultiLinear or QuantizedMultiLinear")
     }
 }
 
@@ -217,17 +235,6 @@ class GLM4MoELiteAttention: Module {
             scalingConfig: ropeScaling,
             maxPositionEmbeddings: maxPositionEmbeddings
         )
-    }
-
-    /// Helper to call a MultiLinear or QuantizedMultiLinear module
-    private func callMultiLinear(_ module: Module, _ x: MLXArray) -> MLXArray {
-        if let multiLinear = module as? MultiLinear {
-            return multiLinear(x)
-        } else if let quantized = module as? QuantizedMultiLinear {
-            return quantized(x)
-        } else {
-            fatalError("Module must be MultiLinear or QuantizedMultiLinear")
-        }
     }
 
     func callAsFunction(

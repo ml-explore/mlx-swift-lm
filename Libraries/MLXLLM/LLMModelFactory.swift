@@ -142,6 +142,7 @@ public enum LLMTypeRegistry {
             "olmo2": create(Olmo2Configuration.self, Olmo2Model.init),
             "olmo3": create(Olmo3Configuration.self, Olmo3Model.init),
             "mellum": create(MellumConfiguration.self, MellumModel.init),
+            "kimi_linear": create(KimiLinearConfiguration.self, KimiLinearModel.init),
             "bailing_moe": create(BailingMoeConfiguration.self, BailingMoeModel.init),
             "lfm2_moe": create(LFM2MoEConfiguration.self, LFM2MoEModel.init),
             "nanochat": create(NanoChatConfiguration.self, NanoChatModel.init),
@@ -875,6 +876,9 @@ public final class LLMModelFactory: GenericModelFactory {
         // Build a ModelConfiguration with loaded EOS token IDs and tool call format
         var mutableConfiguration = configuration
         mutableConfiguration.eosTokenIds = eosTokenIds
+        if baseConfig.modelType == "kimi_linear" {
+            mutableConfiguration.extraEOSTokens.insert("<|im_end|>")
+        }
         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
         if mutableConfiguration.generationConfig == nil {
             mutableConfiguration.generationConfig = generationConfig
@@ -899,8 +903,9 @@ public final class LLMModelFactory: GenericModelFactory {
         }
 
         // Load tokenizer and weights in parallel
-        async let tokenizerTask = tokenizerLoader.load(
-            from: configuration.tokenizerDirectory)
+        async let tokenizerTask = KimiLinearTokenizer.load(
+            from: configuration.tokenizerDirectory, modelType: baseConfig.modelType,
+            using: tokenizerLoader)
 
         try await loadWeights(
             modelDirectory: modelDirectory, model: model,

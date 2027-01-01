@@ -68,6 +68,7 @@ private final class LockIsolated<Value: Sendable>: @unchecked Sendable {
         #expect(downloader.calls.value[0].id == "org/model")
         #expect(downloader.calls.value[0].revision == "abc123")
         #expect(downloader.calls.value[0].patterns.contains("*.jinja"))
+        #expect(downloader.calls.value[0].patterns.contains("tiktoken.model"))
 
         // No separate tokenizer download, so both point to the model directory.
         #expect(resolved.modelDirectory == resolved.tokenizerDirectory)
@@ -93,6 +94,7 @@ private final class LockIsolated<Value: Sendable>: @unchecked Sendable {
         #expect(downloader.calls.value[1].id == "org/tokenizer")
         #expect(downloader.calls.value[1].revision == nil)
         #expect(downloader.calls.value[1].patterns.contains("*.jinja"))
+        #expect(downloader.calls.value[1].patterns.contains("tiktoken.model"))
 
         // Model and tokenizer come from different repos, so directories differ.
         #expect(resolved.modelDirectory != resolved.tokenizerDirectory)
@@ -116,6 +118,7 @@ private final class LockIsolated<Value: Sendable>: @unchecked Sendable {
         #expect(downloader.calls.value[1].id == "org/tokenizer")
         #expect(downloader.calls.value[1].revision == "tok-v2")
         #expect(downloader.calls.value[1].patterns.contains("*.jinja"))
+        #expect(downloader.calls.value[1].patterns.contains("tiktoken.model"))
 
         // Model and tokenizer come from different repos, so directories differ.
         #expect(resolved.modelDirectory != resolved.tokenizerDirectory)
@@ -148,7 +151,10 @@ private final class LockIsolated<Value: Sendable>: @unchecked Sendable {
             useLatest: false, progressHandler: { _ in })
 
         let call = try #require(downloader.calls.value.first)
-        #expect(call.patterns == ["4bit/*.safetensors", "4bit/*.json", "4bit/*.jinja"])
+        #expect(
+            call.patterns == [
+                "4bit/*.safetensors", "4bit/*.json", "4bit/*.jinja", "4bit/tiktoken.model",
+            ])
         #expect(resolved.modelDirectory.lastPathComponent == "4bit")
         #expect(resolved.tokenizerDirectory == resolved.modelDirectory)
     }
@@ -222,6 +228,7 @@ private final class LockIsolated<Value: Sendable>: @unchecked Sendable {
         #expect(downloader.calls.value[0].id == "org/tokenizer")
         #expect(downloader.calls.value[0].revision == "v3")
         #expect(downloader.calls.value[0].patterns.contains("*.jinja"))
+        #expect(downloader.calls.value[0].patterns.contains("tiktoken.model"))
 
         #expect(resolved.modelDirectory == localDir)
         #expect(resolved.tokenizerDirectory != localDir)
